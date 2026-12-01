@@ -91,7 +91,7 @@ services:
   # PostgreSQL — the shared database that ties the cluster together.
   # -------------------------------------------------------------------
   postgres:
-    image: pgautoupgrade/pgautoupgrade:18-alpine
+    image: pgautoupgrade/pgautoupgrade:19-alpine
     command:
       - postgres
       - -c

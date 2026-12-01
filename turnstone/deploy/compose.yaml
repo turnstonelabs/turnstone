@@ -59,7 +59,7 @@ services:
   # can join (set POSTGRES_BIND=0.0.0.0 to let another machine connect).
   # -------------------------------------------------------------------
   postgres:
-    image: pgautoupgrade/pgautoupgrade:18-alpine
+    image: pgautoupgrade/pgautoupgrade:19-alpine
     command:
       - postgres
       - -c
