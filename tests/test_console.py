@@ -14,6 +14,7 @@ from tests._http_failure_cases import (
     MAYBE_PROCESSED_REPLIES,
     UNREACHABLE_REPLIES,
     UNSENT_REPLIES,
+    redirect_to,
     refuse,
 )
 from turnstone.console.collector import ClusterCollector, NodeSnapshot
@@ -2071,6 +2072,32 @@ class TestConsoleProxy:
 
         assert resp.status_code == 502
         assert resp.json() == {"error": "Node unreachable"}
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/node/node-a/"),
+            ("GET", "/node/node-a/static/app.js"),
+            ("GET", "/node/node-a/v1/api/workstreams"),
+            ("POST", "/node/node-a/v1/api/workstreams/new"),
+        ],
+        ids=["index", "static", "api-get", "api-post"],
+    )
+    def test_proxy_relays_a_redirect_whose_location_httpx2_cannot_resolve(
+        self, client, method, path
+    ):
+        # The proxy doesn't follow redirects and httpx2 returns the 3xx as a reply, so the node's
+        # status is relayed like any other.
+        import httpx2
+
+        proxy = httpx2.AsyncClient(transport=httpx2.MockTransport(redirect_to("http:foo")))
+        client.app.state.proxy_client = proxy
+        try:
+            resp = client.request(method, path, follow_redirects=False)
+        finally:
+            asyncio.run(proxy.aclose())
+
+        assert resp.status_code == 302
 
     def _proxy_post(self, client, reply):
         import httpx2

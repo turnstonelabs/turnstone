@@ -202,7 +202,7 @@ class _BaseClient:
                 headers=headers,
                 timeout=limits,
             )
-        if resp.status_code >= 400:
+        if not resp.is_success:
             # Try to extract error message from JSON body
             msg, code = _error_fields(resp)
             raise TurnstoneAPIError(resp.status_code, msg, code)
@@ -228,7 +228,7 @@ class _BaseClient:
         if self._token_factory is not None:
             headers = {"Authorization": f"Bearer {self._token_factory()}"}
         resp = await self._client.request(method, path, params=params, headers=headers)
-        if resp.status_code >= 400:
+        if not resp.is_success:
             msg, code = _error_fields(resp)
             raise TurnstoneAPIError(resp.status_code, msg, code)
         return resp.content

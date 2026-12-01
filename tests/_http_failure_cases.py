@@ -36,7 +36,9 @@ def disconnect(request: httpx2.Request) -> httpx2.Response:
 
 
 def redirect_to(location: str) -> Callable[[httpx2.Request], httpx2.Response]:
-    """A 302 to *location*, which httpx2 can't turn into a request even with redirects off."""
+    """A 302 to *location*. A client that follows redirects fails on a Location it can't resolve;
+    one that doesn't returns the 302 as a reply, unless the Location's host isn't valid IDNA, which
+    fails both."""
     return lambda request: httpx2.Response(302, headers={"Location": location})
 
 
@@ -49,28 +51,32 @@ def refuse_the_certificate(request: httpx2.Request) -> httpx2.Response:
     )
 
 
-# A peer the client can't reach, replies httpx2 can't follow (InvalidURL, and idna's IDNAError, a
-# UnicodeError) and a TLS alert on read: a site that catches REQUEST_FAILURES and treats every
-# failure alike treats them alike.
-UNREACHABLE_REPLIES = pytest.mark.parametrize(
-    "reply",
-    [
-        refuse,
-        redirect_to("http:foo"),
-        redirect_to("http://a..xn--b/"),
-        refuse_the_certificate,
-    ],
-    ids=["refused", "unparseable-redirect", "not-idna-redirect", "tls-alert-on-read"],
+# A peer the client can't reach, a redirect whose host isn't valid IDNA (idna's IDNAError, a
+# UnicodeError, which httpx2 raises even with redirects off) and a TLS alert on read: a site that
+# catches REQUEST_FAILURES and treats every failure alike treats them alike.
+_UNREACHABLE = [
+    pytest.param(refuse, id="refused"),
+    pytest.param(redirect_to("http://a..xn--b/"), id="not-idna-redirect"),
+    pytest.param(refuse_the_certificate, id="tls-alert-on-read"),
+]
+UNREACHABLE_REPLIES = pytest.mark.parametrize("reply", _UNREACHABLE)
+
+# The same, and a 3xx whose Location httpx2 can't resolve. A client that follows redirects fails on
+# it with RemoteProtocolError; one that doesn't gets the 3xx as a reply, which a site that needs a
+# 2xx refuses like any failure.
+UNUSABLE_REPLIES = pytest.mark.parametrize(
+    "reply", [*_UNREACHABLE, pytest.param(redirect_to("http:foo"), id="unparseable-redirect")]
 )
 
 # Sites that tell a request a Turnstone handler never got from one it may have acted on (see
-# may_have_reached_server): failures to open the connection, and 3xx replies httpx2 can't follow,
-# which come from something in front of the node; then failures after the request went out (a reply
-# that never came, a connection closed without one, a TLS alert on read).
+# may_have_reached_server): failures to open the connection, and a 3xx reply whose Location names a
+# host that isn't valid IDNA, which comes from something in front of the node; then failures after
+# the request went out (a reply that never came, a connection closed without one, a TLS alert on
+# read).
 UNSENT_REPLIES = pytest.mark.parametrize(
     "reply",
-    [refuse, time_out_connecting, redirect_to("http:foo"), redirect_to("http://a..xn--b/")],
-    ids=["refused", "connect-timeout", "unparseable-redirect", "not-idna-redirect"],
+    [refuse, time_out_connecting, redirect_to("http://a..xn--b/")],
+    ids=["refused", "connect-timeout", "not-idna-redirect"],
 )
 MAYBE_PROCESSED_REPLIES = pytest.mark.parametrize(
     "reply",

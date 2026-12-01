@@ -43,7 +43,8 @@ class _Outcome(Enum):
     CREATED = "created"
     NOT_CREATED = "not_created"
     """Certainly not: no node to send to, a connection that never opened,
-    or a node's 4xx answer.  Another attempt may do better."""
+    a node's 4xx answer, or a 3xx, which comes from something in front of
+    the node.  Another attempt may do better."""
     UNKNOWN = "unknown"
     """The request left and no answer says: a lost reply, a connection
     dropped mid-request, a 5xx.  Another attempt could create a second."""

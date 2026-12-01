@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx2
 import pytest
 
-from tests._http_failure_cases import UNREACHABLE_REPLIES
+from tests._http_failure_cases import UNUSABLE_REPLIES
 from turnstone.core.mcp_registry import (
     MCPRegistryClient,
     MCPRegistryError,
@@ -259,7 +259,7 @@ class TestMCPRegistryClientSearch:
                 await client.search()
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_search_request_failure(self, monkeypatch: pytest.MonkeyPatch, reply) -> None:
         _route_registry(monkeypatch, reply)
         async with MCPRegistryClient(base_url="https://registry.example") as client:

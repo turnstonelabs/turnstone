@@ -829,37 +829,42 @@ def fetch_with_ssrf_guard(
             assert transport is not None
             transport.pin(current, screen.hostname, screen.addresses)
             metadata = _FETCH_METADATA if _potentially_trustworthy(parsed) else None
-            try:
-                with client.stream("GET", current, headers=metadata) as resp:
-                    if resp.status_code in _REDIRECT_STATUSES:
-                        location = resp.headers.get("location")
-                        if location:
-                            current = str(parsed.join(location))
-                            continue  # leaves the with-block: hop body never read
-                    chunks: list[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_bytes():
-                        total += len(chunk)
-                        if total > max_bytes:
+            with client.stream("GET", current, headers=metadata) as resp:
+                if resp.status_code in _REDIRECT_STATUSES:
+                    location = resp.headers.get("location")
+                    if location:
+                        try:
+                            target = parsed.join(location)
+                        except httpx2.InvalidURL as exc:
+                            # Not a URL. InvalidURL is not a RequestError, so the callers would
+                            # not catch it.
+                            raise ValueError(f"Invalid URL in location header: {exc}.") from None
+                        if not target.host:
+                            # Another scheme with no host ("https:foo", "mailto:x"): there is
+                            # nothing to look up, screen or connect to.
                             raise ValueError(
-                                "Blocked: response body exceeded the "
-                                f"{max_bytes:,}-byte fetch limit"
+                                "Invalid URL in location header: the redirect names no host."
                             )
-                        chunks.append(chunk)
-                    headers = [
-                        (k, v)
-                        for k, v in resp.headers.items()
-                        if k.lower() not in _STALE_FRAMING_HEADERS
-                    ]
-                    return httpx2.Response(
-                        status_code=resp.status_code,
-                        headers=headers,
-                        content=b"".join(chunks),
-                        request=httpx2.Request("GET", current),
-                    )
-            except httpx2.InvalidURL as exc:
-                # httpx2 resolves every redirect's Location while building the
-                # response, even one it will not follow, and a Location such as
-                # "http:foo" fails there with InvalidURL, which is not a RequestError.
-                raise ValueError(f"Invalid URL in location header: {exc}.") from None
+                        current = str(target)
+                        continue  # leaves the with-block: hop body never read
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"Blocked: response body exceeded the {max_bytes:,}-byte fetch limit"
+                        )
+                    chunks.append(chunk)
+                headers = [
+                    (k, v)
+                    for k, v in resp.headers.items()
+                    if k.lower() not in _STALE_FRAMING_HEADERS
+                ]
+                return httpx2.Response(
+                    status_code=resp.status_code,
+                    headers=headers,
+                    content=b"".join(chunks),
+                    request=httpx2.Request("GET", current),
+                )
     raise ValueError(f"Blocked: more than {max_redirects} redirects")

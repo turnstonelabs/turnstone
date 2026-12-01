@@ -39,16 +39,19 @@ dependencies = [
     "anthropic>=2,<3",
     # Turnstone's HTTP clients and the provider SDKs are built on httpx2, and the provider boundary
     # catches its exception family. 2.12 decodes compressed bodies in bounded pieces, which keeps
-    # the guarded fetch's decoded-byte limit a memory bound as well. The extras let fetches accept
-    # brotli and zstd (backports.zstd before Python 3.14).
-    "httpx2[brotli,zstd]>=2.12,<3",
+    # the guarded fetch's decoded-byte limit a memory bound as well. From 2.16.2 a client that does
+    # not follow redirects returns a 3xx whose Location it cannot resolve as a reply, and one that
+    # does raises RemoteProtocolError (earlier releases raised in both, InvalidURL for some
+    # Locations); the request sites and their tests are written for that. The extras let fetches
+    # accept brotli and zstd (backports.zstd before Python 3.14).
+    "httpx2[brotli,zstd]>=2.16.2,<3",
     # The brotli extra decodes bodies the guarded fetch reads from untrusted servers: 1.2.1
     # fixes CVE-2026-111497 (out-of-bounds write permitting remote code execution). The marker
     # matches httpx2's extra.
     "brotli>=1.2.1; platform_python_implementation == 'CPython'",
     # The guarded URL transport supplies a backend that dials screened addresses.
     # Released in lockstep with httpx2, which pins the matching version.
-    "httpcore2>=2.12,<3",
+    "httpcore2>=2.16.2,<3",
     "mcp>=2.3,<3",
     # Checks each MCP tool's input schema against its dialect's metaschema before the tool is
     # published. The floor is mcp's own.

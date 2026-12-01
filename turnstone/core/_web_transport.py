@@ -2,12 +2,15 @@
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from ipaddress import ip_address
 from time import monotonic
 from urllib.request import getproxies
 
 import httpcore2
 import httpx2
+
+# httpx2 has no public way to ask whether the environment would proxy a URL. A rename fails this
+# import, and the exclusion tests compare the answer with a client's.
+from httpx2._utils import URLPattern, get_environment_proxies
 
 from turnstone.core.ip_classify import IPAddress
 
@@ -30,48 +33,25 @@ _HTTP_ERRORS: dict[type[Exception], type[httpx2.TransportError]] = {
 
 
 def proxy_required(url: httpx2.URL) -> bool:
-    """Check proxy settings without resolving a name or creating a transport.
+    """Whether the proxy settings in the environment would send a request for *url* through a
+    proxy, found without resolving a name or creating a transport.
 
-    Match the client's exclusions: a plain domain includes its subdomains,
-    a leading dot excludes only subdomains, and IPs and localhost are exact.
-    URL-form exclusions can also restrict the scheme and port.
+    The answer is the one an httpx2 client that reads the environment gives: the settings are read
+    with its parser and the first pattern that matches *url*, in its order, decides. So an entry in
+    ``NO_PROXY`` excludes here exactly what it excludes for every other client in the process.
+
+    With no proxy set for the URL's scheme nothing can send it through one, so ``NO_PROXY`` is not
+    read: httpx2 fails on an entry it can't encode (a punycode name, say), and a fetch that no
+    proxy applies to should not fail with it.
     """
     proxies = getproxies()
     if not (proxies.get(url.scheme) or proxies.get("all")):
         return False
-    for entry in proxies.get("no", "").split(","):
-        entry = entry.strip()
-        if entry == "*":
-            return False
-        if not entry:
-            continue
-        if "://" not in entry:
-            try:
-                address = ip_address(entry.split("/")[0])
-            except ValueError:
-                entry = "all://" + (entry if entry.lower() == "localhost" else "*" + entry)
-            else:
-                entry = "all://" + (f"[{entry}]" if address.version == 6 else entry)
-        try:
-            exclusion = httpx2.URL(entry)
-        except httpx2.InvalidURL:
-            continue
-        if exclusion.scheme not in ("", "all", url.scheme):
-            continue
-        if exclusion.port is not None and exclusion.port != url.port:
-            continue
-        host = exclusion.host
-        if not host or host == "*":
-            return False
-        if host.startswith("*."):
-            if url.host.endswith(host[1:]):
-                return False
-        elif host.startswith("*"):
-            if url.host == host[1:] or url.host.endswith("." + host[1:]):
-                return False
-        elif url.host == host:
-            return False
-    return True
+    mounts = sorted(
+        ((URLPattern(key), proxy) for key, proxy in get_environment_proxies().items()),
+        key=lambda mount: mount[0],
+    )
+    return next((proxy is not None for pattern, proxy in mounts if pattern.matches(url)), False)
 
 
 @contextmanager

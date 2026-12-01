@@ -352,8 +352,7 @@ A request that fails in transport (the server can't be reached or times out, a
 redirect httpx2 can't follow, a TLS alert, an event stream it can't read) raises
 one of `REQUEST_FAILURES`, a tuple of exception classes. It holds httpx2's own
 errors, such as `httpx2.ConnectError`, and those that reach the caller from
-outside that family, such as `httpx2.InvalidURL` for a redirect httpx2 can't
-follow:
+outside that family, such as `httpx2.InvalidURL` for a URL httpx2 can't build:
 
 ```python
 from turnstone.sdk import REQUEST_FAILURES

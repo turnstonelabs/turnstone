@@ -230,8 +230,9 @@ async def _stop_stdio_server_group(pgid: int) -> None:
 # up) with a JSON-RPC error: the server's own error body when it sent one, else a stand-in (-32601
 # "Not Found" for a 404 before a session, -32600 "Session terminated" for a 404 on a held one,
 # -32603 for any other status). A redirect it does not follow (a 301, 302, 303, 307 or 308 with a
-# location) fails the request with -32600 naming the location, its body unread; any other 3xx is not
-# an error to it, and its body is read as the answer. The status and headers never reach the caller.
+# location httpx2 can resolve) fails the request with -32600 naming the location, its body unread;
+# any other 3xx, one whose location httpx2 can't resolve included, is not an error to it, and its
+# body is read as the answer. The status and headers never reach the caller.
 # A request that fails in transit reaches the caller as ``MCPError(CONNECTION_CLOSED)``, its cause
 # raised in the task that hosts the transport (a failed connect, a cut JSON answer) or logged at
 # debug level (a cut SSE stream); or the caller keeps waiting after the transport has died.
@@ -457,9 +458,9 @@ class _AuthCapture:
     carried a session id: what a failed connect is worded from (:func:`classify_connect_failure`)
     whatever exception the SDK raises for it. It leaves out anything but a request (a notification
     or the client's own answer), whose error status the SDK ignores. ``first_error_redirect`` says
-    whether that answer was a redirect with a location. Only then does the SDK fail the request with
-    its own text, naming the location; it reads the body of any other 3xx as the answer, so that
-    text is the server's.
+    whether that answer was a redirect with a location httpx2 can resolve
+    (:func:`_redirect_target`). Only then does the SDK fail the request with its own text, naming
+    the location; it reads the body of any other 3xx as the answer, so that text is the server's.
     """
 
     status: int | None = None
@@ -640,24 +641,38 @@ def _jsonrpc_body(request: httpx2.Request) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
-def _is_followed_post_redirect(response: httpx2.Response) -> bool:
-    """Whether *response* is a 307/308 POST redirect that ``stream_within_origin`` follows: its
-    Location, joined to the request's URL, stays on the request's origin (or is its https upgrade)
-    and brings no userinfo of its own. httpx2 repairs some Locations before the transport reads them
-    (an empty one becomes the request's own URL; a scheme with no host takes the request's host),
-    and for those the judgment here can differ from the transport's, either way. The hop past the
-    budget (``client.max_redirects``) comes back unfollowed but is judged followed here, so it is
-    not recorded."""
-    if response.status_code not in (307, 308):
-        return False
+def _redirect_target(response: httpx2.Response) -> httpx2.URL | None:
+    """The URL httpx2 builds the next request for when *response* is a redirect, or None when it
+    has no Location or one httpx2 can't resolve. httpx2 gives a Location that has a scheme and no
+    host the request's host, then joins it to the request's URL; when either step fails (as the
+    first does for ``http:foo``) it builds no next request, and the transport then neither follows
+    the redirect nor names it."""
     location = response.headers.get("location")
-    if not location:
-        return False
+    if location is None:
+        return None
     sent_url = response.request.url
     try:
-        target = sent_url.join(location)
+        target = httpx2.URL(location)
+        if target.scheme and not target.host:
+            target = target.copy_with(host=sent_url.host)
+        return sent_url.join(target)
     except Exception:
+        return None
+
+
+def _is_followed_post_redirect(response: httpx2.Response) -> bool:
+    """Whether *response* is a 307/308 POST redirect that ``stream_within_origin`` follows: the URL
+    httpx2 resolves its Location to (:func:`_redirect_target`) stays on the request's origin (or is
+    its https upgrade) and brings no userinfo of its own. An empty Location resolves to the
+    request's own URL, and for that one the judgment here (not followed) can differ from the
+    transport's. The hop past the budget (``client.max_redirects``) comes back unfollowed but is
+    judged followed here, so it is not recorded."""
+    if response.status_code not in (307, 308) or not response.headers.get("location"):
         return False
+    target = _redirect_target(response)
+    if target is None:
+        return False
+    sent_url = response.request.url
     if target.userinfo and target.userinfo != sent_url.userinfo:
         return False
     return _within_origin(sent_url, target)
@@ -809,8 +824,11 @@ def _make_capturing_http_client(
             and "id" in req_body
         ):
             capture.first_error = (status, held_session)
-            # What httpx2 checks, after the hooks, before building a redirect's next request.
-            capture.first_error_redirect = response.has_redirect_location
+            # What httpx2 checks, after the hooks, before building a redirect's next request, and
+            # whether it can build one: without it the SDK reads the body as the answer.
+            capture.first_error_redirect = (
+                response.has_redirect_location and _redirect_target(response) is not None
+            )
         if capture.status is not None:
             return
         if status in (401, 403) or (status == 404 and held_session) or 500 <= status < 600:
@@ -1858,8 +1876,8 @@ def _classify_leaf(leaf: BaseException, capture: _AuthCapture | None) -> Connect
         return None  # what the teardown leaves behind, not why it began
     if isinstance(leaf, httpx2.HTTPStatusError | MCPError):
         # The status the server answered with, read off the wire: the SDK reports a request's 4xx or
-        # 5xx answer, and a redirect with a location it did not follow, as a JSON-RPC error that
-        # drops the status; it reads any other 3xx body as the answer.
+        # 5xx answer, and a redirect it did not follow whose location httpx2 can resolve, as a
+        # JSON-RPC error that drops the status; it reads any other 3xx body as the answer.
         recorded = _recorded_failure(capture, leaf)
         if recorded is not None:
             return recorded

@@ -67,6 +67,27 @@ def test_a_request_no_handler_got_never_reached_the_server(reply):
     assert may_have_reached_server(_failure(reply, _URL)) is False
 
 
+@pytest.mark.parametrize("location", ["http:foo", "http://[::1/x"])
+def test_a_redirect_httpx2_cannot_resolve_is_a_reply_unless_it_is_followed(location):
+    # A site whose client doesn't follow redirects (the console's proxies, the coordinator client)
+    # gets the 3xx itself and acts on its status. One whose client does (the SDK's own, which the
+    # scheduler uses) gets an error that says nothing was done. httpx2 before 2.16.2 raised in
+    # both, InvalidURL for the first Location.
+    import httpx2
+
+    from tests._http_failure_cases import redirect_to
+    from turnstone.core.http_failures import may_have_reached_server
+
+    transport = httpx2.MockTransport(redirect_to(location))
+    with httpx2.Client(transport=transport) as client:
+        resp = client.post(_URL, json={})
+        assert resp.status_code == 302
+        assert resp.next_request is None
+        with pytest.raises(httpx2.RemoteProtocolError) as caught:
+            client.post(_URL, json={}, follow_redirects=True)
+    assert may_have_reached_server(caught.value) is False
+
+
 @MAYBE_PROCESSED_REPLIES
 def test_a_failure_after_the_request_went_out_may_have_reached_it(reply):
     from turnstone.core.http_failures import may_have_reached_server

@@ -29,7 +29,7 @@ PNG_1x1 = (
 @pytest.fixture(autouse=True)
 def _no_environment_proxies(monkeypatch):
     """Mocked fetches must not inherit the machine's proxy configuration."""
-    monkeypatch.setattr("turnstone.core._web_transport.getproxies", dict)
+    monkeypatch.setattr("turnstone.core._web_transport.get_environment_proxies", dict)
 
 
 class _RecordingUI:
