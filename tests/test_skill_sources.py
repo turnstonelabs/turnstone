@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx2
 import pytest
 
-from tests._http_failure_cases import UNREACHABLE_REPLIES, redirect_to
+from tests._http_failure_cases import UNUSABLE_REPLIES, redirect_to
 from turnstone.core.skill_sources import (
     SkillNotFoundError,
     SkillSourceError,
@@ -551,21 +551,21 @@ class TestFailedRequests:
     """A request that fails, including one httpx2 can't build, is caught where it is made."""
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_search_reports_a_failed_request(self, monkeypatch, reply) -> None:
         _route_skill_sources(monkeypatch, reply)
         with pytest.raises(SkillSourceError, match="skills.sh request failed"):
             await SkillsShClient("https://skills.example").search("pdf")
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_download_reports_a_failed_request(self, monkeypatch, reply) -> None:
         _route_skill_sources(monkeypatch, reply)
         with pytest.raises(SkillSourceError, match="Failed to download skill"):
             await SkillsShClient("https://skills.example").download_skill("owner/repo/probe")
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_github_fetch_skips_candidates_it_cannot_request(
         self, monkeypatch, reply
     ) -> None:
@@ -574,7 +574,7 @@ class TestFailedRequests:
             await fetch_skill_from_github("https://github.com/owner/repo")
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_github_fetch_keeps_the_skill_when_its_tree_cannot_be_requested(
         self, monkeypatch, reply
     ) -> None:
@@ -590,14 +590,14 @@ class TestFailedRequests:
         assert package.resources == {}
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_repo_scan_reports_a_tree_it_cannot_request(self, monkeypatch, reply) -> None:
         _route_skill_sources(monkeypatch, reply)
         with pytest.raises(SkillSourceError, match="Could not fetch repo tree"):
             await fetch_skills_from_github_repo("https://github.com/owner/repo")
 
     @pytest.mark.anyio
-    @UNREACHABLE_REPLIES
+    @UNUSABLE_REPLIES
     async def test_repo_scan_skips_a_skill_md_it_cannot_request(self, monkeypatch, reply) -> None:
         tree = {"tree": [{"type": "blob", "path": "skills/probe/SKILL.md"}]}
 
@@ -615,7 +615,7 @@ class TestFailedRequests:
             if request.url.path.endswith("/redirected.md"):
                 return redirect_to("http:foo")(request)
             if request.url.path.endswith("/not-idna.md"):
-                # idna's IDNAError, a UnicodeError rather than an InvalidURL.
+                # idna's IDNAError, a UnicodeError; the redirect above is a RemoteProtocolError.
                 return redirect_to("http://a..xn--b/")(request)
             return httpx2.Response(200, text="kept")
 

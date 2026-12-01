@@ -10,6 +10,45 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-11-30]
+
+### Changed
+
+- **httpx2 2.16.2 is the minimum, and a redirect with an unusable `Location` is
+  handled as the redirect it is.** From 2.16.2 a client that does not follow
+  redirects gets such a 3xx as a reply, where earlier releases raised. The
+  console's proxies now relay it instead of answering 502, and `web_fetch` and
+  `open_preview` follow a `Location` that has the request's scheme and no host,
+  such as `http:foo`, as a path on the same host, which is looked up and
+  screened like every other hop. A `Location` that is not a URL, or that names
+  another scheme and no host, is still a fetch error.
+- **A `NO_PROXY` entry written `*.example.com` excludes that domain's
+  subdomains for every outbound connection.** httpx2 2.16.2 reads the entry
+  that way, so requests to those hosts from model providers, MCP servers, the
+  console's connections to nodes and the SDK now connect directly where they
+  went through `HTTP_PROXY` or `HTTPS_PROXY` before. The domain itself is still
+  proxied; write `example.com` to exclude both.
+- **A redirect is an error to the coordinator's tools and to the SDK.** A
+  coordinator's send, close, delete or spawn answered with a 3xx reported
+  success; it now reports `HTTP 302`. The SDK raises `TurnstoneAPIError` for a
+  3xx it did not follow, as the documentation says of every non-2xx reply,
+  where it raised a JSON error or returned an empty attachment: any 3xx with
+  an `httpx_client` that does not follow redirects, and one with no `Location`
+  otherwise. A scheduled task whose create is answered that way is tried again
+  like one answered with a 4xx, where the firing was recorded as unresolved.
+
+### Fixed
+
+- **URL fetches read `NO_PROXY` the way every other connection does.** The
+  fetch tools kept their own reading of it: a network such as `10.0.0.0/8`, a
+  bracketed IPv6 address or `*.example.com` was not honored, so the fetch was
+  refused with a request to configure `NO_PROXY`, and an entry with a path,
+  which excludes nothing, let fetches skip the proxy. They now use the HTTP
+  client's own reading.
+- **Adding an MCP server whose address redirects to an unusable `Location`
+  reports the redirect.** The status named an MCP protocol error from the
+  server.
+
 ## [2026-11-11]
 
 ### Fixed

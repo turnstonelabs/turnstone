@@ -777,7 +777,8 @@ class CoordinatorClient:
             data = None
         if not isinstance(data, dict):
             data = {"raw": resp.text}
-        if resp.status_code >= 400:
+        if not resp.is_success:
+            # A 3xx is an error too: the client does not follow redirects, so nothing was done.
             data.setdefault("error", f"HTTP {resp.status_code}")
         data.setdefault("status", resp.status_code)
         return data

@@ -836,13 +836,18 @@ class TestSchedulerTick:
             (httpx2.PoolTimeout("busy"), True),
             (httpx2.ProxyError("refused"), True),
             (httpx2.UnsupportedProtocol("no scheme"), True),
-            (httpx2.InvalidURL("bad location"), True),
+            (httpx2.InvalidURL("a URL httpx2 can't build"), True),
+            # What a redirect with a Location httpx2 can't resolve raises: nothing ran the request.
+            (httpx2.RemoteProtocolError("Invalid URL in location header: no host."), True),
+            (httpx2.RemoteProtocolError("Server disconnected without sending a response."), False),
             # Encoding fails before the request is sent; decoding can fail after it was made.
             (UnicodeEncodeError("ascii", "caf" + chr(0xE9), 3, 4, "out of range"), True),
             (UnicodeDecodeError("utf-8", bytes([0xFF]), 0, 1, "invalid start byte"), False),
             (TurnstoneAPIError(429, "manager at capacity"), True),
             (TurnstoneAPIError(400, "unknown persona"), True),
             (TurnstoneAPIError(401, "token not yet valid"), True),
+            # A redirect the client could not follow: something in front of the node answered.
+            (TurnstoneAPIError(302, "HTTP 302"), True),
             (TurnstoneAPIError(500, "failed to create workstream"), False),
             (TurnstoneAPIError(503, "Unknown model alias"), False),
             (httpx2.ReadTimeout("slow node"), False),
@@ -850,7 +855,7 @@ class TestSchedulerTick:
         ],
     )
     def test_only_a_certain_non_creation_is_retried(self, mocks, failure, held):
-        # A connection that never opened, or a node's 4xx, made nothing:
+        # A connection that never opened, a redirect, or a node's 4xx, made nothing:
         # worth another attempt.  A lost reply or a 5xx may have made the
         # workstream, so the firing is not retried but recorded as
         # unresolved and the schedule moves on without a last_run.

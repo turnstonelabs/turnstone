@@ -350,34 +350,60 @@ def test_fetch_metadata_on_plain_http_only_for_loopback(monkeypatch, url, metada
 
 
 @pytest.mark.parametrize("tool", ["web_fetch", "open_preview"])
-@pytest.mark.parametrize(
-    ("location", "reason"),
-    [
-        # httpx2 rejects this Location as a RemoteProtocolError (a RequestError).
-        ("http://[::1/x", "Invalid port: ':1'"),
-        # httpx2 parses this one, then fails to resolve it with a bare InvalidURL.
-        ("http:foo", "For absolute URLs, path must be empty or begin with '/'"),
-    ],
-)
-def test_malformed_redirect_location_is_a_fetch_error_in_both_tools(
-    monkeypatch, tool, location, reason
-):
-    # Both failures happen while httpx2 builds the response, before the guard
-    # joins the Location.
+def test_malformed_redirect_location_is_a_fetch_error_in_both_tools(monkeypatch, tool):
+    # httpx2 returns the 302 without resolving its Location, and the guard's own join fails.
     from tests.test_open_preview_tool import _make_session, _prepare_url_tool
 
     net = _Network(
         monkeypatch,
         {"service.example": [[_PUBLIC]]},
-        [[_response(302, [("Location", location)])]],
+        [[_response(302, [("Location", "http://[::1/x")])]],
     )
     item = _prepare_url_tool(_make_session(), tool, "http://service.example/x")
 
     _call_id, output = item["execute"](item)
 
-    assert output == f"Error: fetch failed: Invalid URL in location header: {reason}."
+    assert output == "Error: fetch failed: Invalid URL in location header: Invalid port: ':1'."
     assert len(net.attempts) == 1
     assert net.streams[0]._closed
+
+
+@pytest.mark.parametrize("no_proxy", ["*", "service.example"])
+@pytest.mark.parametrize("location", ["https:foo", "mailto:owner@service.example", "data:,x"])
+def test_redirect_to_another_scheme_with_no_host_is_a_fetch_error(monkeypatch, location, no_proxy):
+    # Nothing to look up, screen or connect to, with or without proxy settings in the way.
+    net = _Network(
+        monkeypatch,
+        {"service.example": [[_PUBLIC]]},
+        [[_response(302, [("Location", location)])]],
+    )
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", no_proxy)
+
+    with pytest.raises(ValueError, match="Invalid URL in location header") as error:
+        fetch_with_ssrf_guard("http://service.example/a/x", timeout=5)
+
+    assert not isinstance(error.value, UrlBlockedError)
+    assert net.lookups == ["service.example"]
+    assert len(net.attempts) == 1
+    assert net.streams[0]._closed
+
+
+def test_redirect_with_a_scheme_and_no_host_stays_on_the_host_and_is_screened_again(monkeypatch):
+    # A Location of the request's own scheme with no "//" is a relative reference, as it is to a
+    # browser, so the next hop is the same host, looked up and screened like any other.
+    net = _Network(
+        monkeypatch,
+        {"service.example": [[_PUBLIC]]},
+        [[_response(302, [("Location", "http:foo")])], [_response()]],
+    )
+
+    response = fetch_with_ssrf_guard("http://service.example/a/x", timeout=5)
+
+    assert str(response.url) == "http://service.example/a/foo"
+    assert net.lookups == ["service.example", "service.example"]
+    assert [attempt[0] for attempt in net.attempts] == [_PUBLIC, _PUBLIC]
+    assert all(stream._closed for stream in net.streams)
 
 
 @pytest.mark.parametrize("target", ["10.0.0.5", "169.254.169.254"])
@@ -478,6 +504,8 @@ def test_no_proxy_targets_can_connect_directly(monkeypatch, no_proxy):
     [
         (".service.example", "https://service.example/x", False),
         (".service.example", "https://sub.service.example/x", True),
+        ("*.service.example", "https://service.example/x", False),
+        ("*.service.example", "https://sub.service.example/x", True),
         ("service.example", "https://sub.service.example/x", True),
         ("service.example", "https://otherservice.example/x", False),
         ("service.example:8443", "https://service.example/x", False),
@@ -487,6 +515,12 @@ def test_no_proxy_targets_can_connect_directly(monkeypatch, no_proxy):
         ("https://service.example", "https://sub.service.example/x", False),
         ("localhost", "http://sub.localhost/x", False),
         ("::1", "http://[::1]/x", True),
+        ("[::1]", "http://[::1]/x", True),
+        ("192.0.2.0/24", "http://192.0.2.7/x", True),
+        ("192.0.2.0/24", "http://198.51.100.7/x", False),
+        # An entry with a path excludes nothing, for this fetch as for every other client.
+        ("service.example/", "https://service.example/x", False),
+        ("localhost,/run/service.sock", "https://service.example/x", False),
     ],
 )
 def test_proxy_exclusions_match_the_url(monkeypatch, no_proxy, url, bypass):
@@ -494,6 +528,11 @@ def test_proxy_exclusions_match_the_url(monkeypatch, no_proxy, url, bypass):
     net = _Network(monkeypatch, {hostname: [[_PUBLIC]]}, [[_response()]])
     monkeypatch.setenv("ALL_PROXY", "http://proxy.example:8080")
     monkeypatch.setenv("NO_PROXY", no_proxy)
+
+    # The guard refuses exactly the URLs a client that reads the environment would proxy.
+    with httpx2.Client() as environment_client:
+        direct = environment_client._transport_for_url(httpx2.URL(url))
+        assert (direct is environment_client._transport) is bypass
 
     if bypass:
         response = fetch_with_ssrf_guard(url, timeout=5, allow_private_origin=True)
@@ -504,6 +543,25 @@ def test_proxy_exclusions_match_the_url(monkeypatch, no_proxy, url, bypass):
             fetch_with_ssrf_guard(url, timeout=5, allow_private_origin=True)
         assert net.lookups == []
         assert net.attempts == []
+
+
+@pytest.mark.parametrize(
+    ("proxy_variable", "url"),
+    [(None, "https://service.example/x"), ("HTTP_PROXY", "https://service.example/x")],
+    ids=["no-proxy-set", "proxy-for-another-scheme"],
+)
+def test_no_proxy_is_not_read_when_no_proxy_applies(monkeypatch, proxy_variable, url):
+    # httpx2 fails on a NO_PROXY entry it can't encode, and so does every client that reads the
+    # environment; a fetch no proxy applies to goes ahead.
+    net = _Network(monkeypatch, {"service.example": [[_PUBLIC]]}, [[_response()]])
+    monkeypatch.setenv("NO_PROXY", "localhost,xn--bcher-kva.example")
+    if proxy_variable:
+        monkeypatch.setenv(proxy_variable, "http://proxy.example:8080")
+
+    response = fetch_with_ssrf_guard(url, timeout=5)
+
+    assert response.content == b"ok"
+    assert len(net.attempts) == 1
 
 
 @pytest.mark.parametrize("url", ["http://[::1", "http://service.example:bad/x"])

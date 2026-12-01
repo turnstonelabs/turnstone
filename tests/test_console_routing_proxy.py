@@ -11,7 +11,12 @@ import httpx2
 import pytest
 from starlette.testclient import TestClient
 
-from tests._http_failure_cases import MAYBE_PROCESSED_REPLIES, UNSENT_REPLIES, time_out_reading
+from tests._http_failure_cases import (
+    MAYBE_PROCESSED_REPLIES,
+    UNSENT_REPLIES,
+    redirect_to,
+    time_out_reading,
+)
 from turnstone.console.collector import ClusterCollector
 from turnstone.console.router import ConsoleRouter, NodeRef
 from turnstone.core.rendezvous import NoAvailableNodeError
@@ -1191,6 +1196,17 @@ class TestRouteUpstreamUnreachable:
         resp, seen = self._post(path, kwargs, reply)
         assert resp.status_code == 502
         assert resp.json() == {"error": "upstream node node-a unreachable"}
+        assert seen == [f"http://a:8080{upstream}"]
+
+    @_FORWARDED
+    def test_a_redirect_httpx2_cannot_resolve_is_relayed(self, path, kwargs, upstream):
+        # The proxy doesn't follow redirects and httpx2 returns the 3xx as a reply, so the caller
+        # gets what was in front of the node, Location included.
+        resp, seen = self._post(
+            path, {**kwargs, "follow_redirects": False}, redirect_to("http:foo")
+        )
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "http:foo"
         assert seen == [f"http://a:8080{upstream}"]
 
     @MAYBE_PROCESSED_REPLIES

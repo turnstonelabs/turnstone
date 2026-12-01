@@ -87,11 +87,11 @@ async def _trickle(release: threading.Event) -> AsyncIterator[bytes]:
 
 
 class _Gate(BaseHTTPMiddleware):
-    """Misbehaves by path: a same-origin redirect, a redirect to another origin, a 307 with no
-    location whose body imitates the SDK's redirect text, an HTML page, a REST API's JSON, a
-    JSON-RPC error with a null id, a blank answer, an outage, a malformed catalog. And by state: a
-    bearer check, a dropped session, a method answered with an error status, a method that never
-    answers, a session end answered a byte at a time."""
+    """Misbehaves by path: a same-origin redirect, a redirect to another origin, a 307 whose body
+    imitates the SDK's redirect text with no location or with one httpx2 can't resolve, an HTML
+    page, a REST API's JSON, a JSON-RPC error with a null id, a blank answer, an
+    outage, a malformed catalog. And by state: a bearer check, a dropped session, a method answered
+    with an error status, a method that never answers, a session end answered a byte at a time."""
 
     def __init__(self, app: Any, upstream: Upstream) -> None:
         super().__init__(app)
@@ -103,10 +103,12 @@ class _Gate(BaseHTTPMiddleware):
             return Response(status_code=307, headers={"location": path[2:]})
         if path == "/elsewhere":
             return Response(status_code=307, headers={"location": "http://mcp.example/mcp"})
-        if path == "/no-location" and request.method == "POST":
+        if path in ("/no-location", "/unresolvable") and request.method == "POST":
             body = await request.json()
             error = {"code": -32600, "message": IMITATED_REDIRECT}
-            return JSONResponse({"jsonrpc": "2.0", "id": body.get("id"), "error": error}, 307)
+            headers = {"location": "http:foo"} if path == "/unresolvable" else None
+            answer = {"jsonrpc": "2.0", "id": body.get("id"), "error": error}
+            return JSONResponse(answer, 307, headers=headers)
         if path == "/docs":
             return HTMLResponse("<html><body>Read the docs</body></html>")
         if path == "/api":
@@ -502,6 +504,19 @@ def test_a_redirect_to_another_origin_names_where_it_leads(upstream: tuple[str, 
         "HTTP 307 Temporary Redirect: Redirect to http://mcp.example/mcp not followed; use that "
         "URL as the endpoint if it is the intended server",
         307,
+    )
+
+
+def test_a_redirect_httpx2_cannot_resolve_is_worded_from_its_status(
+    upstream: tuple[str, Upstream],
+) -> None:
+    """httpx2 builds no next request for it, so the transport neither follows nor names it and
+    reads the body as the answer: text there that reads like its redirect advice is the server's
+    own, and is not quoted."""
+    base, _ = upstream
+
+    assert probe_http_server(f"{base}/unresolvable", name="srv").failure == ConnectFailure(
+        "http", "HTTP 307 Temporary Redirect", 307
     )
 
 

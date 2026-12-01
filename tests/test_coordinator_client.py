@@ -20,8 +20,8 @@ import sqlalchemy as sa
 
 from tests._http_failure_cases import (
     MAYBE_PROCESSED_REPLIES,
-    UNREACHABLE_REPLIES,
     UNSENT_REPLIES,
+    UNUSABLE_REPLIES,
 )
 from turnstone.console.coordinator_client import (
     _ROUTE_PATHS,
@@ -508,6 +508,19 @@ def test_close_all_children_surfaces_http_error(sqlite_backend_factory):
     result = client.close_all_children()
     assert result["status"] == 500
     assert "error" in result
+
+
+@pytest.mark.parametrize("location", ["http:foo", "https://console.example/v1/x"])
+def test_a_redirect_reply_is_an_error(sqlite_backend_factory, location):
+    # The client doesn't follow redirects, so a 3xx from something in front of the console did
+    # nothing, whether or not its Location can be resolved.
+    client, captured = _mock_client(
+        lambda _req: httpx2.Response(302, headers={"Location": location}),
+        sqlite_backend_factory=sqlite_backend_factory,
+    )
+    result = client.close_all_children()
+    assert len(captured) == 1
+    assert result == {"error": "HTTP 302", "status": 302}
 
 
 @UNSENT_REPLIES
@@ -1040,7 +1053,7 @@ def test_inspect_degrades_to_storage_only_on_cluster_endpoint_503(populated_stor
     assert result["ws_id"] == "child-a"
 
 
-@UNREACHABLE_REPLIES
+@UNUSABLE_REPLIES
 def test_inspect_degrades_to_storage_only_when_the_console_is_unreachable(populated_storage, reply):
     """A transport error on the live-state fetch, or a reply httpx2 can't follow, takes the
     same degrade path."""
