@@ -45,7 +45,7 @@ definition that leaves `api_key` empty falls back to `OPENAI_API_KEY` from
 ### Fewer nodes
 
 Ten nodes is heavy on a laptop. Start a subset by naming the services (always
-include `postgres`, `console`, and `caddy`):
+include `postgres`, `console`, `caddy`, and at least one node):
 
 ```bash
 docker compose up postgres console caddy channel node-1 node-2 node-3
