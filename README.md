@@ -24,8 +24,8 @@ Named after the [Ruddy Turnstone](https://en.wikipedia.org/wiki/Ruddy_turnstone)
 </p>
 <p align="center"><sub><em>One controlled loop. The owner is the only writer of authority; the model is reached across a trust boundary; a refusal is a recorded no-op. Composition and the judge-as-harness recursion are left to <a href="HYPOTHESIS.md">the text</a>.</em></sub></p>
 
-```
-ℋ :  s_{n+1} ~ T(s_n)   for n < τ_H
+```math
+\Huge ℋ: \; s_{n+1} \sim T(s_n) \; \text{for} \; n < τ_H
 ```
 
 [**the primer →**](PRIMER.md) · [**the formalism →**](HYPOTHESIS.md)
