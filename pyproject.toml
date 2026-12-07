@@ -82,7 +82,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/turnstonelabs/turnstone"
+Homepage = "https://arenaria.ai"
 Repository = "https://github.com/turnstonelabs/turnstone"
 Issues = "https://github.com/turnstonelabs/turnstone/issues"
 
