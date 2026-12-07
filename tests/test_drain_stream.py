@@ -9,6 +9,10 @@ provider_blocks, trailing-citation fold).
 
 from __future__ import annotations
 
+import sys
+import types
+
+import anthropic
 import httpx2
 import openai
 import pytest
@@ -432,8 +436,8 @@ class TestInfoDelta:
 
 
 class TestTransportGuarded:
-    """``transport_guarded`` — drain's conversion rule for consumers that
-    keep streaming semantics (the interactive loop)."""
+    """``transport_guarded`` — the one conversion rule; ``drain_stream`` applies it to every
+    ``model_turn`` call."""
 
     @pytest.mark.parametrize(
         "exc_cls",
@@ -516,17 +520,57 @@ class TestTransportGuarded:
         "cause",
         [None, ValueError("bad application state"), httpx2.DecodingError("invalid encoding")],
     )
-    def test_sdk_connection_error_without_transport_cause_propagates(self, finished, cause):
-        error = openai.APIConnectionError(request=httpx2.Request("POST", "https://example.com"))
+    @pytest.mark.parametrize(
+        "sdk_error_cls",
+        [openai.APIConnectionError, anthropic.APIConnectionError],
+        ids=["openai", "anthropic"],
+    )
+    def test_sdk_connection_error_without_transport_cause_propagates(
+        self, sdk_error_cls, finished, cause
+    ):
+        error = sdk_error_cls(request=httpx2.Request("POST", "https://example.com"))
 
         def chunks():
             yield StreamChunk(content_delta="answer", finish_reason="stop" if finished else None)
             raise error from cause
 
-        with pytest.raises(openai.APIConnectionError) as excinfo:
+        with pytest.raises(sdk_error_cls) as excinfo:
             list(transport_guarded(chunks()))
         assert excinfo.value is error
         assert excinfo.value.__cause__ is cause
+
+    @pytest.mark.parametrize(
+        ("importing", "sdk_error_cls"),
+        [("anthropic", openai.APIConnectionError), ("openai", anthropic.APIConnectionError)],
+        ids=["anthropic-importing", "openai-importing"],
+    )
+    def test_an_sdk_mid_import_in_another_thread_leaves_the_guard_working(
+        self, monkeypatch, importing, sdk_error_cls
+    ):
+        # sys.modules holds a module from the start of its first import, before the SDK binds
+        # APIConnectionError. The lookup runs as the guard's except expression for every
+        # exception that crosses it, so a half-imported SDK must not turn another stream's wire
+        # death, or a Stop, into an AttributeError.
+        monkeypatch.setitem(sys.modules, importing, types.ModuleType(importing))
+        wire = httpx2.ReadError("wire died")
+
+        def dying():
+            yield StreamChunk(content_delta="partial")
+            raise sdk_error_cls(request=httpx2.Request("POST", "https://example.com")) from wire
+
+        with pytest.raises(IncompleteStreamError) as excinfo:
+            list(transport_guarded(dying()))
+        assert excinfo.value.__cause__ is wire
+
+        class Stop(BaseException):
+            pass
+
+        def stopped():
+            yield StreamChunk(content_delta="partial")
+            raise Stop
+
+        with pytest.raises(Stop):
+            list(transport_guarded(stopped()))
 
 
 class TestErrorPropagation:
@@ -545,10 +589,8 @@ class TestErrorPropagation:
         assert result.usage is None
 
     def test_transport_error_becomes_retryable_incomplete(self):
-        # Streaming moves the body read out of the SDK's wrapped request:
-        # a mid-body wire failure surfaces as a raw httpx2 TransportError
-        # no retry predicate recognizes. The drain re-raises it (chained,
-        # message preserved) as the retryable IncompleteStreamError.
+        # A bare mid-body transport death, the shape the guard also unwraps an SDK connection error
+        # to, is re-raised (chained, message preserved) as the retryable IncompleteStreamError.
         def chunks():
             yield StreamChunk(content_delta="partial")
             raise httpx2.RemoteProtocolError("peer closed connection")

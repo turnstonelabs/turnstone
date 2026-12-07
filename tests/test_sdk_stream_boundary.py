@@ -7,12 +7,11 @@ transports (no network, no live backend):
    produces no re-request. The supported SDK (>=3.14.1) wraps ``httpx2``
    transport errors in ``APIConnectionError`` or its ``APITimeoutError``
    subclass, retaining the transport cause.
-2. Anthropic v2's ``messages.stream()`` helper propagates the ``httpx2``
-   shape unwrapped with no SDK re-request.
-3. Closing an OpenAI v3 or Anthropic v2 default client from another thread
-   while a read is blocked (the ``ModelRegistry.reload()`` shape) completes
-   safely; a later wire release surfaces as a raw or SDK-wrapped
-   ``httpx2.TransportError`` on the blocked ``next()``. The production
+2. Anthropic's ``messages.stream()`` helper (>=2.17) wraps a mid-body ``httpx2`` transport error the
+   same way, retaining the transport cause, with no SDK re-request.
+3. Closing an OpenAI v3 or Anthropic v2 default client from another thread while a read is blocked
+   (the ``ModelRegistry.reload()`` shape) completes safely; a later wire release surfaces as an
+   SDK-wrapped ``httpx2.TransportError`` on the blocked ``next()``. The production
    ``transport_guarded`` seam must normalize it before the retry gate.
 4. OpenAI v3 raises real HTTP errors before returning a stream, while an HTTP
    200 ``application/json`` response becomes an empty iterator unless the
@@ -802,87 +801,7 @@ def test_openai_v3_responses_midbody_death_preserves_transport_cause_and_no_rere
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("surface", ["chat", "responses"])
-@pytest.mark.parametrize(
-    ("error_name", "sdk_error_cls"),
-    [("ReadError", openai.APIConnectionError), ("ReadTimeout", openai.APITimeoutError)],
-)
-@pytest.mark.parametrize("finished", [False, True])
-def test_openai_stream_transport_error_preserves_finish_semantics(
-    surface, error_name, sdk_error_cls, finished, caplog
-):
-    """Exercise SDK wrapping, adapter iteration, and the shared drain together."""
-    from turnstone.core.providers import (
-        IncompleteStreamError,
-        create_provider,
-        drain_stream,
-    )
-
-    requests: list = []
-    error = getattr(httpx2, error_name)("wire died")
-    payload = CHAT_CHUNK if surface == "chat" else RESPONSES_EVENT
-    if finished:
-        terminal = (
-            {
-                "id": "x",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": "m",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            }
-            if surface == "chat"
-            else {
-                "type": "response.completed",
-                "sequence_number": 1,
-                "response": {"id": "x", "status": "completed", "output": []},
-            }
-        )
-        payload += "data: " + json.dumps(terminal) + LF + LF
-
-    def handler(request):
-        requests.append(request)
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            stream=_Httpx2DyingStream(payload.encode(), error),
-        )
-
-    with openai.OpenAI(
-        api_key="probe",
-        base_url="http://probe.invalid/v1",
-        http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
-        max_retries=2,
-    ) as client:
-        provider = create_provider("openai-compatible", api_surface=surface)
-        cancel_ref: list = []
-        chunks = provider.create_streaming(
-            client=client,
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            cancel_ref=cancel_ref,
-        )
-        assert len(cancel_ref) == 1
-        if finished:
-            result = drain_stream(chunks)
-            assert result.content == "hello"
-            assert result.finish_reason == "stop"
-            assert result.usage is None
-            blips = [r.message for r in caplog.records if "stream.post_finish_blip" in r.message]
-            assert len(blips) == 1
-            assert error_name in blips[0]
-            assert "usage_captured" in blips[0] and "False" in blips[0]
-        else:
-            with pytest.raises(IncompleteStreamError, match=error_name) as excinfo:
-                drain_stream(chunks)
-            assert excinfo.value.__cause__ is error
-            sdk_error = excinfo.value.__context__
-            assert type(sdk_error) is sdk_error_cls
-            assert sdk_error.__cause__ is error
-            assert type(excinfo.value).__name__ in provider.retryable_error_names
-    assert len(requests) == 1
-
-
-def test_anthropic_midbody_death_is_unwrapped_httpx2_error_and_no_rerequest():
+def test_anthropic_midbody_death_preserves_transport_cause_and_no_rerequest():
     requests: list = []
     client = anthropic.Anthropic(
         api_key="probe",
@@ -897,16 +816,132 @@ def test_anthropic_midbody_death_is_unwrapped_httpx2_error_and_no_rerequest():
         client.messages.stream(
             model="m", max_tokens=64, messages=[{"role": "user", "content": "hi"}]
         ) as stream,
-        pytest.raises(httpx2.ReadError) as excinfo,
+        pytest.raises(anthropic.APIConnectionError) as excinfo,
     ):
         for event in stream:
             if getattr(event, "type", "") == "content_block_delta":
                 delta = getattr(event, "delta", None)
                 if getattr(delta, "type", "") == "text_delta":
                     texts.append(delta.text)
-    assert type(excinfo.value).__name__ == "ReadError"
-    assert isinstance(excinfo.value, httpx2.TransportError)
-    assert texts == ["hello"]
+    assert type(excinfo.value) is anthropic.APIConnectionError
+    assert type(excinfo.value.__cause__) is httpx2.ReadError
+    assert texts == ["hello"]  # the request succeeded; the BODY died
+    assert len(requests) == 1  # max_retries never re-requested mid-body
+
+
+@pytest.mark.parametrize("lane", ["chat", "responses", "anthropic"])
+@pytest.mark.parametrize(
+    ("error_name", "sdk_error_name"),
+    [("ReadError", "APIConnectionError"), ("ReadTimeout", "APITimeoutError")],
+)
+@pytest.mark.parametrize("finished", [False, True])
+def test_stream_transport_error_preserves_finish_semantics(
+    lane, error_name, sdk_error_name, finished, caplog
+):
+    """Exercise SDK wrapping, adapter iteration, and the shared drain together."""
+    from tests._session_helpers import log_has_field
+    from turnstone.core.providers import (
+        IncompleteStreamError,
+        create_provider,
+        drain_stream,
+    )
+
+    requests: list = []
+    error = getattr(httpx2, error_name)("wire died")
+    if lane == "chat":
+        payload = CHAT_CHUNK
+        finish_events = [
+            {
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+        ]
+    elif lane == "responses":
+        payload = RESPONSES_EVENT
+        finish_events = [
+            {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": {"id": "x", "status": "completed", "output": []},
+            }
+        ]
+    else:
+        payload = ANTHROPIC_EVENTS
+        # The stop reason rides message_delta; the wire dies before message_stop.
+        finish_events = [
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 2},
+            },
+        ]
+    if finished:
+        for event in finish_events:
+            # Anthropic names each event; the OpenAI lanes send bare data lines.
+            name = "event: " + event["type"] + LF if lane == "anthropic" else ""
+            payload += name + "data: " + json.dumps(event) + LF + LF
+
+    def handler(request):
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_Httpx2DyingStream(payload.encode(), error),
+        )
+
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
+    if lane == "anthropic":
+        sdk = anthropic
+        client = anthropic.Anthropic(
+            api_key="probe", base_url="http://probe.invalid", http_client=http_client, max_retries=2
+        )
+        provider = create_provider("anthropic")
+    else:
+        sdk = openai
+        client = openai.OpenAI(
+            api_key="probe",
+            base_url="http://probe.invalid/v1",
+            http_client=http_client,
+            max_retries=2,
+        )
+        provider = create_provider("openai-compatible", api_surface=lane)
+    with client:
+        cancel_ref: list = []
+        chunks = provider.create_streaming(
+            client=client,
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            cancel_ref=cancel_ref,
+        )
+        assert len(cancel_ref) == 1
+        if finished:
+            result = drain_stream(chunks)
+            assert result.content == "hello"
+            assert result.finish_reason == "stop"
+            # Anthropic reports usage in message_start and message_delta, both ahead of the death;
+            # the OpenAI lanes' usage chunk trails the finish, so the blip costs it.
+            usage_captured = lane == "anthropic"
+            if usage_captured:
+                assert result.usage is not None
+                assert result.usage.completion_tokens == 2
+            else:
+                assert result.usage is None
+            blips = [r for r in caplog.records if "stream.post_finish_blip" in r.getMessage()]
+            assert len(blips) == 1
+            assert log_has_field(blips[0], "error_type", error_name)
+            assert log_has_field(blips[0], "usage_captured", usage_captured)
+        else:
+            with pytest.raises(IncompleteStreamError, match=error_name) as excinfo:
+                drain_stream(chunks)
+            assert excinfo.value.__cause__ is error
+            sdk_error = excinfo.value.__context__
+            assert type(sdk_error) is getattr(sdk, sdk_error_name)
+            assert sdk_error.__cause__ is error
+            assert type(excinfo.value).__name__ in provider.retryable_error_names
     assert len(requests) == 1
 
 

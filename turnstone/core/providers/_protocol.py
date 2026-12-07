@@ -8,6 +8,7 @@ knowing provider-specific details.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -324,16 +325,33 @@ def has_reasoning_bearing_block(blocks: list[dict[str, Any]]) -> bool:
     )
 
 
+def _wire_death_errors() -> tuple[type[Exception], ...]:
+    """The exceptions a mid-body wire death surfaces as.
+
+    A bare ``httpx2.TransportError``, or the ``APIConnectionError`` an SDK chains from one
+    (``APITimeoutError`` is a subclass in both SDKs).  An SDK's exception can only arrive once that
+    SDK is imported, so reading the loaded modules covers every one that can reach the guard without
+    importing either SDK: a process that never uses one never pays to load it.  A module another
+    thread is still importing has not bound the class yet and is skipped; none of its exceptions can
+    exist before that import completes.  This runs as the guard's ``except`` expression, for every
+    exception that crosses it, a Stop included, so it must never raise.
+    """
+    import httpx2  # noqa: PLC0415
+
+    loaded = (sys.modules.get("openai"), sys.modules.get("anthropic"))
+    found = (getattr(sdk, "APIConnectionError", None) for sdk in loaded)
+    return (httpx2.TransportError,) + tuple(cls for cls in found if cls is not None)
+
+
 def transport_guarded(chunks: Iterator[StreamChunk]) -> Iterator[StreamChunk]:
     """Normalize mid-body transport deaths on a ``create_streaming`` iterator.
 
-    A mid-body wire death (connection drop, TLS record failure, read
-    timeout) surfaces as a bare transport error or an OpenAI
-    ``APIConnectionError`` / ``APITimeoutError`` chained from it.  The
-    OpenAI v3 and Anthropic v2 clients Turnstone builds use ``httpx2``.
-    This wrapper is the one conversion rule for both SDK shapes, reusable
-    by consumers that keep streaming semantics (the interactive loop);
-    :func:`drain_stream` applies it for the single-shot lanes.
+    A mid-body wire death (connection drop, TLS record failure, read timeout) surfaces as a bare
+    ``httpx2`` transport error or as an SDK ``APIConnectionError`` / ``APITimeoutError`` chained
+    from one: OpenAI v3 wraps it that way, and so does Anthropic from 2.17.  Both SDK clients
+    Turnstone builds run on ``httpx2``.  This wrapper is the one conversion rule for every shape:
+    :func:`drain_stream` applies it to every ``model_turn`` call, the interactive loop's included,
+    and a consumer that iterates a stream itself can reuse it.
 
     - A ``TransportError`` BEFORE any finish reason re-raises (chained)
       as the retryable :class:`IncompleteStreamError`.
@@ -344,9 +362,8 @@ def transport_guarded(chunks: Iterator[StreamChunk]) -> Iterator[StreamChunk]:
     - Everything else — chunks, exhaustion, non-transport exceptions —
       passes through untouched.
     """
-    # Keep the transport library and SDK off the dataclass-only import path.
+    # Keep the transport library off the dataclass-only import path.
     import httpx2  # noqa: PLC0415
-    import openai  # noqa: PLC0415
 
     finish_seen = False
     usage_seen = False
@@ -356,11 +373,11 @@ def transport_guarded(chunks: Iterator[StreamChunk]) -> Iterator[StreamChunk]:
             sc = next(iterator)
         except StopIteration:
             return
-        except (httpx2.TransportError, openai.APIConnectionError) as exc:
+        except _wire_death_errors() as exc:
             transport_exc = exc
-            if isinstance(exc, openai.APIConnectionError):
-                # APITimeoutError is a subclass. Only a proven transport cause
-                # gets post-finish tolerance; other SDK failures pass through.
+            if not isinstance(exc, httpx2.TransportError):
+                # An SDK connection error. Only a proven transport cause gets post-finish tolerance;
+                # other SDK failures pass through.
                 if not isinstance(exc.__cause__, httpx2.TransportError):
                     raise
                 transport_exc = exc.__cause__
@@ -468,9 +485,9 @@ def drain_stream(
       lane's unconditional byte-match append.)
 
     Raises whatever the underlying stream raises — retry/deadline/fallback policy stays with the
-    caller, exactly as with the old non-streaming transport — EXCEPT httpx2 transport failures,
-    normalized by :func:`transport_guarded` (the one conversion rule, shared with the interactive
-    loop): a mid-body death before the finish reason is re-raised (chained) as
+    caller, exactly as with the old non-streaming transport — EXCEPT httpx2 transport failures, bare
+    or wrapped in an SDK connection error, normalized by :func:`transport_guarded` (the one
+    conversion rule): a mid-body death before the finish reason is re-raised (chained) as
     :class:`IncompleteStreamError`, restoring the wire-blip retryability the non-streaming transport
     had, and a post-finish blip ends the stream cleanly so the completed result is kept.
     """

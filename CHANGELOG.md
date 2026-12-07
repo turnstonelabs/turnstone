@@ -10,6 +10,24 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-06]
+
+### Changed
+
+- **anthropic 2.17.0 is the minimum, and an Anthropic reply whose connection
+  drops mid-response is handled as before.** From 2.17.0 the SDK reports the
+  drop as its own connection error, where earlier releases passed the HTTP
+  library's error through, and Turnstone did not recognize that error as a
+  mid-response drop: a drop after the reply had finished was treated as a failed
+  request instead of ending the reply cleanly, and a drop the retries could not
+  recover was reported as an unreachable backend or a timeout. Installs that
+  resolved anthropic 2.17.0 were affected; images built from the lock were not.
+- **Images and other installs from the lock move to anthropic 2.17.0.** An
+  Anthropic API error now shows the API's own message and request ID instead of
+  the whole response body, and a failure while an Anthropic reply is read that
+  is not a dropped connection, such as a body that cannot be decoded, is retried
+  as a connection error.
+
 ## [2026-11-30]
 
 ### Changed
