@@ -1062,15 +1062,16 @@ class TestNextCronRunsInZone:
         assert runs == ["2026-11-01T05:00:00", "2026-11-01T07:00:00", "2026-11-02T06:00:00"]
 
     def test_shorthand_names_a_time_too(self) -> None:
-        # Havana's daylight time ends 2026-11-01 at 01:00, so midnight
-        # repeats; "@daily" is the same time of day as "0 0 * * *".
+        # Havana's daylight time ended 2025-11-02 at 01:00, so midnight repeated; "@daily" is the
+        # same time of day as "0 0 * * *".  The transition is a past one: zone rules for future
+        # dates change (tzdata 2026f cancelled Cuba's 2026-11-01 fall-back).
         runs = next_cron_runs(
             "@daily",
             3,
             "America/Havana",
-            start=self._start("2026-11-01T02:00:00+00:00"),
+            start=self._start("2025-11-02T02:00:00+00:00"),
         )
-        assert runs == ["2026-11-01T04:00:00", "2026-11-02T05:00:00", "2026-11-03T05:00:00"]
+        assert runs == ["2025-11-02T04:00:00", "2025-11-03T05:00:00", "2025-11-04T05:00:00"]
 
     def test_the_scheduler_advance_skips_the_repeated_hour(self) -> None:
         # The scheduler computes the next run seconds after a firing: from

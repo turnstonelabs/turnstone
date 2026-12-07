@@ -1239,12 +1239,13 @@ reduction on cache hits, 1.25x write on first turn). Cache metrics (`cache_creat
 `cache_read_input_tokens`) are extracted from the stream's usage events. The `anthropic` SDK is a
 core dependency — the Anthropic provider is first-class alongside OpenAI.
 
-The Anthropic provider requires SDK v2 (`anthropic>=2,<3`), which sends API
-version `2026-10-21`. Its default client runs on HTTPX2, so a mid-body
-connection death escapes `messages.stream()` as an `httpx2` transport error
-and `transport_guarded` normalizes it into the retryable
-`IncompleteStreamError` exactly as for the OpenAI v3 lanes; anything handed to
-the client (`http_client`, timeouts, transports) must be an `httpx2` object.
+The Anthropic provider requires SDK v2 at 2.17 or later (`anthropic>=2.17,<3`),
+which sends API version `2026-10-21`. Its default client runs on HTTPX2, and a
+mid-body connection death escapes `messages.stream()` as `APIConnectionError`
+(or its `APITimeoutError` subclass) chained from the `httpx2` transport error,
+the same shape the OpenAI v3 lanes raise; `transport_guarded` normalizes both
+into the retryable `IncompleteStreamError`. Anything handed to the client
+(`http_client`, timeouts, transports) must be an `httpx2` object.
 API version `2026-10-21` refuses `temperature`, `top_p` and `top_k` on every
 model, even at their defaults, so the `anthropic` lane never sends a
 temperature, whatever a definition's capabilities claim. The
