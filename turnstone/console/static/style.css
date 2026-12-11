@@ -2450,6 +2450,7 @@ h3.skill-spec-heading {
 }
 
 /* Input column */
+.settings-input textarea,
 .settings-input input[type="text"],
 .settings-input input[type="number"],
 .settings-input input[type="password"],
@@ -2465,6 +2466,10 @@ h3.skill-spec-heading {
   max-width: 300px;
   box-sizing: border-box;
 }
+.settings-input textarea {
+  max-width: none;
+  resize: vertical;
+}
 /* Hide number spin buttons (Firefox + WebKit) */
 .settings-input input[type="number"] {
   -moz-appearance: textfield;
@@ -2475,6 +2480,7 @@ h3.skill-spec-heading {
   margin: 0;
 }
 
+.settings-input textarea:focus,
 .settings-input input:focus,
 .settings-input select:focus {
   border-color: var(--accent);
