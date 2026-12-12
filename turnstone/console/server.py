@@ -14802,7 +14802,7 @@ async def _notify_nodes_model_reload(request: Request) -> dict[str, Any]:
         node_id = node.get("node_id", "")
         url = node.get("server_url", "")
         if not url:
-            return node_id, None
+            return node_id, {"error": "missing server URL"}
         async with sem:
             try:
                 resp = await client.post(
@@ -14810,13 +14810,38 @@ async def _notify_nodes_model_reload(request: Request) -> dict[str, Any]:
                     headers=headers,
                     timeout=30,
                 )
-                return node_id, resp.json()
+                reply = resp.json()
+                if not isinstance(reply, dict) or (resp.is_error and reply.get("status") == "ok"):
+                    return node_id, {"error": "invalid reload response"}
+                return node_id, reply
             except Exception as exc:
                 log.debug("Failed to notify node %s for model reload", node_id, exc_info=True)
                 return node_id, {"error": str(exc)}
 
     results = await asyncio.gather(*[_notify(n) for n in nodes])
     return {nid: data for nid, data in results if data is not None}
+
+
+def _node_sync_summary(results: dict[str, Any]) -> dict[str, list[str]]:
+    """Report node IDs only. A partial registry is not a successful sync."""
+    synced, failed = [], []
+    for node_id, reply in results.items():
+        if isinstance(reply, dict) and reply.get("status") == "ok" and not reply.get("skipped"):
+            synced.append(node_id)
+        else:
+            failed.append(node_id)
+    return {"synced": synced, "failed": failed}
+
+
+async def _sync_saved_models(request: Request) -> dict[str, Any]:
+    """The write has committed. Bound the wait and never make a failed sync look like a failed save."""
+    try:
+        async with asyncio.timeout(30):
+            results = await _notify_nodes_model_reload(request)
+        return _node_sync_summary(results)
+    except Exception as exc:
+        log.warning("Model sync unavailable after save: %s", type(exc).__name__)
+        return {"unavailable": True}
 
 
 # The routing settings that name one model and fail closed when it isn't
@@ -15497,6 +15522,7 @@ async def admin_create_model_definition(request: Request) -> JSONResponse:
         payload["default_pinned"] = pinned
     if registry_warning:
         payload["registry_warning"] = registry_warning
+    payload["node_sync"] = await _sync_saved_models(request)
     return JSONResponse(payload)
 
 
@@ -15876,6 +15902,8 @@ async def admin_update_model_definition(request: Request) -> JSONResponse:
         payload["default_pinned"] = pinned
     if registry_warning:
         payload["registry_warning"] = registry_warning
+    if updates:
+        payload["node_sync"] = await _sync_saved_models(request)
     return JSONResponse(payload)
 
 
@@ -15947,6 +15975,7 @@ async def admin_delete_model_definition(request: Request) -> JSONResponse:
     payload: dict[str, Any] = {"status": "ok", "definition_id": definition_id}
     if registry_warning:
         payload["registry_warning"] = registry_warning
+    payload["node_sync"] = await _sync_saved_models(request)
     return JSONResponse(payload)
 
 
@@ -15988,7 +16017,11 @@ async def admin_model_reload(request: Request) -> JSONResponse:
     # a refused console swap, or a load that skipped stored definitions, must
     # not read as unqualified success. Same surfacing as the create/update twins.
     registry_warning = _coord_registry_warning(request.app.state)
-    payload: dict[str, Any] = {"status": "ok", "results": results}
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "results": results,
+        "node_sync": _node_sync_summary(results),
+    }
     if registry_warning:
         payload["registry_warning"] = registry_warning
     return JSONResponse(payload)

@@ -6470,7 +6470,7 @@ function _pollInstallStatus(serverId, serverName, attempt) {
 let _modelDefs = [];
 let _modelDefaultAlias = "";
 // Seconds between the timed reloads nodes run while a secret store is
-// configured (0 when only Sync to Nodes reloads them).
+// configured (0 when periodic refresh is off).
 let _modelAutoSyncSeconds = 0;
 let _modelSyncPendingTimer = null;
 // Dynamic-auth affordance data, fetched from the admin.mcp-gated
@@ -8370,7 +8370,7 @@ function submitCreateModel() {
       hideCreateModelModal();
       const toast = _modelSaveToast(!!editId, d);
       showToast(toast.message, toast.type);
-      _flagModelSyncPending();
+      _updateModelSyncMarker(d);
       loadAdminModels();
     })
     .catch(function (e) {
@@ -8431,7 +8431,7 @@ function _deleteModelDefinition(did) {
       // caveat as save).
       const toast = _modelActionToast("Model deleted", d);
       showToast(toast.message, toast.type);
-      _flagModelSyncPending();
+      _updateModelSyncMarker(d);
       loadAdminModels();
     })
     .catch(function (e) {
@@ -8470,11 +8470,30 @@ function _modelActionToast(baseMsg, body) {
   const msg = pinned
     ? baseMsg + "; '" + pinned + "' is now the default model"
     : baseMsg;
-  const warning = body && body.registry_warning;
-  if (warning) {
-    return { message: msg + " — " + warning, type: "warn" };
+  const sync = body && body.node_sync;
+  const warnings = [];
+  if (body && body.registry_warning) warnings.push(body.registry_warning);
+  if (sync && sync.unavailable) {
+    warnings.push("Node sync unavailable. Retry with Sync to Nodes.");
+  } else if (sync && sync.failed.length) {
+    warnings.push(
+      "Incomplete sync on " + sync.failed.join(", ") + ". Retry with Sync to Nodes.",
+    );
   }
-  return { message: msg, type: undefined };
+  const count = sync && sync.synced && sync.synced.length;
+  const summary = count
+    ? msg + ", synced " + count + (count === 1 ? " node" : " nodes")
+    : msg;
+  if (warnings.length) {
+    return { message: summary + " — " + warnings.join(" "), type: "warn" };
+  }
+  return { message: summary, type: undefined };
+}
+
+function _updateModelSyncMarker(body) {
+  const sync = body.node_sync;
+  if (!sync || sync.unavailable || sync.failed.length) _flagModelSyncPending();
+  else _clearModelSyncPending();
 }
 
 // Toast for a successful model save, pure — the create/update variant of
@@ -9298,7 +9317,7 @@ function reloadModelNodes() {
       // stored definitions.
       const toast = _modelActionToast("Model reload dispatched", d);
       showToast(toast.message, toast.type);
-      _clearModelSyncPending();
+      _updateModelSyncMarker(d);
       loadAdminModels();
     })
     .catch(function () {
