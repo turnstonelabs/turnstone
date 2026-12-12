@@ -972,6 +972,7 @@ function createCoordinatorPane(root, wsId, opts) {
     }
     const body = document.createElement("div");
     body.className = "msg-body";
+    if (role === "user") body.dir = "auto";
     setSafeHtml(body, html);
     el.appendChild(body);
     // Every assistant bubble gets a persistent copy button at creation
@@ -5480,6 +5481,7 @@ function createCoordinatorPane(root, wsId, opts) {
 
     const textarea = document.createElement("textarea");
     textarea.className = "msg-edit-textarea";
+    textarea.dir = "auto";
     textarea.setAttribute("aria-label", "Edit message text");
     textarea.value = originalText;
     textarea.rows = Math.min(originalText.split("\n").length + 1, 8);
