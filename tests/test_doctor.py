@@ -660,6 +660,7 @@ class TestFamilyOf:
             ("openai", "openai"),
             ("openai-compatible", "openai"),
             ("xai", "openai"),
+            ("mistral", "openai"),
             ("anthropic", "anthropic"),
             ("anthropic-compatible", "anthropic"),
             ("Anthropic", "anthropic"),

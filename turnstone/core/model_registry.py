@@ -2188,6 +2188,35 @@ def _select_best_model(model_ids: list[str], provider: str) -> str:
             return grok_base_models[0][1]
         return model_ids[0]
 
+    if provider == "mistral":
+        # Prefer the flagship generalist line — mistral-large, then
+        # mistral-medium, mistral-small, magistral.  Within a family a short
+        # numeric version (mistral-large-4-0) beats a YYMM date stamp
+        # (mistral-large-2512) and a ``-latest`` alias (no version); among
+        # versions, highest wins.  Tuple-of-ints version ordering, same
+        # rationale as the xai branch.
+        family_order = ("mistral-large", "mistral-medium", "mistral-small", "magistral")
+        candidates: list[tuple[int, int, tuple[int, ...], str]] = []
+        for m in model_ids:
+            for rank, family in enumerate(family_order):
+                if m == family or m.startswith(family + "-"):
+                    rest = m[len(family) + 1 :].split("-")[0]
+                    try:
+                        version = _version_tuple(rest) if rest else ()
+                    except ValueError:
+                        version = ()
+                    dated = int(any(c >= 100 for c in version))
+                    candidates.append((rank, dated, version, m))
+                    break
+        if candidates:
+            # Stable sorts, narrowest key last: highest version first, then
+            # real versions before date stamps, then the best family.
+            candidates.sort(key=lambda x: x[2], reverse=True)
+            candidates.sort(key=lambda x: x[1])
+            candidates.sort(key=lambda x: x[0])
+            return candidates[0][3]
+        return model_ids[0]
+
     if provider == "openai":
         # Prefer base gpt-N.N (not mini/nano/pro/codex/chat variants).
         # Same tuple-of-ints rationale as the xai branch — guards
@@ -2225,16 +2254,16 @@ def _positive_int(value: Any) -> int | None:
 def _extract_context_window(model_obj: Any, provider: str) -> int | None:
     """Extract context window from a model object returned by ``/v1/models``.
 
-    Handles Anthropic and xAI (static capability tables) and the keys the
-    OpenAI-compatible servers and gateways put on a model card: vLLM, NIM
-    and SGLang (``max_model_len``); OpenRouter, Together and Fireworks
-    (``context_length``, OpenRouter also under ``top_provider``); Groq
-    (``context_window``); Mistral (``max_context_length``); llama.cpp
-    (``meta.n_ctx_train``). Ollama, LM Studio, LiteLLM and DeepSeek put
-    nothing on the OpenAI path, and neither do the cloud-hosted paths —
-    Azure OpenAI deployments, Bedrock's and Vertex AI's OpenAI-compatible
-    endpoints, OCI Generative AI, Databricks serving — so those definitions
-    need an explicit window. Returns ``None`` when not available.
+    Handles Anthropic, xAI and Mistral (static capability tables) and the
+    keys the OpenAI-compatible servers and gateways put on a model card:
+    vLLM, NIM and SGLang (``max_model_len``); OpenRouter, Together and
+    Fireworks (``context_length``, OpenRouter also under ``top_provider``);
+    Groq (``context_window``); llama.cpp (``meta.n_ctx_train``). Ollama, LM
+    Studio, LiteLLM and DeepSeek put nothing on the OpenAI path, and neither
+    do the cloud-hosted paths — Azure OpenAI deployments, Bedrock's and
+    Vertex AI's OpenAI-compatible endpoints, OCI Generative AI, Databricks
+    serving — so those definitions need an explicit window. Returns
+    ``None`` when not available.
     """
     if provider == "anthropic":
         from turnstone.core.providers._anthropic import AnthropicProvider
@@ -2244,6 +2273,10 @@ def _extract_context_window(model_obj: Any, provider: str) -> int | None:
         from turnstone.core.providers._xai import lookup_grok_capabilities
 
         return lookup_grok_capabilities(model_obj.id).context_window
+    if provider == "mistral":
+        from turnstone.core.providers._mistral import lookup_mistral_capabilities
+
+        return lookup_mistral_capabilities(model_obj.id).context_window
     model_data = model_obj.model_dump()
     for key in ("max_model_len", "context_length", "context_window", "max_context_length"):
         found = _positive_int(model_data.get(key))
@@ -2393,6 +2426,13 @@ def probe_model_endpoint(
             if known is not None:
                 result["context_window"] = known["context_window"]
             result["server_type"] = "xai"
+        elif provider == "mistral":
+            from turnstone.core.providers import lookup_model_capabilities
+
+            known = lookup_model_capabilities("mistral", inspect_id)
+            if known is not None:
+                result["context_window"] = known["context_window"]
+            result["server_type"] = "mistral"
         elif provider == "anthropic-compatible":
             # No static table for local models; vLLM exposes max_model_len
             # as an extra field the Anthropic SDK preserves (extra="allow").
@@ -2458,6 +2498,8 @@ def _detect_openai_compat(
         result["server_type"] = "openai"
     elif base_url and (_hostname == "api.x.ai" or _hostname.endswith(".x.ai")):
         result["server_type"] = "xai"
+    elif base_url and (_hostname == "api.mistral.ai" or _hostname.endswith(".mistral.ai")):
+        result["server_type"] = "mistral"
     elif meta is not None and "n_ctx_train" in meta:
         result["server_type"] = "llama.cpp"
     elif "sglang" in owned_by.lower():

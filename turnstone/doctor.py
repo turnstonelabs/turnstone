@@ -106,7 +106,7 @@ _SECRET_CONFIG_KEYS: frozenset[str] = frozenset(
 
 # Model providers doctor's built-in _DoctorLLM can drive, grouped by wire family.
 _ANTHROPIC_PROVIDERS: frozenset[str] = frozenset({"anthropic", "anthropic-compatible"})
-_OPENAI_PROVIDERS: frozenset[str] = frozenset({"openai", "openai-compatible", "xai"})
+_OPENAI_PROVIDERS: frozenset[str] = frozenset({"openai", "openai-compatible", "xai", "mistral"})
 
 # read_file refuses to dump raw key/cert material outright, and caps large reads
 # so a big log can't flood the model's context.

@@ -64,7 +64,9 @@ _ROLE_CAPABILITY: dict[str, str] = {
 # whose protocol has NO audio content block, so they can't serve audio in ANY
 # role — gated out here.  Mirrors the OpenAI-lane split in
 # turnstone.core.providers and the JS ``_providerCarriesAudio`` in admin.js.
-_AUDIO_SDK_PROVIDERS: frozenset[str] = frozenset({"openai", "openai-compatible", "google", "xai"})
+_AUDIO_SDK_PROVIDERS: frozenset[str] = frozenset(
+    {"openai", "openai-compatible", "google", "xai", "mistral"}
+)
 
 # Known-model-name hints for capability inference. The explicit
 # ``capabilities`` flag is ALWAYS canonical (see ``model_supports_role``); these
