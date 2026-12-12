@@ -3946,10 +3946,18 @@ def make_create_handler(
                     return JSONResponse({"error": "storage unavailable"}, status_code=503)
                 skill_data = await asyncio.to_thread(_st.get_prompt_template_by_name, body_skill)
                 if not skill_data or not skill_data.get("enabled", False):
-                    return JSONResponse(
-                        {"error": f"Skill not found or disabled: {body_skill}"},
-                        status_code=400,
-                    )
+                    error = f"Skill not found or disabled: {body_skill}"
+                    # A role in the skill field is a common delegation mistake.
+                    # Suggest a retry, never silently change the child's permissions.
+                    if not body.get("persona") and len(body_skill) <= 64:
+                        from turnstone.core.personas import resolve_persona_for_kind
+
+                        match, _ = await asyncio.to_thread(
+                            resolve_persona_for_kind, _st, body_skill, mgr.kind.value
+                        )
+                        if match:
+                            error += f". To use this persona, omit skill and retry with persona={match['name']!r}."
+                    return JSONResponse({"error": error}, status_code=400)
                 tid = skill_data.get("template_id")
                 if tid:
                     # ``count_skill_versions`` is best-effort: if the

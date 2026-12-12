@@ -286,6 +286,10 @@ loop of inspect-every-few-seconds is a token-burning antipattern — on
 Three patterns cover most coordinator skills.  Pick the one that
 matches the task, or combine them deliberately.
 
+For both `spawn_workstream` and `spawn_batch`, use `persona` for a role
+and `skill` for an enabled skill from `skills(action='find')`. Omit both
+to use the default interactive persona without a skill.
+
 ### Pattern 1 — delegate-and-summarise
 
 One specialist child, one focused brief, one synthesis message back
@@ -294,7 +298,7 @@ and tell me what happened" and the work fits in one workstream.
 
 ```
 tasks(action='add', title='audit /auth for CSRF')
-spawn_workstream(skill='engineer', initial_message='audit /auth ...')
+spawn_workstream(persona='engineer', initial_message='audit /auth ...')
 wait_for_workstream(ws_ids=[<child>], timeout=300)
 → synthesise the child's message (in the wait's results) into a user-facing response
 tasks(action='update', task_id='t_01', status='done')

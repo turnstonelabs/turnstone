@@ -2184,6 +2184,48 @@ class TestSkillConfigAppliedToWorkstream:
         assert resp.status_code == 400
         assert "disabled" in resp.json()["error"].lower()
 
+    @pytest.fixture()
+    def _persona_app(self, _ws_app):
+        _, _, storage = _ws_app
+        for name in ("scribe", "engineer", "orchestrator"):
+            kind = "coordinator" if name == "orchestrator" else "interactive"
+            storage.create_persona(
+                {"name": name, "persona_id": name, "base_prompt": name, "applies_to_kinds": [kind]}
+            )
+        return _ws_app
+
+    @pytest.mark.parametrize("name", ["scribe", "engineer"])
+    def test_persona_as_skill_suggests_explicit_retry(self, _persona_app, name):
+        client, mgr, storage = _persona_app
+        url = "/v1/api/workstreams/new"
+        resp = client.post(url, json={"skill": name})
+        assert resp.status_code == 400
+        assert f"persona='{name}'" in resp.json()["error"]
+
+        retry = client.post(url, json={"persona": name})
+        assert retry.status_code == 200
+        ws_id = retry.json()["ws_id"]
+        assert storage.get_workstream(ws_id)["persona"] == name
+        mgr.close(ws_id)
+
+    def test_enabled_skill_takes_precedence_over_matching_persona(self, _persona_app):
+        client, mgr, storage = _persona_app
+        _create_template(storage, "s1", "engineer", "Engineering skill.", enabled=True)
+        resp = client.post("/v1/api/workstreams/new", json={"skill": "engineer"})
+        assert resp.status_code == 200
+        ws_id = resp.json()["ws_id"]
+        assert storage.load_workstream_config(ws_id)["applied_skill_id"] == "s1"
+        mgr.close(ws_id)
+
+    @pytest.mark.parametrize(
+        "body", [{"skill": "orchestrator"}, {"skill": "scribe", "persona": "engineer"}]
+    )
+    def test_no_persona_hint_for_wrong_kind_or_explicit_persona(self, _persona_app, body):
+        client, _mgr, _storage = _persona_app
+        resp = client.post("/v1/api/workstreams/new", json=body)
+        assert resp.status_code == 400
+        assert resp.json()["error"] == f"Skill not found or disabled: {body['skill']}"
+
     def test_unknown_skill_returns_400(self, _ws_app):
         """Creating a workstream with a nonexistent skill returns 400."""
         client, _mgr, _storage = _ws_app
