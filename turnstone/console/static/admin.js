@@ -4116,6 +4116,16 @@ function _renderSettingRow(item) {
       maxAttr +
       nullableAttr +
       ">";
+  } else if (item.key === "session.instructions") {
+    // HTML drops the first newline after <textarea>. Preserve user-entered leading lines.
+    html +=
+      '<textarea rows="8" data-setting-key="' +
+      escapedKey +
+      '" aria-label="' +
+      escapedShort +
+      '">\n' +
+      escapeHtml(String(item.value != null ? item.value : "")) +
+      "</textarea>";
   } else {
     // str
     html +=
