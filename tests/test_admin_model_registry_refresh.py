@@ -4729,8 +4729,7 @@ def _sync(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> Any:
 def test_the_first_chat_model_added_is_stored_as_the_default(
     storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Stored when the first chat model is added, and pushed to no node: nodes
-    read it with the model definitions, at a Sync or their timer tick."""
+    """Nodes read the new default with the model definitions, without an earlier settings push."""
     published: list[str] = []
 
     async def _record_publish(_request: Any) -> None:
@@ -5286,3 +5285,64 @@ def test_the_models_tab_pick_skips_a_reranker(storage: SQLiteBackend) -> None:
     client = _routing_client(storage, _make_registry(alias="b-chat"))
 
     assert client.get("/v1/api/admin/model-definitions").json()["default_alias"] == "b-chat"
+
+
+def test_model_writes_sync_committed_definitions_to_nodes(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshots = []
+
+    async def notify(request: Any) -> dict[str, Any]:
+        rows = storage.list_model_definitions()
+        snapshots.append(
+            ({r["alias"]: r["model"] for r in rows}, _setting(storage, "model.default_alias"))
+        )
+        return {"worker": {"status": "ok"}}
+
+    monkeypatch.setattr("turnstone.console.server._notify_nodes_model_reload", notify)
+    client = _routing_client(storage, _make_registry(alias="first"))
+    created = _create(client, "first").json()
+    path = "/v1/api/admin/model-definitions/" + created["definition_id"]
+    assert created["node_sync"] == {"synced": ["worker"], "failed": []}
+    assert _create(client, "first").status_code == 409
+    assert "node_sync" not in client.put(path, json={}).json()
+    assert client.put(path, json={"model": "updated"}).json()["node_sync"] == created["node_sync"]
+    assert client.delete(path).json()["node_sync"] == created["node_sync"]
+    assert snapshots == [
+        ({"first": "gpt-4o"}, "first"),
+        ({"first": "updated"}, "first"),
+        ({}, None),
+    ]
+
+
+def test_model_sync_failure_preserves_save_and_redacts_node_errors(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def notify(request: Any) -> dict[str, Any]:
+        return {
+            "live": {"status": "ok", "noop": True},
+            "offline": {"error": "private details"},
+            "partial": {"status": "ok", "skipped": {"first": "private details"}},
+            "refused": {"status": "error"},
+        }
+
+    monkeypatch.setattr("turnstone.console.server._notify_nodes_model_reload", notify)
+    client = _routing_client(storage, _make_registry(alias="first"))
+    saved = _create(client, "first")
+    assert saved.status_code == 200
+    assert saved.json()["node_sync"] == {
+        "synced": ["live"],
+        "failed": ["offline", "partial", "refused"],
+    }
+    assert "private details" not in saved.text
+
+    async def unavailable(request: Any) -> dict[str, Any]:
+        raise TimeoutError("private details")
+
+    monkeypatch.setattr("turnstone.console.server._notify_nodes_model_reload", unavailable)
+    did = saved.json()["definition_id"]
+    updated = client.put("/v1/api/admin/model-definitions/" + did, json={"model": "new"})
+    assert updated.status_code == 200
+    assert updated.json()["node_sync"] == {"unavailable": True}
+    assert updated.json()["model"] == "new"
+    assert "private details" not in updated.text

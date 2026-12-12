@@ -52,3 +52,22 @@ def test_the_marker_clears_once_every_node_had_a_timed_reload() -> None:
 def test_without_timed_reloads_the_marker_waits_for_sync() -> None:
     outcome = _run(0)
     assert outcome == {"pendingBefore": True, "pendingAfter": True, "waits": []}
+
+
+def test_success_clears_pending_and_failures_offer_a_retry() -> None:
+    update = extract_braced(_ADMIN.read_text(), "function _updateModelSyncMarker(body) {")
+    result = run_node_source(
+        update
+        + """
+const pending = [];
+function _flagModelSyncPending() { pending.push(true); }
+function _clearModelSyncPending() { pending.push(false); }
+_updateModelSyncMarker({node_sync: {synced: ["one"], failed: []}});
+_updateModelSyncMarker({node_sync: {synced: ["one"], failed: ["two"]}});
+_updateModelSyncMarker({node_sync: {unavailable: true}});
+_updateModelSyncMarker({});
+console.log(JSON.stringify(pending));
+"""
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [False, True, True, True]
