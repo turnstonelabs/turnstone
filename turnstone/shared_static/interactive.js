@@ -2435,6 +2435,7 @@ class Pane {
 
     const textarea = document.createElement("textarea");
     textarea.className = "msg-edit-textarea";
+    textarea.dir = "auto";
     textarea.setAttribute("aria-label", "Edit message text");
     textarea.value = originalText;
     textarea.rows = Math.min(originalText.split("\n").length + 1, 8);
