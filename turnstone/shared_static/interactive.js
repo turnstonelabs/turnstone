@@ -586,6 +586,7 @@ class Pane {
     if (opts.source) el.dataset.source = opts.source;
     const textEl = document.createElement("div");
     textEl.className = "msg-user-text";
+    textEl.dir = "auto";
     textEl.textContent = text;
     el.appendChild(textEl);
     if (Array.isArray(attachments) && attachments.length > 0) {
