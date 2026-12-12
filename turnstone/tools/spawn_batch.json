@@ -16,7 +16,7 @@
             },
             "skill": {
               "type": "string",
-              "description": "Optional skill name."
+              "description": "Optional skill name from skills(action='find'). Use persona for roles such as engineer or scribe."
             },
             "name": {
               "type": "string",

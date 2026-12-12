@@ -409,6 +409,8 @@ def test_coordinator_kind_uses_orchestrator_base() -> None:
     # Orchestrator-framing phrases from personas/orchestrator.md should appear.
     assert "orchestrate" in result
     assert "delegate" in result
+    assert "persona='researcher'" in result
+    assert "skills(action='find')" in result
 
 
 def test_coordinator_kind_skips_env_block() -> None:
