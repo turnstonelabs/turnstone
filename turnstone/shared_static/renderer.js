@@ -1507,6 +1507,18 @@ function _streamingRenderApply(el, buffer) {
   el._copySource = buffer;
   try {
     el.innerHTML = renderMarkdown(buffer);
+    // Detect direction per prose block, so a reply can mix RTL and LTR
+    // paragraphs. Keep code and explicit table alignment under their own rules.
+    el.querySelectorAll("p, h1, h2, h3, h4, h5, h6, ul, ol, li, dt, dd, summary, th, td")
+      .forEach(function (block) {
+        if (!block.closest("pre")) block.dir = "auto";
+      });
+    // A quote's children have their own direction, so dir=auto on the quote
+    // would skip them. Match its decoration to its first prose block instead.
+    el.querySelectorAll("blockquote").forEach(function (quote) {
+      var first = quote.querySelector("p, h1, h2, h3, h4, h5, h6, li, dt, dd");
+      if (first) quote.dir = first.matches(":dir(rtl)") ? "rtl" : "ltr";
+    });
   } catch (e) {
     // A render failure must not wedge the stream: show THIS frame as plain
     // text and leave the buffer UN-marked, so the next delta / the finalize

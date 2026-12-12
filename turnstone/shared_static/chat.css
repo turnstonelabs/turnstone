@@ -1651,7 +1651,7 @@
 .msg-body blockquote {
   margin: 6px 0;
   padding: 4px 10px;
-  border-left: 2px solid var(--hair);
+  border-inline-start: 2px solid var(--hair);
   color: var(--ink-3);
 }
 
@@ -1735,18 +1735,21 @@
 }
 .msg.assistant ul,
 .msg.assistant ol {
-  margin: 4px 0 4px 20px;
+  margin: 4px 0;
+  /* Individual items can have different directions in the same list. */
+  padding-inline: 2em;
 }
 .msg.assistant li {
   margin: 2px 0;
+  text-align: start;
 }
 .msg.assistant a {
   color: var(--accent);
   text-decoration: underline;
 }
 .msg.assistant blockquote {
-  border-left: 3px solid var(--accent-dim);
-  padding-left: 12px;
+  border-inline-start: 3px solid var(--accent-dim);
+  padding-inline-start: 12px;
   color: var(--fg-dim);
   margin: 6px 0;
 }
