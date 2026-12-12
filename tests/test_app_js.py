@@ -1020,7 +1020,7 @@ def test_dashboard_is_the_main_pane_body() -> None:
     # Window spans the launcher (composer + options) through the workstreams
     # table — it grows as launcher options are added (e.g. the project picker),
     # so the bound just needs to keep BOTH inside #main, not be tight.
-    chunk = body[start : start + 4500]
+    chunk = body[start : start + 5000]
     assert 'id="dashboard-input"' in chunk and 'id="dash-ws-table"' in chunk, (
         "#main must hold the new-session launcher + the workstreams table."
     )
