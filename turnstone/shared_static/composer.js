@@ -306,6 +306,7 @@ Composer.prototype.setPlaceholder = function (text) {
 Composer.prototype._buildInput = function (row, opts) {
   this.inputEl = document.createElement("textarea");
   this.inputEl.className = "composer-input";
+  this.inputEl.dir = "auto";
   this.inputEl.rows = opts.rows && opts.rows > 0 ? opts.rows : 1;
   // Content sizing ignores `rows`, so only a one-row field sizes natively; a
   // taller one keeps the measuring path, whose collapse floors at its rows.
