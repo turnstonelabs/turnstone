@@ -197,6 +197,7 @@ def build_console_session_factory(
             compact_max_tokens=config_store.get("session.compact_max_tokens"),
             auto_compact_pct=config_store.get("session.auto_compact_pct"),
             agent_max_turns=config_store.get("tools.agent_max_turns"),
+            main_max_turns=config_store.get("tools.main_max_turns"),
             tool_truncation=config_store.get("tools.truncation"),
             mcp_client=live_mcp_client,
             model_token_client=(model_token_client_getter() if model_token_client_getter else None),

@@ -138,6 +138,7 @@ _CONFIG_MAP: dict[str, dict[str, str]] = {
         "timeout": "tool_timeout",
         "truncation": "tool_truncation",
         "agent_max_turns": "agent_max_turns",
+        "main_max_turns": "main_max_turns",
         "skip_permissions": "skip_permissions",
         "search": "tool_search",
         "search_threshold": "tool_search_threshold",
