@@ -1359,8 +1359,8 @@ class TestExecSkillsUpdate:
         audit.assert_not_called()
 
     def test_update_auto_approve_warning_uses_final_state(self) -> None:
-        """The auto_approve+allowed_tools self-escalation warning must fire
-        against the *final* state (post-update), not the existing row alone.
+        """The auto_approve warning must fire against the *final* state
+        (post-update), not the existing row alone.
         Previously: ``existing_auto_approve=True`` triggered the warning
         even when the update explicitly turned auto_approve OFF.
         """
@@ -2117,3 +2117,217 @@ class TestSkillsLoadRiskGate:
             denial = session._principal_load_only_denial("z")
         assert denial != ""
         assert "/skill z" in denial
+
+
+class TestTheCardSaysWhatASkillGrants:
+    """A skill can grant tool approvals to a new interactive workstream created with it:
+    ``auto_approve`` every tool call, ``allowed_tools`` the tools it lists. The create, update
+    and enable cards of a skill that grants either say so in one sentence, the wider grant
+    alone where a skill has both, and no other card carries a warning about them."""
+
+    EVERY_CALL = (
+        "    WARNING: auto_approve means a new interactive workstream created with this skill "
+        "approves every tool call without asking"
+    )
+    LISTED_TOOLS = (
+        "    WARNING: allowed_tools means a new interactive workstream created with this skill "
+        "approves the tools above without asking"
+    )
+
+    @staticmethod
+    def _existing(**fields: Any) -> dict[str, Any]:
+        return {
+            "template_id": "t1",
+            "name": "existing",
+            "category": "general",
+            "content": "old body",
+            "description": "old",
+            "allowed_tools": "[]",
+            "kind": "any",
+            "enabled": True,
+            "risk_level": "low",
+            "readonly": False,
+            **fields,
+        }
+
+    def _item(self, args: dict[str, Any], existing: dict[str, Any] | None = None) -> dict[str, Any]:
+        session = _make_session()
+        storage = MagicMock()
+        storage.get_prompt_template_by_name.return_value = existing
+        with (
+            patch("turnstone.core.auth.user_has_permission", return_value=True),
+            patch("turnstone.core.session.get_storage", return_value=storage),
+        ):
+            item: dict[str, Any] = session._prepare_skills("c", args)
+        assert item["needs_approval"] is True, item
+        return item
+
+    def _card(self, args: dict[str, Any], existing: dict[str, Any] | None = None) -> list[str]:
+        return str(self._item(args, existing)["preview"]).split("\n")
+
+    @staticmethod
+    def _warnings(card: list[str]) -> list[str]:
+        """Every warning line on the card: the sentence is there once, and nothing beside it."""
+        return [line for line in card if "WARNING" in line]
+
+    @staticmethod
+    def _create(**fields: Any) -> dict[str, Any]:
+        return {
+            "action": "create",
+            "name": "new-skill",
+            "content": "Skill body",
+            "description": "Test skill",
+            **fields,
+        }
+
+    # -- create ----------------------------------------------------------------
+
+    @pytest.mark.parametrize("allowed_tools", [None, ["bash"]], ids=["alone", "with-tools"])
+    def test_a_create_that_sets_auto_approve(self, allowed_tools: list[str] | None) -> None:
+        """It covers every tool, so the narrower sentence is not shown beside it."""
+        fields: dict[str, Any] = {"auto_approve": True}
+        if allowed_tools is not None:
+            fields["allowed_tools"] = allowed_tools
+
+        card = self._card(self._create(**fields))
+
+        assert "    auto_approve: true" in card
+        assert self._warnings(card) == [self.EVERY_CALL]
+
+    def test_a_create_that_lists_tools_only(self) -> None:
+        card = self._card(self._create(allowed_tools=["bash", "read_file"]))
+
+        assert '    allowed_tools: ["bash", "read_file"]' in card
+        assert self._warnings(card) == [self.LISTED_TOOLS]
+
+    def test_a_create_that_grants_nothing(self) -> None:
+        assert self._warnings(self._card(self._create())) == []
+
+    # -- update ----------------------------------------------------------------
+
+    def test_an_update_that_leaves_auto_approve_on(self) -> None:
+        """The update changes something else; the skill it leaves behind still has it, and the
+        card says the update did not change it."""
+        card = self._card(
+            {"action": "update", "name": "existing", "description": "new"},
+            self._existing(auto_approve=True, allowed_tools='["bash"]'),
+        )
+
+        assert "    auto_approve: true (unchanged)" in card
+        # The wider grant alone: no sentence for the list, and no line for it either.
+        assert self._warnings(card) == [self.EVERY_CALL]
+        assert not any(line.startswith("    allowed_tools") for line in card)
+
+    def test_an_update_that_turns_auto_approve_on(self) -> None:
+        card = self._card(
+            {"action": "update", "name": "existing", "auto_approve": True},
+            self._existing(auto_approve=False),
+        )
+
+        assert not any("(unchanged)" in line for line in card)
+        assert self._warnings(card) == [self.EVERY_CALL]
+
+    def test_an_update_that_turns_auto_approve_off_and_leaves_nothing(self) -> None:
+        card = self._card(
+            {"action": "update", "name": "existing", "auto_approve": False},
+            self._existing(auto_approve=True),
+        )
+
+        assert self._warnings(card) == []
+
+    def test_an_update_that_turns_auto_approve_off_and_leaves_the_list(self) -> None:
+        """The wider grant goes; the list the skill already had still grants its tools."""
+        card = self._card(
+            {"action": "update", "name": "existing", "auto_approve": False},
+            self._existing(auto_approve=True, allowed_tools='["bash"]'),
+        )
+
+        assert '    allowed_tools: ["bash"] (unchanged)' in card
+        assert self._warnings(card) == [self.LISTED_TOOLS]
+
+    def test_an_update_that_sets_the_list(self) -> None:
+        card = self._card(
+            {"action": "update", "name": "existing", "allowed_tools": ["bash"]},
+            self._existing(),
+        )
+
+        assert '    allowed_tools: ["bash"]' in card
+        assert not any("(unchanged)" in line for line in card)
+        assert self._warnings(card) == [self.LISTED_TOOLS]
+
+    def test_an_update_of_a_skill_whose_list_cannot_be_read(self) -> None:
+        """Workstream create reads a list it cannot parse as granting nothing, and so does the
+        card."""
+        card = self._card(
+            {"action": "update", "name": "existing", "description": "new"},
+            self._existing(allowed_tools='["bash"'),
+        )
+
+        assert self._warnings(card) == []
+
+    def test_an_update_carries_what_it_leaves_in_place_for_the_judge(self) -> None:
+        item = self._item(
+            {"action": "update", "name": "existing", "content": "new body"},
+            self._existing(auto_approve=True, allowed_tools='["bash"]'),
+        )
+
+        assert item["final_auto_approve"] is True
+        assert item["final_allowed_tools"] == '["bash"]'
+
+    # -- enable and disable ------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        ("action", "fields", "expected"),
+        [
+            ("enable", {"auto_approve": True}, "EVERY_CALL"),
+            ("enable", {"auto_approve": True, "allowed_tools": '["bash"]'}, "EVERY_CALL"),
+            ("enable", {"allowed_tools": '["bash"]'}, "LISTED_TOOLS"),
+            ("enable", {}, None),
+            ("disable", {"auto_approve": True, "allowed_tools": '["bash"]'}, None),
+        ],
+        ids=["enable-all", "enable-both", "enable-list", "enable-none", "disable-both"],
+    )
+    def test_enabling_or_disabling_a_skill(
+        self, action: str, fields: dict[str, Any], expected: str | None
+    ) -> None:
+        card = self._card(
+            {"action": action, "name": "existing"},
+            self._existing(enabled=action == "disable", **fields),
+        )
+
+        assert self._warnings(card) == ([getattr(self, expected)] if expected else [])
+
+    def test_the_enable_card_names_the_tools(self) -> None:
+        """Whole, as on create and update: a count could hide a tool."""
+        item = self._item(
+            {"action": "enable", "name": "existing"},
+            self._existing(enabled=False, allowed_tools='["bash", "read_file"]'),
+        )
+
+        assert '    allowed_tools: ["bash", "read_file"]' in str(item["preview"]).split("\n")
+        assert item["allowed_tools"] == '["bash", "read_file"]'
+
+    def test_a_disable_hands_the_judge_no_list(self) -> None:
+        item = self._item(
+            {"action": "disable", "name": "existing"},
+            self._existing(enabled=True, allowed_tools='["bash"]'),
+        )
+
+        assert item["allowed_tools"] == ""
+
+    @pytest.mark.parametrize("action", ["create", "update"])
+    def test_a_list_nothing_can_read_is_said_to_grant_none(self, action: str) -> None:
+        """Workstream create grants nothing for a list that is not a flat list of names, so
+        the card says that and carries no sentence about it."""
+        if action == "create":
+            card = self._card(self._create(allowed_tools=[["bash"]]))
+        else:
+            card = self._card(
+                {"action": "update", "name": "existing", "allowed_tools": [["bash"]]},
+                self._existing(),
+            )
+
+        assert [line for line in card if line.startswith("    allowed_tools")] == [
+            '    allowed_tools: [["bash"]] (unreadable, so it grants none)'
+        ]
+        assert self._warnings(card) == []

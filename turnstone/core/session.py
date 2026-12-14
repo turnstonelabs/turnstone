@@ -17702,11 +17702,11 @@ class ChatSession:
                     fa["description"] = honest_truncate(it.get("description") or "", arg_budget)
                     fa["content"] = honest_truncate(it.get("content") or "", arg_budget)
                     fa["projected_risk"] = it.get("projected_risk", "")
-                    # allowed_tools + auto_approve are THE self-escalation risk
-                    # signal for a model-authored skill (auto_approve + a tool
-                    # allowlist means those tools auto-fire when the skill later
-                    # loads).  The approval card already warns on it; the judge
-                    # was blind to it.
+                    # allowed_tools + auto_approve are THE self-escalation risk signal for a
+                    # model-authored skill (a workstream created with the skill approves the
+                    # listed tools without asking, and with auto_approve every tool call).
+                    # The approval card shows both fields and says what each grants; the
+                    # judge was blind to them.
                     sf = it.get("session_fields")
                     if isinstance(sf, dict):
                         if sf.get("allowed_tools") and sf.get("allowed_tools") != "[]":
@@ -17729,6 +17729,19 @@ class ChatSession:
                             fa["auto_approve"] = bool(upd.get("auto_approve"))
                         if upd.get("notify_on_complete") and upd.get("notify_on_complete") != "[]":
                             fa["notify_on_complete"] = upd.get("notify_on_complete")
+                    # The grants of the skill the update leaves behind, named by it or not: an
+                    # update that only rewrites the text of a skill that grants approvals
+                    # changes what those approvals run under, and the card says so.  Under a
+                    # key of their own: ``auto_approve`` and ``allowed_tools`` above are what
+                    # the call asked for, and the judge must not read a grant the skill
+                    # already had as one this call makes.
+                    after_update: dict[str, Any] = {}
+                    if it.get("final_auto_approve"):
+                        after_update["auto_approve"] = True
+                    if it.get("final_allowed_tools"):
+                        after_update["allowed_tools"] = it.get("final_allowed_tools")
+                    if after_update:
+                        fa["skill_after_update"] = after_update
                     fa["projected_risk"] = it.get("projected_risk", "")
                     fa["current_risk"] = it.get("current_risk", "")
                 elif action_val in ("enable", "disable"):
@@ -17741,6 +17754,8 @@ class ChatSession:
                         fa["risk_level"] = it.get("risk_level")
                     if it.get("auto_approve"):
                         fa["auto_approve"] = True
+                    if it.get("allowed_tools"):
+                        fa["allowed_tools"] = it.get("allowed_tools")
                     if it.get("notify_on_complete"):
                         fa["notify_on_complete"] = it.get("notify_on_complete")
                 it["func_args"] = fa
@@ -23516,6 +23531,21 @@ class ChatSession:
             self._queue_tool_advisory("skill_hint", system_reminder)
         return message
 
+    # Shown on the create, update and enable cards of a skill that grants tool approvals: the
+    # first for a skill with auto_approve on, the second for one that has only allowed_tools.
+    # The grant is to a new interactive workstream created with the skill (``server.py``
+    # applies a skill's session config there and nowhere else): a coordinator takes a skill's
+    # text alone, a workstream that already exists is not changed, and loading a skill into a
+    # session changes no approval.
+    _SKILL_AUTO_APPROVE_WARNING = (
+        "    WARNING: auto_approve means a new interactive workstream created with this skill "
+        "approves every tool call without asking"
+    )
+    _SKILL_ALLOWED_TOOLS_WARNING = (
+        "    WARNING: allowed_tools means a new interactive workstream created with this skill "
+        "approves the tools above without asking"
+    )
+
     def _prepare_skills(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Dispatch on ``action``.  Reads auto-approve; writes require both
         operator approval and the ``model.skills.write`` permission."""
@@ -24056,21 +24086,23 @@ class ChatSession:
             f"    projected risk: {projected_risk or 'unknown'}",
         ]
         at_str = session_fields.get("allowed_tools")
-        has_allowed_tools = bool(at_str) and at_str != "[]"
-        if has_allowed_tools:
+        # Read as workstream create reads it, so the card says what the list grants: one that
+        # cannot be read grants nothing.
+        allowed = read_allowed_tools(at_str)
+        has_allowed_tools = bool(allowed)
+        if allowed is None:
+            preview_lines.append(f"    allowed_tools: {at_str} (unreadable, so it grants none)")
+        elif allowed:
             preview_lines.append(f"    allowed_tools: {at_str}")
         if session_fields.get("auto_approve"):
             preview_lines.append("    auto_approve: true")
-            if has_allowed_tools:
-                # Spell out the operational consequence: the combination
-                # of auto_approve + allowed_tools means each tool in the
-                # allowlist auto-fires when this skill is later loaded.
-                # Operator approving the create needs to see this, not
-                # just two innocuous-looking field values.
-                preview_lines.append(
-                    "    WARNING: auto_approve + allowed_tools means the "
-                    "tools above auto-fire when this skill is loaded"
-                )
+            # Say what the field grants: the operator approving the create needs that,
+            # not a bare field value.  It covers every tool, so allowed_tools adds
+            # nothing while it is on.
+            preview_lines.append(self._SKILL_AUTO_APPROVE_WARNING)
+        elif has_allowed_tools:
+            # The list alone reads as a limit on the skill.  It is a grant.
+            preview_lines.append(self._SKILL_ALLOWED_TOOLS_WARNING)
         # Shown whole: every workstream created with the skill reports to these targets
         # unless its own request names others.
         nc_str = session_fields.get("notify_on_complete")
@@ -24312,30 +24344,36 @@ class ChatSession:
         for k, v in updates.items():
             if k == "content":
                 preview_lines.append(f"    content: <{len(v)} chars>")
+            elif k == "allowed_tools" and read_allowed_tools(v) is None:
+                preview_lines.append(f"    {k}: {v} (unreadable, so it grants none)")
             elif k in ("allowed_tools", "notify_on_complete"):
                 # Whole: a cut list could hide a tool or a target.
                 preview_lines.append(f"    {k}: {v}")
             else:
                 vstr = str(v)
                 preview_lines.append(f"    {k}: {vstr[:120]}")
-        # Self-escalation warning: if the *final* state has both
-        # auto_approve=True AND non-empty allowed_tools, spell out the
-        # operational consequence on the approval card.  Compute against
-        # the resolved final state — not just the existing row — so an
-        # update that explicitly turns auto_approve OFF doesn't false-
-        # positive the warning, and an update that turns it ON without
-        # touching allowed_tools still fires it against the inherited
-        # allowlist.
+        # If the *final* state grants tool approvals, say what it grants on the approval card.
+        # Compute against the resolved final state — not just the existing row — so an update
+        # that explicitly turns auto_approve OFF doesn't false-positive the warning, and an
+        # update that leaves a grant in place while changing something else still shows it.
+        # That update names no such field, so the card adds the line and says the update did
+        # not change it.  The list is read as workstream create reads it: one that cannot be
+        # read grants nothing.
         final_auto_approve = bool(
             updates["auto_approve"] if "auto_approve" in updates else existing.get("auto_approve")
         )
-        final_allowed_tools = updates.get("allowed_tools", existing.get("allowed_tools", "[]"))
-        final_has_allowed_tools = bool(final_allowed_tools) and final_allowed_tools != "[]"
-        if final_auto_approve and final_has_allowed_tools:
-            preview_lines.append(
-                "    WARNING: auto_approve + allowed_tools means the listed "
-                "tools auto-fire when this skill is loaded"
-            )
+        final_allowed = read_allowed_tools(
+            updates.get("allowed_tools", existing.get("allowed_tools"))
+        )
+        final_allowed_text = json.dumps(final_allowed) if final_allowed else ""
+        if final_auto_approve:
+            if "auto_approve" not in updates:
+                preview_lines.append("    auto_approve: true (unchanged)")
+            preview_lines.append(self._SKILL_AUTO_APPROVE_WARNING)
+        elif final_allowed:
+            if "allowed_tools" not in updates:
+                preview_lines.append(f"    allowed_tools: {final_allowed_text} (unchanged)")
+            preview_lines.append(self._SKILL_ALLOWED_TOOLS_WARNING)
         if current_risk or projected_risk:
             arrow = "->" if current_risk != projected_risk else "="
             preview_lines.append(
@@ -24363,6 +24401,10 @@ class ChatSession:
             "projected_risk": projected_risk,
             "current_risk": current_risk,
             "readonly": bool(existing.get("readonly")),
+            # The grants of the skill this update leaves behind, whatever the update names:
+            # surfaced to the judge's func_args projection, as the card shows them.
+            "final_auto_approve": final_auto_approve,
+            "final_allowed_tools": final_allowed_text,
         }
 
     def _exec_skills_update(self, item: dict[str, Any]) -> tuple[str, str]:
@@ -24512,14 +24554,14 @@ class ChatSession:
         if existing_allowed is None:
             preview_lines.append("    allowed_tools: unreadable, so it grants none")
         elif existing_allowed:
-            preview_lines.append(f"    allowed_tools: {len(existing_allowed)} entries")
+            # Whole, as on create and update: a count could hide a tool.
+            preview_lines.append(f"    allowed_tools: {json.dumps(existing_allowed)}")
         if existing_notify:
             preview_lines.append(f"    notify_on_complete: {existing_notify}")
-        if bool(existing.get("auto_approve")) and enable:
-            preview_lines.append(
-                "    WARNING: this skill has auto_approve=True; re-enabling "
-                "lets its allowed_tools auto-fire when it loads"
-            )
+        if enable and bool(existing.get("auto_approve")):
+            preview_lines.append(self._SKILL_AUTO_APPROVE_WARNING)
+        elif enable and existing_allowed:
+            preview_lines.append(self._SKILL_ALLOWED_TOOLS_WARNING)
         header = f"⚙ skills {verb}: {name}"
         if enable and existing_risk in ("high", "critical"):
             header += f" (risk={existing_risk})"
@@ -24539,6 +24581,7 @@ class ChatSession:
             # the intent judge must be able to see, not just the name.
             "risk_level": existing_risk,
             "auto_approve": bool(existing.get("auto_approve")),
+            "allowed_tools": json.dumps(existing_allowed) if enable and existing_allowed else "",
             "notify_on_complete": existing_notify,
         }
 

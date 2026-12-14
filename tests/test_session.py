@@ -3186,6 +3186,46 @@ class TestEvaluateIntentProjection:
         assert fa["updated_fields"] == ["notify_on_complete"]
         assert fa["notify_on_complete"] == targets
 
+    def test_skills_update_projects_the_grants_it_leaves_in_place(self) -> None:
+        """An update that only rewrites a skill's text names neither grant, yet the skill it
+        leaves behind still has them. The card says so, and the judge sees them too."""
+        item = {
+            "call_id": "c1",
+            "func_name": "skills",
+            "needs_approval": True,
+            "action": "update",
+            "name": "helper",
+            "updates": {"content": "new body"},
+            "projected_risk": "low",
+            "current_risk": "low",
+            "final_auto_approve": True,
+            "final_allowed_tools": '["bash"]',
+        }
+        fa = _project_func_args(item)
+        assert fa["updated_fields"] == ["content"]
+        assert fa["skill_after_update"] == {"auto_approve": True, "allowed_tools": '["bash"]'}
+        # Under the arguments' own names the judge sees only what the call asked for.
+        assert "auto_approve" not in fa
+        assert "allowed_tools" not in fa
+
+    def test_skills_update_that_turns_auto_approve_off_projects_it_off(self) -> None:
+        item = {
+            "call_id": "c1",
+            "func_name": "skills",
+            "needs_approval": True,
+            "action": "update",
+            "name": "helper",
+            "updates": {"auto_approve": False},
+            "projected_risk": "low",
+            "current_risk": "low",
+            "final_auto_approve": False,
+            "final_allowed_tools": "",
+        }
+        fa = _project_func_args(item)
+        assert fa["auto_approve"] is False
+        assert "allowed_tools" not in fa
+        assert "skill_after_update" not in fa
+
     def test_skills_enable_surfaces_risk_and_auto_approve(self) -> None:
         """Re-enabling a planted critical/auto_approve skill is the attack —
         the judge must see WHAT is being re-enabled, not just the name."""
@@ -3197,6 +3237,7 @@ class TestEvaluateIntentProjection:
             "name": "planted",
             "risk_level": "critical",
             "auto_approve": True,
+            "allowed_tools": '["bash"]',
             "notify_on_complete": '[{"channel_type": "discord", "channel_id": "123"}]',
         }
         fa = _project_func_args(item)
@@ -3204,6 +3245,7 @@ class TestEvaluateIntentProjection:
         assert fa["name"] == "planted"
         assert fa["risk_level"] == "critical"
         assert fa["auto_approve"] is True
+        assert fa["allowed_tools"] == '["bash"]'
         # Re-enabling lets new workstreams send their output to these targets.
         assert fa["notify_on_complete"] == '[{"channel_type": "discord", "channel_id": "123"}]'
 
@@ -3216,10 +3258,12 @@ class TestEvaluateIntentProjection:
             "name": "planted",
             "risk_level": "low",
             "auto_approve": False,
+            "allowed_tools": "",
             "notify_on_complete": "",
         }
         fa = _project_func_args(item)
         assert "notify_on_complete" not in fa
+        assert "allowed_tools" not in fa
 
     # -- write_file / bash content and control fields ----------------------
 
