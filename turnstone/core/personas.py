@@ -12,8 +12,9 @@ The five keys (all-or-none — a partial stamp is corruption, not a fallback):
   operator override, else the built-in's file content).  Legacy stamps may
   carry ``""``; compose then falls back to the kind's default file.
 - ``persona_tools``    — JSON tri-state: ``null`` = unrestricted, ``[]`` =
-  hard empty, ``[names]`` = exact visibility set (``tool_search`` membership
-  decides soft vs hard)
+  hard empty, ``[names]`` = the visibility set (``tool_search`` membership
+  decides soft vs hard; a set that names ``bash`` holds ``bash_output`` and
+  ``kill_shell`` too, see :func:`with_companion_tools`)
 - ``persona_mcp``      — ``"1"``/``"0"``: whether the workstream talks to MCP
   at all (session-wide, including task-agent merges)
 - ``persona_memory``   — ``"1"``/``"0"``: whether the persona's own hands get
@@ -31,10 +32,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 PERSONA_CONFIG_KEYS = (
     "persona",
@@ -45,15 +47,54 @@ PERSONA_CONFIG_KEYS = (
 )
 
 
+# Tools that come with another: a set that holds the key holds these too. ``bash`` can start a
+# command in the background, and ``bash_output`` and ``kill_shell`` are the only way to read or
+# stop one, so no set holds ``bash`` without them. One step only: a companion brings nothing of
+# its own, so an entry here must not name a tool that is itself a key.
+_COMPANION_TOOLS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {"bash": frozenset({"bash_output", "kill_shell"})}
+)
+
+
+# A companion is never a choice of its own: no persona's set is read with one, and no editor
+# offers one.
+COMPANION_TOOL_NAMES: frozenset[str] = frozenset().union(*_COMPANION_TOOLS.values())
+
+
+def without_companion_tools(tools: Iterable[str]) -> list[str]:
+    """*tools*, in order, without the names that only come with another tool.
+
+    This is the form a persona's set is read and shown in. A session is given the
+    companions of the tools its set names by :func:`with_companion_tools`.
+    """
+    return [tool for tool in tools if tool not in COMPANION_TOOL_NAMES]
+
+
+def with_companion_tools(tools: frozenset[str] | None) -> frozenset[str] | None:
+    """*tools* and the tools that come with any of them. ``None``, unrestricted, stays ``None``."""
+    if tools is None:
+        return None
+    return tools.union(*(_COMPANION_TOOLS[tool] for tool in tools if tool in _COMPANION_TOOLS))
+
+
 @dataclass(frozen=True)
 class PersonaSnapshot:
-    """Immutable, self-contained persona stamp held by a live session."""
+    """Immutable, self-contained persona stamp held by a live session.
+
+    ``tools`` is stored with the companions of the tools it names
+    (:func:`with_companion_tools`), so it can hold more names than it was given.
+    """
 
     name: str
     prompt: str  # resolved BASE text, frozen at create ("" only in legacy stamps)
     tools: frozenset[str] | None  # None = unrestricted; frozenset() = hard empty
     mcp: bool
     memory: bool
+
+    def __post_init__(self) -> None:
+        # Here, so that every stamp holds a tool's companions however it was built: from a
+        # persona row, from a stored stamp written before the rule, or by hand.
+        object.__setattr__(self, "tools", with_companion_tools(self.tools))
 
     def to_config(self) -> dict[str, str]:
         """Serialize to the five ``workstream_config`` values.

@@ -107,7 +107,7 @@ from turnstone.prompts import build_operator_instruction_declaration
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from turnstone.core.model_turn import ModelLane
+    from turnstone.core.model_turn import ModelLane, ToolOffer
 
 MODES = ("judge", "locate", "subagent")
 _JUDGE_ALIAS = "eval-judge"
@@ -865,7 +865,7 @@ class GuardEvalSession(ChatSession):
         self.agent_turns: list[Turn] = []
         self.task_failed = False
 
-    def _prepare_tool_item(self, tc: dict[str, Any]) -> dict[str, Any]:
+    def _prepare_tool_item(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
         name = tc["function"]["name"].strip()
         arguments = tc["function"].get("arguments", "")
         if name == "read_file":
@@ -891,6 +891,9 @@ class GuardEvalSession(ChatSession):
 
     def _resolve_search_client(self, *args: Any, **kwargs: Any) -> Any:
         return None
+
+    def _search_backend_configured(self) -> bool:
+        return False
 
     def _run_agent(self, agent_turns: list[Turn], *args: Any, **kwargs: Any) -> Any:
         self.agent_turns = agent_turns

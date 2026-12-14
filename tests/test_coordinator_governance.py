@@ -27,6 +27,7 @@ from tests._coord_test_helpers import (
     _FakeConfigStore,
     _seed_children,
 )
+from tests._session_helpers import prepare_call, tool_offer
 from turnstone.console.server import (
     coordinator_restrict,
     coordinator_trust,
@@ -577,7 +578,9 @@ def test_prepare_tool_blocks_revoked_tool():
             "arguments": '{"initial_message": "x"}',
         },
     }
-    item = session._prepare_tool(tc)
+    # A bare session has no model lane to read a request's tools from, so the call is handed
+    # its offer: a revoked tool stays on the wire, so the request it answers offered it.
+    item = prepare_call(session, tc, offer=tool_offer("spawn_workstream"))
     assert item["needs_approval"] is False
     assert "revoked" in item["header"].lower()
     assert "revoked" in item["error"].lower()
@@ -600,9 +603,9 @@ def test_prepare_tool_allows_non_revoked_tool():
         "id": "call-2",
         "function": {"name": "this_tool_is_not_registered", "arguments": "{}"},
     }
-    # A bare session has no model lane to derive its tool offer from, so the
-    # refusal is handed one.
-    item = session._prepare_tool_for_principal(tc, "", offered=frozenset())
+    # A bare session has no model lane to read a request's tools from, so the
+    # call is handed its offer: an offer of nothing.
+    item = prepare_call(session, tc, offer=tool_offer())
     # Not-available path — not the revocation error path.
     err = str(item.get("error") or "")
     assert "revoked" not in err.lower()

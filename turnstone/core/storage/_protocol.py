@@ -3440,7 +3440,8 @@ class StorageBackend(Protocol):
     # never read this table again, so edits/archives don't touch existing
     # workstreams.  No delete method — archive via update_persona(enabled=False).
     # Dict shape: ``tool_allowlist`` is ``None`` (unrestricted) or ``list[str]``
-    # (``[]`` = hard empty); ``applies_to_kinds`` is ``list[str]``;
+    # (``[]`` = hard empty), without the tools that only come with another
+    # (``persona_row_to_dict``); ``applies_to_kinds`` is ``list[str]``;
     # mcp_enabled/memory_enabled/is_default/enabled are ``bool``.
 
     def list_personas(self, include_disabled: bool = False) -> list[dict[str, Any]]:

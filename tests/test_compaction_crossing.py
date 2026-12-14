@@ -741,6 +741,30 @@ class TestCoordinatorHandles:
         # Children are reserved room rather than starved off the page.
         assert "ws_e5f6a7b8" in block
 
+    @pytest.mark.parametrize("unsent", [None, "tasks", "list_workstreams"])
+    def test_an_overflow_line_names_a_tool_only_where_the_session_is_sent_it(
+        self, tmp_db, mock_openai_client, unsent
+    ):
+        """The count always says how much is not shown.  The call that lists the
+        rest is offered only to a session that is sent that tool: a pointer at a
+        tool its requests do not send would only be refused."""
+        tasks = [{"id": f"tsk_{i:04d}", "title": "x" * 180, "status": "pending"} for i in range(60)]
+        children = [
+            {"ws_id": f"ws_{i:08x}", "name": "y" * 120, "state": "running"} for i in range(60)
+        ]
+        s = _coord_session(mock_openai_client, coord_client=_coord_client(tasks, children))
+        budget = _carry_budget_chars(s, 1)
+
+        with patch.object(s, "_tool_is_available", side_effect=lambda name: name != unsent):
+            block = s._render_handles_block(*s._coordinator_handle_rows(), budget)
+
+        assert len(block) <= budget
+        assert block.count("… and ") == 2  # both sections overflowed
+        assert ("tasks(action='list')" in block) is (unsent != "tasks")
+        assert ("`list_workstreams`" in block) is (unsent != "list_workstreams")
+        if unsent:
+            assert re.search(r"^  … and \d+ more\.$", block, re.M)
+
     def test_persisted_checkpoint_carries_the_handles(self, tmp_db, mock_openai_client):
         """The reopen path is the whole point: an idle coordinator that gets
         rehydrated reads the checkpoint row, so the handles must be IN it."""

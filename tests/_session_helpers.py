@@ -29,7 +29,7 @@ import anthropic
 import httpx2
 from openai import OpenAI
 
-from turnstone.core.model_turn import ModelTurnResult, resolve_model_binding
+from turnstone.core.model_turn import ModelTurnResult, ToolOffer, resolve_model_binding
 from turnstone.core.providers import (
     ModelCapabilities,
     StreamChunk,
@@ -45,7 +45,7 @@ from turnstone.core.workstream import WorkstreamKind
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 
 class NullUI(SessionUIBase):
@@ -938,6 +938,56 @@ def scripted_session(
 # ---------------------------------------------------------------------------
 
 
+def tool_offer(*names: str) -> ToolOffer:
+    """The offer of a request that sent exactly the tools *names*, none of them deferred."""
+    return ToolOffer(names=frozenset(names))
+
+
+def offer_for(tool_calls: Iterable[Mapping[str, Any]]) -> ToolOffer:
+    """The offer of a request that sent exactly the tools *tool_calls* name.
+
+    For a test that hands the batch executor calls it wrote itself: the calls answer a request
+    that offered them, so each reaches its preparer (or the test's stand-in for one).
+    """
+    functions = (call.get("function") for call in tool_calls)
+    return tool_offer(
+        *(str(fn.get("name") or "").strip() for fn in functions if isinstance(fn, dict))
+    )
+
+
+def session_offer(session: Any) -> ToolOffer:
+    """The offer of a request *session* would send now, on its primary lane.
+
+    Read through ``_request_tools``, the request site's own read of its tools, so a test builds
+    no tool list of its own. The request site also brings the MCP catalog up to date and reads
+    the capabilities of the lane it sends on; a test that switches lanes or changes the catalog
+    mid-turn should take the offer from the result instead.
+    """
+    return ToolOffer.of(*session._request_tools(session._get_capabilities()))
+
+
+def prepare_call(
+    session: Any,
+    tool_call: dict[str, Any],
+    *,
+    offer: ToolOffer | None = None,
+    safe: bool = False,
+) -> dict[str, Any]:
+    """Prepare *tool_call* on *session*, as dispatch does for one call of a model's reply.
+
+    Dispatch prepares a call only against the offer of the request it answers, and raises when
+    it is handed none. The loops take that offer from the result that carried the call. A test
+    that prepares a call it wrote itself stands in for the request: unless it passes *offer*,
+    the call answers a request the session would send now (:func:`session_offer`). The principal
+    is the one dispatch falls back to when no turn has pinned another.
+    """
+    if offer is None:
+        offer = session_offer(session)
+    return session._prepare_tool_for_principal(
+        tool_call, session._tool_prepare_principal_id(), offer=offer, safe=safe
+    )
+
+
 def make_result(
     content: str = "",
     *,
@@ -947,11 +997,17 @@ def make_result(
     native_blocks: list[dict[str, Any]] | None = None,
     producer: str = "openai-compatible",
     wire_msgs: list[dict[str, Any]] | None = None,
+    offer: ToolOffer | None = None,
 ) -> ModelTurnResult:
     """A ``ModelTurnResult`` shaped like the streaming wrapper's return,
     for tests that only need "a turn happened" and patch
     ``_stream_response`` wholesale.  Turn and ``tool_calls`` mirror are
-    built from the same dicts, preserving the #825 pairing invariant."""
+    built from the same dicts, preserving the #825 pairing invariant.
+
+    A fabricated reply stands in for its request too.  Unless *offer* says what that request
+    offered, it is taken to have offered exactly the tools the reply calls, so the calls reach
+    their preparers.  A test of what dispatch refuses passes the offer, or a fake plant call
+    builds it from the ``tools`` it was handed (``ToolOffer.of``), as ``model_turn`` does."""
     calls = list(tool_calls or [])
     tc_tuple = tuple(
         ToolCall(
@@ -964,11 +1020,14 @@ def make_result(
     native = (
         ProviderNative(producer=producer, blocks=tuple(native_blocks)) if native_blocks else None
     )
+    if offer is None:
+        offer = offer_for(calls)
     return ModelTurnResult(
         turn=Turn.assistant(content, tool_calls=tc_tuple, native=native),
         finish_reason=finish_reason,
         usage=usage,
         tool_calls=calls,
+        offer=offer,
         wire_msgs=wire_msgs,
         producer=producer,
     )

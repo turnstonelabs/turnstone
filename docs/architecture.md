@@ -177,8 +177,8 @@ A user message flows through the system as follows:
      +--- Yes --> _emit_state("running")
                     |
                     v
-                  _execute_tools(tool_calls)  <--- four-phase pipeline (see below)
-                    |
+                  _execute_tools(tool_calls, offer=result.offer)
+                    |                       <--- four-phase pipeline (see below)
                     v
                   append tool results to self.messages
                     |
@@ -205,6 +205,8 @@ Tool execution is a four-phase process:
 Phase 1: PREPARE (serial)
   For each tool_call:
     _prepare_tool(tc)
+      -> refuse a tool the request did not offer, or one an operator revoked
+         (the offer is the tool list that request sent: ModelTurnResult.offer)
       -> parse JSON arguments (with regex fallback for malformed JSON)
       -> dispatch to _prepare_{tool_name}(call_id, args)
       -> validate inputs, build preview text
@@ -1155,7 +1157,7 @@ ChatSession
 | `ModelLane` | Frozen per-loop provider/client/model binding, capabilities, sampling knobs, registry reference, and backend-auth seam |
 | `RerankLane` | Frozen per-batch binding to a registry-owned rerank runtime, stable alias admission gate, and registry/config version witnesses |
 | `ResolvedModelBinding` | A `ModelLane`, its immutable `ModelConfig`, and the registry generation read in the same snapshot |
-| `ModelTurnResult` | Canonical assistant `Turn`, tool-call dispatch mirror, serving-lane provenance, usage, and exact lowered wire facts |
+| `ModelTurnResult` | Canonical assistant `Turn`, tool-call dispatch mirror, the offer (`ToolOffer`: the tool list the request sent, which is all its reply may call), serving-lane provenance, usage, and exact lowered wire facts |
 | `ModelCapabilities` | `context_window`, `max_output_tokens`, `supports_temperature`, `token_param`, `thinking_mode`, `supports_effort`, `supports_web_search`, `supports_tool_search`, `supports_vision`, `supports_reasoning_replay`, `supports_verbosity`, `verbosity`, `supports_pro_mode`, `reasoning_mode` |
 | `UsageInfo` | `prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_creation_tokens`, `cache_read_tokens` |
 

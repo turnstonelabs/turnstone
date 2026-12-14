@@ -19,5 +19,7 @@
     },
     "required": ["query"]
   },
+  "coordinator": true,
+  "interactive": true,
   "primary_key": "query"
 }

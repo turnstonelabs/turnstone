@@ -241,6 +241,34 @@ def _rerank_results(
 # ---------------------------------------------------------------------------
 
 
+def web_search_backend_configured(
+    backend: str,
+    searxng_url: str | None,
+    mcp_client: Any | None = None,
+) -> bool:
+    """Whether the settings name a search backend, connected or not.
+
+    Reads *backend* as :func:`resolve_web_search_client` does, without asking whether an MCP
+    backend's server is connected: a tool named in settings on a server this node is
+    configured with is the backend while that server is starting or away, and a search made
+    meanwhile fails with the tool's own error. A name that points at no configured server is
+    no backend, and neither is a server whose sessions are per user, which cannot serve the
+    per-node client.
+    """
+    url = (searxng_url or "").strip()
+    if backend in ("", "searxng"):
+        return bool(url)
+    if backend.startswith("mcp:"):
+        parts = backend.split(":", 2)
+        if len(parts) != 3 or mcp_client is None:
+            return False
+        _, server, tool = parts
+        if not server or not tool or server not in mcp_client.server_names:
+            return False
+        return not is_user_scoped_auth(mcp_client.server_auth_type(server))
+    return False
+
+
 def resolve_web_search_client(
     backend: str,
     searxng_url: str | None,

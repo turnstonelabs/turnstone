@@ -165,6 +165,7 @@ class "ResolvedModelBinding" as ResolvedBinding <<frozen>> {
 class "ModelTurnResult" as ModelTurnResult <<frozen>> {
     + turn: Turn
     + tool_calls: list[dict]
+    + offer: ToolOffer
     + finish_reason: str
     + usage: UsageInfo | None
     + wire_msgs: list[dict] | None
@@ -220,8 +221,8 @@ class "ChatSession" as ChatSession {
     - _stream_response(my_generation) → ModelTurnResult
     - _primary_model_turn(consumer, prepare_wire) → ModelTurnResult
     - _model_turn_with_retry(lane, tracker, ...) → ModelTurnResult
-    - _execute_tools(tool_calls) → (results, feedback)
-    - _prepare_tool(tc) → item dict
+    - _execute_tools(tool_calls, offer) → (results, feedback)
+    - _prepare_tool(tc, offer) → item dict
     - _prepare_mcp_tool(call_id, name, args) → item dict
     - _exec_mcp_tool(item) → (call_id, output)
     - _get_active_tools() → list[dict]

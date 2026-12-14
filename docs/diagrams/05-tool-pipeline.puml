@@ -5,15 +5,21 @@ title Turnstone — Tool Pipeline: Prepare, Approve, Execute, Fold
 start
 
 partition "Phase 1 — Prepare and assess" #E8F5E9 {
-    :Receive tool calls from one assistant Turn;
+    :Receive tool calls from one assistant Turn and the offer:\nthe tool list of the request that produced them;
     :Capture the generation's cancel event\nand acting principal;
 
     while (more tool calls?) is (yes)
-        :Parse arguments and dispatch to\nthe tool-specific preparer;
-        if (preparation succeeds?) then (yes)
-            :Build item: call_id, name, header, preview,\nneeds_approval, execute closure;
+        if (tool not in\nthe offer?) then (yes)
+            :Refuse without parsing:\nerror item for this call only;
+        elseif (tool revoked\nby an operator?) then (yes)
+            :Refuse without parsing:\nerror item for this call only;
         else (no)
-            :Build an error item for this call only;\nkeep sibling calls valid;
+            :Parse arguments and dispatch to\nthe tool-specific preparer;
+            if (preparation succeeds?) then (yes)
+                :Build item: call_id, name, header, preview,\nneeds_approval, execute closure;
+            else (no)
+                :Build an error item for this call only;\nkeep sibling calls valid;
+            endif
         endif
         :Attach operation-local cancellation witness\nand pinned principal;
     endwhile (no)
@@ -27,6 +33,12 @@ partition "Phase 1 — Prepare and assess" #E8F5E9 {
       Preparation is per-call isolated: one bad preparer
       becomes one error Tool Turn rather than orphaning the
       assistant's entire tool-call set.
+
+      A refused call raises no approval and runs nothing. Outside
+      the offer, the model reads it as an unknown tool and the
+      operator sees an error; if tool search can still load the
+      tool, the model is told to load it first and the operator
+      sees a notice of that in place of the error.
     end note
 }
 

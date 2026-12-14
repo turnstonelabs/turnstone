@@ -38,7 +38,12 @@ from turnstone.core.attachments import Attachment, classify_upload
 from turnstone.core.model_turn import cap_tool_calls, model_turn, require_lane_capabilities
 from turnstone.core.providers import LLMProvider, create_client, create_provider
 from turnstone.core.providers._http_client import shutdown_on_close
-from turnstone.core.session import _ADMISSION_REFITS, _TRUNCATION_FLOOR_CHARS, ChatSession
+from turnstone.core.session import (
+    _ADMISSION_REFITS,
+    _TRUNCATION_FLOOR_CHARS,
+    ChatSession,
+    _without_tool,
+)
 from turnstone.core.storage import get_storage, init_storage, reset_storage
 from turnstone.core.tools import INTERACTIVE_TOOLS, PRIMARY_KEY_MAP
 from turnstone.core.trajectory import Turn, final_assistant_text, turn_from_dict, turns_from_dicts
@@ -436,6 +441,11 @@ class HeadlessSession(ChatSession):
         # (house rule: relay, never pin).
         lane = self._primary_lane()
         lane_caps = require_lane_capabilities(lane)
+        # ``web_search`` follows the answer a session's own requests follow, so the run sends
+        # what its prompt describes.
+        tools = self._eval_tools
+        if not self._web_search_available(lane_caps):
+            tools = _without_tool(tools, "web_search")
 
         for turn in range(max_turns):
             if self._cancelled.is_set():
@@ -468,7 +478,7 @@ class HeadlessSession(ChatSession):
             result = model_turn(
                 lane,
                 turns,
-                tools=self._eval_tools,
+                tools=tools,
                 max_tokens=self.max_tokens,
                 temperature=self.temperature,
                 reasoning_effort=self.reasoning_effort,
@@ -518,9 +528,10 @@ class HeadlessSession(ChatSession):
                 names = [tc["function"]["name"] for tc in capped_calls]
                 _log(f"{log_prefix}  turn {turn}: tools -> {names}")
 
-            # Execute tools (NullUI discards session output; tools return
-            # results as strings, not via stdout)
-            results, _ = self._execute_tools(capped_calls)
+            # Execute tools (NullUI discards session output; tools return results as strings, not
+            # via stdout).  The offer is the eval's own tool list as this request sent it, not the
+            # session's.
+            results, _ = self._execute_tools(capped_calls, offer=result.offer)
 
             for tc, (tc_id, raw_output) in zip(capped_calls, results, strict=False):
                 # This loop has no admission step, so a result whose tool admission fits (a wait

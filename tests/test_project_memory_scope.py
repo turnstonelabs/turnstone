@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._session_helpers import prepare_call
 from turnstone.core import auth
 from turnstone.core.session import ChatSession
 from turnstone.core.storage._registry import get_storage
@@ -318,7 +319,7 @@ class TestActingPrincipalProjectAuthority:
             if action == "save":
                 arguments["content"] = "guest write"
                 arguments["description"] = "Guest write attempt"
-            item = session._prepare_tool(self._tool_call(action, **arguments))
+            item = prepare_call(session, self._tool_call(action, **arguments))
             assert item["_principal_id"] == "guest"
             assert "error" in item
             assert "acting user cannot access" in item["error"]
@@ -348,13 +349,14 @@ class TestActingPrincipalProjectAuthority:
         )
         session = _session(user_id="owner", ws_id="shared", project_id="p1")
         session.bind_acting_user("guest")
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             self._tool_call(
                 "delete",
                 action="delete",
                 name="shared_secret",
                 scope="project",
-            )
+            ),
         )
         assert "error" not in item
         assert item["_principal_id"] == "guest"
@@ -392,13 +394,14 @@ class TestActingPrincipalProjectAuthority:
         )
         session = _session(user_id="owner", ws_id="shared", project_id="p1")
         session.bind_acting_user("guest")
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             self._tool_call(
                 "delete",
                 action="delete",
                 name="shared_secret",
                 scope="project",
-            )
+            ),
         )
         assert "error" not in item
 

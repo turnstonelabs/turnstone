@@ -129,7 +129,7 @@ def test_describe_empty_parts_skips_backend() -> None:
 def test_describe_passes_the_exact_supplied_lane_to_model_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from turnstone.core.model_turn import ModelTurnResult
+    from turnstone.core.model_turn import ModelTurnResult, ToolOffer
     from turnstone.core.trajectory import Turn
 
     binding = _binding(_StubProvider())
@@ -143,6 +143,7 @@ def test_describe_passes_the_exact_supplied_lane_to_model_turn(
             finish_reason="stop",
             usage=None,
             tool_calls=[],
+            offer=ToolOffer(),
         )
 
     monkeypatch.setattr(perception, "model_turn", _sample)
