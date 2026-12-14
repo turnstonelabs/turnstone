@@ -43,6 +43,16 @@ The separate `dev` branch is retired. See [the release process](docs/releasing.m
   set that names `bash` also holds `bash_output` and `kill_shell`, which read
   and stop a background command, so the two are not chosen or listed
   separately.
+- **Tool descriptions are shorter, and the `bash` and `edit_file` sentences
+  that point at `write_file` are sent only when `write_file` is in the same
+  request.** Measured in characters, the built-in tool list is 22% smaller
+  for an interactive session, about 10% for a coordinator and about 14.5% for
+  a task agent. Statements that did not match the code are corrected: for
+  example, `list_workstreams` lists only a coordinator's own children, and a
+  `task_agent` persona limits the sub-agent to that persona's tools. A
+  sentence marked with the new `only_with_tool` key in a tool's JSON is
+  dropped from a request that does not carry the tool it names. A task
+  agent's built-in identity and guidance name no tool.
 
 ## [2026-12-06]
 

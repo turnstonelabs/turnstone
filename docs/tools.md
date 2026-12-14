@@ -42,6 +42,7 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 | `kind_variants`  | dict | Per-kind description / parameter-schema overlays so each session kind sees only the surface it can use (see `memory.json`). |
 | `cwd_note`       | str  | Sentence appended to the description at session build time with `{working_dir}` substituted — declare on tools whose semantics depend on the process working directory (see `bash.json`, `apply_cwd_context`). |
 | `workspace_note` | str  | Companion sentence naming the operator-configured workspace directory, `{workspace_dir}` substituted; dropped when no workspace is configured. |
+| `only_with_tool` | dict | Text in the description that is said only beside another tool: maps that tool's name to the exact text. A request whose tool list does not hold the named tool is sent the description without that text (see `bash.json`, `drop_text_for_absent_tools`). A test holds every other mention of one tool by another to a reviewed list. |
 
 ---
 
@@ -249,7 +250,7 @@ Execute a bash command and return stdout + stderr.
 | Parameter | Type   | Required | Description |
 |-----------|--------|----------|-------------|
 | `command` | string | yes      | The bash command to execute. |
-| `timeout` | integer | no      | Timeout in seconds (1-600). Omit to use the global `tools.timeout` setting (typically 120s). |
+| `timeout` | integer | no      | Timeout in seconds (1-600; the default is usually 120, from the `tools.timeout` setting). |
 | `stop_on_error` | boolean | no | Enable `set -e` so the script exits on the first command failure. Default false. |
 | `run_in_background` | boolean | no | Start the command as a detached background shell and return its shell id (e.g. `bash_1`) at once. Read its new output with `bash_output`, stop it with `kill_shell`; `timeout` does not apply. Default false. |
 
@@ -343,7 +344,7 @@ Search file contents for a regex pattern.
 | `query`   | string | yes      | Regex pattern (extended regex). |
 | `path`    | string | no       | File or directory to search in (default: current directory). |
 
-- **What it does**: Recursively searches for the pattern using `grep -rn`. Returns matching lines with file paths and line numbers.
+- **What it does**: Recursively searches for the pattern with ripgrep, or `grep -rn` where ripgrep is not installed, skipping dependency and build directories. Returns matching lines with file paths and line numbers.
 - **Auto-approve**: Yes.
 - **Agent availability**: `task_agent`.
 
@@ -578,7 +579,7 @@ Delegate general-purpose tasks to autonomous sub-agents.
 
 | Parameter  | Type   | Required | Description |
 |------------|--------|----------|-------------|
-| `children` | array  | yes      | Up to 10 child specs. Each spec mirrors spawn_workstream args. An empty `initial_message` creates an idle child that waits for send_to_workstream. |
+| `children` | array  | yes      | Up to 10 child specs. Each takes spawn_workstream's arguments except `project`. An empty `initial_message` creates an idle child that waits for send_to_workstream. |
 
 - **What it does**: Create up to 10 child workstreams in one call. The children
   are created concurrently, so their creation order can differ from the input
@@ -636,7 +637,7 @@ Delegate general-purpose tasks to autonomous sub-agents.
 
 ### task_agent
 
-Delegate a general-purpose task to an autonomous sub-agent.
+Delegate a general-purpose task to an autonomous sub-agent and get its final answer back.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
 chat-template channel names on some local models.
@@ -644,8 +645,8 @@ chat-template channel names on some local models.
 | Parameter | Type   | Required | Description |
 |-----------|--------|----------|-------------|
 | `prompt`  | string | yes      | Complete task description for the sub-agent. |
-| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. Use `skills(action='find', query='...')` to discover available names. An empty value is acceptable and yields a competent general-purpose task helper. |
-| `persona` | string | no       | Persona name setting the sub-agent's identity (base system prompt), resolved against interactive-kind personas. Omit for the default autonomous task-agent identity. |
+| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. |
+| `persona` | string | no       | Persona name: sets the sub-agent's identity (base system prompt) and limits it to that persona's tools. Omit for the default autonomous task-agent identity. |
 | `model`   | string | no       | Model alias to run this task agent on. Omit to use the current session model. (No alternative aliases configured in this session. |
 
 - **What it does**: Spawns a sub-agent that inherits the production

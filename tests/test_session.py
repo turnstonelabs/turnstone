@@ -700,7 +700,7 @@ class TestTaskExec:
         assert ChatSession._TASK_DEFAULT_IDENTITY in sys_msg
         assert ChatSession._TASK_OPERATING_GUIDANCE in sys_msg
         assert "# Task Agent" in sys_msg
-        assert "autonomous task agent with full tool access" in sys_msg
+        assert "You are an autonomous task agent." in sys_msg
         # No skill → no capability turn: just system + prompt.
         assert len(turns) == 2
         assert turns[-1].text == "do x"
@@ -9983,10 +9983,11 @@ class TestPerKindToolVariants:
         # 'project' scope, alongside its isolated 'coordinator' namespace.
         assert scope["enum"] == ["coordinator", "project"]
         scope_desc = scope["description"]
-        assert "stored project attachment pins unscoped save/get/delete to project" in scope_desc
-        assert "fails closed without fallback" in scope_desc
-        assert "no project attachment defaults to coordinator" in scope_desc
-        assert "valid explicit scope selects exactly that scope" in scope_desc
+        # What a model can act on: where an unscoped call goes, and that a named scope is exact.
+        # What happens when the project cannot be used is the handler's error to say.
+        assert "use 'project' when a project is attached and 'coordinator' otherwise" in scope_desc
+        assert "search/list cover every scope you can see" in scope_desc
+        assert "A scope you name is used exactly" in scope_desc
 
     def test_coord_memory_tool_description_mentions_orchestration(self):
         from turnstone.core.tools import COORDINATOR_TOOLS
@@ -10007,10 +10008,9 @@ class TestPerKindToolVariants:
         # v1.7: 'project' is offered (usable when the workstream is attached).
         assert scope["enum"] == ["global", "workstream", "user", "project"]
         scope_desc = scope["description"]
-        assert "stored project attachment pins unscoped save/get/delete to project" in scope_desc
-        assert "fails closed without fallback" in scope_desc
-        assert "no project attachment defaults to global" in scope_desc
-        assert "valid explicit scope selects exactly that scope" in scope_desc
+        assert "use 'project' when a project is attached and 'global' otherwise" in scope_desc
+        assert "search/list cover every scope you can see" in scope_desc
+        assert "A scope you name is used exactly" in scope_desc
 
     def test_ic_memory_tool_description_omits_coord_scope(self):
         from turnstone.core.tools import INTERACTIVE_TOOLS

@@ -37,6 +37,12 @@ _META_KEYS = {
     # example.
     "cwd_note",
     "workspace_note",
+    # Description text that is said only beside another tool: a mapping from that
+    # tool's name to the exact text in this tool's description that names it.
+    # ``drop_text_for_absent_tools`` removes the text from a tool list that does
+    # not hold the named tool, so marked text does not point a session at a tool
+    # it is not sent.  See ``bash.json`` for the canonical example.
+    "only_with_tool",
 }
 
 
@@ -245,6 +251,44 @@ def apply_cwd_context(
             fn["description"] = " ".join([fn.get("description", "").rstrip(), *notes]).strip()
         out.append(tool)
     return out
+
+
+def drop_text_for_absent_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove description text that names a tool *tools* does not hold.
+
+    A tool opts in with ``only_with_tool`` metadata in its JSON (stripped from the
+    wire schema by ``_load_tools``): the text it maps a tool name to stays in the
+    description while that tool is in the same list and is removed otherwise.  The
+    text is written in the description itself, so a list that holds every named
+    tool is sent the description as authored, and the removal is a plain
+    ``str.replace`` of that exact text.
+
+    Call it on the finished list, after every gate that can take a tool out (kind,
+    persona, a task agent's persona).  Returns *tools* itself when nothing is
+    removed.  Otherwise returns a new list in which each changed tool is a deep
+    copy: the tool dicts are shared with the module constants and between
+    sessions, so an edit in place would reach every session.
+    """
+    names = {(tool.get("function") or {}).get("name") for tool in tools}
+    out: list[dict[str, Any]] | None = None
+    for index, tool in enumerate(tools):
+        fn = tool.get("function") or {}
+        only_with = (_META.get(fn.get("name", "")) or {}).get("only_with_tool")
+        if not only_with:
+            continue
+        description = fn.get("description", "")
+        kept = description
+        for needed, text in only_with.items():
+            if needed not in names:
+                kept = kept.replace(text, "")
+        if kept == description:
+            continue
+        if out is None:
+            out = list(tools)
+        changed = copy.deepcopy(tool)
+        changed["function"]["description"] = kept
+        out[index] = changed
+    return tools if out is None else out
 
 
 def merge_mcp_tools(

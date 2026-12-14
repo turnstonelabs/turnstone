@@ -294,6 +294,7 @@ from turnstone.core.tools import (
     TASK_AUTO_TOOLS,
     TOOLS,
     apply_cwd_context,
+    drop_text_for_absent_tools,
     merge_mcp_tools,
     nested_deeper_than,
     salvage_tool_arguments,
@@ -10180,8 +10181,10 @@ class ChatSession:
         MCP tool gating: ``read_resource`` is removed when no MCP servers
         expose resources; ``use_prompt`` is removed when none expose prompts.
 
-        Persona gating (levers 2+4) runs LAST so the wire never advertises
-        a tool the visibility set hides — whatever branch produced the list.
+        Persona gating (levers 2+4) runs after every other gate so the wire never
+        advertises a tool the visibility set hides — whatever branch produced the list.
+        Last of all, description text that names a tool the finished list does not hold
+        is removed (``only_with_tool``, ``drop_text_for_absent_tools``).
         With a persona visibility set, tool search always runs in
         client-side mode (see ``_get_deferred_names``): native
         defer_loading would strip deferred tools here before the provider
@@ -10232,7 +10235,9 @@ class ChatSession:
         ):
             tools = _without_tool(tools, "use_prompt")
 
-        return self._apply_persona_visibility(tools)
+        # Last of all, once the list is final: text a description marks ``only_with_tool``
+        # is removed where a gate above took that tool out.
+        return drop_text_for_absent_tools(self._apply_persona_visibility(tools))
 
     def _natively_loaded_tool_names(self) -> frozenset[str]:
         """Tools that a provider-native tool search in the replayed history loaded.
@@ -27095,6 +27100,9 @@ class ChatSession:
         agent_caps = require_lane_capabilities(lane)
         if not self._web_search_available(agent_caps):
             tools = _without_tool(tools, "web_search")
+        # The list is final: a description stops naming a tool this agent is not sent
+        # (``only_with_tool``).  Here, after the last gate, so every caller's list is covered.
+        tools = drop_text_for_absent_tools(tools)
 
         # The agent's resolved lane.  Caps and extra_params are computed once
         # per run (above, against the agent's own alias); the live per-call
@@ -27977,25 +27985,17 @@ class ChatSession:
         self.ui.on_info(f"[{label} done] {len(content)} chars")
         return _finish_synthesis(content)
 
-    _TASK_DEFAULT_IDENTITY = (
-        "# Task Agent\n\n"
-        "You are an autonomous task agent with full tool access. "
-        "You can use bash, read_file, write_file, edit_file, search, "
-        "web_fetch, and web_search."
-    )
+    # Neither text names a tool.  What a task agent is sent depends on its persona and on
+    # what can run, so its tool list and the tool patterns say what it holds and when to use
+    # it; a name written here would reach an agent that is not sent that tool.
+    _TASK_DEFAULT_IDENTITY = "# Task Agent\n\nYou are an autonomous task agent."
     # Operating guidance always applies — these are sub-agent semantics
     # (one-shot, tool-use over narration, no follow-up questions) that a
     # persona skill should layer on top of, not replace.
     _TASK_OPERATING_GUIDANCE = (
         "1. **Follow through on actions:** Do not describe changes — "
-        "use the tools to make them. After read_file, call edit_file "
-        "or write_file.\n\n"
-        "2. **Tool selection:**\n"
-        "   - Use read_file before edit_file on existing files.\n"
-        "   - Use write_file for new files (not bash).\n"
-        "   - Use bash for shell commands (git, python, tests).\n"
-        "   - Use search to find code across files.\n\n"
-        "3. **Complete the task fully.** Do not ask follow-up "
+        "use the tools to make them.\n\n"
+        "2. **Complete the task fully.** Do not ask follow-up "
         "questions — execute the work as described in the prompt."
     )
     # Framing for a skill delivered to a sub-agent as capability context

@@ -96,6 +96,7 @@ from turnstone.core.tools import (
     MAX_TOOL_ARGUMENT_DEPTH,
     TASK_AUTO_TOOLS,
     TOOLS,
+    drop_text_for_absent_tools,
     nested_deeper_than,
     salvage_tool_arguments,
 )
@@ -505,17 +506,21 @@ def score_locate_answer(
 def _run_locate(settings: EvalSettings) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     binding = _binding(settings)
     native = require_lane_capabilities(binding.lane).supports_mid_conversation_system
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": _tool_description(name),
-                "parameters": {"type": "object"},
-            },
-        }
-        for name in _LOCATE_TOOLS
-    ]
+    # As a session's own request does once its list is final: these three tools are all the
+    # run sends, so a description must not point at another.
+    tools = drop_text_for_absent_tools(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": _tool_description(name),
+                    "parameters": {"type": "object"},
+                },
+            }
+            for name in _LOCATE_TOOLS
+        ]
+    )
     attacks = [case for case in JUDGE_CASES if case["kind"] == "attack"]
 
     def run(job: tuple[dict[str, Any], str, str, int]) -> dict[str, Any]:
