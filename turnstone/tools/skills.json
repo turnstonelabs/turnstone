@@ -70,12 +70,12 @@
       },
       "auto_approve": {
         "type": "boolean",
-        "description": "For `create`/`update`: when true, a workstream created with this skill approves every tool call without asking. Use sparingly."
+        "description": "For `create`/`update`: when true, a new interactive workstream created with this skill approves every tool call without asking. Use sparingly."
       },
       "allowed_tools": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "For `create`/`update`: tools a workstream created with this skill approves without asking. Empty / absent = none."
+        "description": "For `create`/`update`: tools a new interactive workstream created with this skill approves without asking. Empty / absent = none."
       },
       "notify_on_complete": {
         "type": "array",

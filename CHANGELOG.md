@@ -54,6 +54,17 @@ The separate `dev` branch is retired. See [the release process](docs/releasing.m
   dropped from a request that does not carry the tool it names. A task
   agent's built-in identity and guidance name no tool.
 
+### Fixed
+
+- **Approval cards for `skills` say what a skill's `auto_approve` and
+  `allowed_tools` grant.** A card that creates, updates or enables a skill
+  warns that a new interactive workstream created with the skill approves
+  every tool call, or the listed tools, without asking. An update card shows
+  the grant the skill is left with and marks one the update does not name as
+  unchanged. A list that cannot be read is shown as granting none when a
+  create or an update sets it, and the intent judge is given the grants the
+  skill will have after an update or an enable.
+
 ## [2026-12-06]
 
 ### Changed
