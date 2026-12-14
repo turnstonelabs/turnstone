@@ -31,7 +31,7 @@ from typing import Any
 
 import pytest
 
-from tests._js_harness_helpers import demodulize, node_skip
+from tests._js_harness_helpers import demodulize, extract_braced, node_skip, run_node_source
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _UTILS_JS = _REPO_ROOT / "turnstone/shared_static/utils.js"
@@ -1509,6 +1509,45 @@ def test_render_markdown_depth_capped_and_throw_safe() -> None:
     assert "try {" in seg and "finally {" in seg and "_fnDepth--;" in seg, (
         "depth accounting must ride a try/finally in the wrapper"
     )
+
+
+def test_streaming_direction_leaves_list_containers_and_code_alone() -> None:
+    """Exercise the stream path with and without :dir() selector support."""
+    body = _RENDERER_JS.read_text(encoding="utf-8")
+    result = run_node_source(
+        extract_braced(body, "function _applyTextDirection(el) {")
+        + extract_braced(body, "function _streamingRenderApply(el, buffer) {")
+        + r"""
+import assert from "node:assert/strict";
+function renderMarkdown() { return "<blockquote><p>שלום</p></blockquote>"; }
+function postRenderHljs() {}
+function postRenderMermaid(el) { el.decorate(); }
+for (const supported of [true, false]) {
+  globalThis.CSS = { supports: selector => supported && selector === "selector(:dir(rtl))" };
+  const p = {closest: () => null, matches: s => s === ":dir(rtl)"};
+  const li = {closest: () => null};
+  const fenced = {closest: s => s === "pre"};
+  const quote = {querySelector: () => p};
+  const lists = {ul: {closest: () => null}, ol: {closest: () => null}};
+  const nodes = {p: [p, fenced], li: [li], blockquote: [quote], ul: [lists.ul], ol: [lists.ol]};
+  const el = {
+    querySelectorAll: s => s.split(",").flatMap(t => nodes[t.trim()] || []),
+    decorate() { this.dirBeforeDiagramLabels = p.dir; },
+  };
+  _streamingRenderApply(el, "> שלום");
+  assert.equal(el.dirBeforeDiagramLabels, "auto");
+  assert.equal(p.dir, "auto");
+  assert.equal(li.dir, "auto");
+  assert.equal(lists.ul.dir, undefined);
+  assert.equal(lists.ol.dir, undefined);
+  assert.equal(fenced.dir, undefined);
+  assert.equal(quote.dir, supported ? "rtl" : undefined);
+  assert.equal(el.textContent, undefined);
+  assert.equal(el._copySource, "> שלום");
+}
+"""
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_streaming_apply_marks_buffer_only_on_success() -> None:

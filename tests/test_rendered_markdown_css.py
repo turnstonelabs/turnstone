@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._css_rules import class_names, css_rules, css_selectors
+from tests._css_rules import class_names, css_declarations, css_rules, css_selectors
 
 _ROOT = Path(__file__).resolve().parent.parent
 _SHARED = _ROOT / "turnstone/shared_static"
@@ -124,6 +124,23 @@ def test_shared_chat_sheet_carries_the_decoration(selector: str) -> None:
     """The constructs that rendered bare while their rules sat in one server's
     ``style.css``.  Not a list of everything the sheet styles."""
     assert selector in css_selectors(_CHAT_CSS), f"chat.css lost the rule for {selector}"
+
+
+def test_code_is_isolated_from_rtl_prose_and_quotes() -> None:
+    # A trailing semicolon otherwise appears before a code sample in an RTL quote.
+    for tag in ("pre", "code"):
+        rules = css_declarations(_CHAT_CSS, f".msg.assistant {tag}")
+        assert re.search(r"direction:\s*ltr\b", rules)
+        assert re.search(r"unicode-bidi:\s*isolate\b", rules)
+
+
+def test_list_marker_space_follows_each_item() -> None:
+    # Padding both sides of every nested list consumes narrow message bodies.
+    for tag in ("ul", "ol"):
+        rules = css_declarations(_CHAT_CSS, f".msg.assistant {tag}")
+        assert re.search(r"padding:\s*0\s*;", rules)
+        assert "padding-inline:" not in rules
+    assert "margin-inline-start:" in css_declarations(_CHAT_CSS, ".msg.assistant li")
 
 
 def test_every_page_links_the_shared_chat_sheet() -> None:
