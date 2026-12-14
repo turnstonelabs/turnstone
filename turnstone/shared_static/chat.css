@@ -1713,6 +1713,12 @@
   color: var(--fg-dim);
   text-decoration: line-through;
 }
+/* Keep punctuation with its code, even in RTL paragraphs and quotes. */
+.msg.assistant pre,
+.msg.assistant code {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
 .msg.assistant code {
   background: var(--code-bg);
   padding: 2px 6px;
@@ -1736,11 +1742,12 @@
 .msg.assistant ul,
 .msg.assistant ol {
   margin: 4px 0;
-  /* Individual items can have different directions in the same list. */
-  padding-inline: 2em;
+  padding: 0;
 }
 .msg.assistant li {
   margin: 2px 0;
+  /* Reserve marker space only on this item's starting side. */
+  margin-inline-start: 20px;
   text-align: start;
 }
 .msg.assistant a {
@@ -1848,16 +1855,16 @@
   font-size: 11px;
 }
 .msg.assistant li > input[type="checkbox"] {
-  margin-right: 6px;
+  margin-inline-end: 6px;
   vertical-align: middle;
   accent-color: var(--accent);
 }
 .msg.assistant blockquote blockquote {
   margin: 4px 0;
-  border-left-color: var(--border-strong);
+  border-inline-start-color: var(--border-strong);
 }
 .msg.assistant blockquote blockquote blockquote {
-  border-left-color: var(--border);
+  border-inline-start-color: var(--border);
 }
 
 /* Safe HTML elements */
