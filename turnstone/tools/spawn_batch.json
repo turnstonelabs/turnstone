@@ -6,7 +6,7 @@
     "properties": {
       "children": {
         "type": "array",
-        "description": "Up to 10 child specs. Each spec mirrors spawn_workstream args. An empty `initial_message` creates an idle child that waits for send_to_workstream.",
+        "description": "Up to 10 child specs. Each takes spawn_workstream's arguments except `project`. An empty `initial_message` creates an idle child that waits for send_to_workstream.",
         "items": {
           "type": "object",
           "properties": {

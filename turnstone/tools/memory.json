@@ -1,6 +1,6 @@
 {
   "name": "memory",
-  "description": "Persistent memory across sessions. The initial prompt contains a complete immutable body-free index for the acting principal, with the active project ID when present; later turns may contain live metadata pointers. Actions: 'save' stores a memory and always requires a one-line description of at most 512 characters, 'get' retrieves live full content by name, 'search' finds body-free metadata by query, 'delete' removes a memory, and 'list' shows body-free metadata. Only 'get' records an access. A successful save may append informational index-health prose; its over-budget notice is opt-in and off by default. Any stored project attachment pins unscoped save/get/delete to project: missing, archived, or unauthorized access fails closed without fallback; read-only access permits get but denies mutations, and authorized reactivation restores eligibility. Only no project attachment uses the session-kind default. Pass the displayed scope explicitly when following a search/list result from another scope.",
+  "description": "Persistent memory across sessions. Actions: 'save' stores or updates a memory and needs name, content and a one-line description (at most 512 characters); 'get' returns one memory's full content by name; 'search' and 'list' return each memory's name, description, type and scope, without its content; 'delete' removes one.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -23,7 +23,7 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 512,
-        "description": "Required authored one-line index hook on every 'save' (create or update). Whitespace is normalized and the result must contain 1-512 characters."
+        "description": "Required on every 'save', create or update: one line saying what the memory holds, shown wherever memories are listed (1-512 characters)."
       },
       "type": {
         "type": "string",
@@ -33,7 +33,7 @@
       "scope": {
         "type": "string",
         "enum": ["global", "workstream", "user", "coordinator", "project"],
-        "description": "Memory scope. 'global' = shared across everything; 'workstream' = private to this workstream; 'user' = follows the acting user across workstreams; 'project' = the shared bucket of the project attached to this session. Any stored project attachment pins unscoped save/get/delete to project. Missing, archived, revoked, or mutation-denied access fails closed without fallback; read-only access still permits get, and authorized reactivation restores eligibility. Only no project attachment uses the session-kind default. Search/list without scope use all visible scopes. A valid explicit scope selects exactly that scope."
+        "description": "Where the memory lives: 'global' is shared across everything, 'workstream' is private to this workstream, 'user' follows the acting user across workstreams, 'coordinator' is the acting user's private orchestration store, and 'project' is the shared store of the attached project. Left out, save/get/delete use 'project' when a project is attached and the session kind's own default otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
       },
       "query": {
         "type": "string",
@@ -50,20 +50,20 @@
   "interactive": true,
   "kind_variants": {
     "interactive": {
-      "description": "Persistent memory across sessions. The initial prompt contains a complete immutable body-free index for the acting principal, with the active project ID when present; later turns may contain live metadata pointers. Actions: 'save' requires a one-line description of at most 512 characters, 'get' retrieves live full content by name, 'search' and 'list' return body-free metadata, and 'delete' removes a memory. Only 'get' records an access. A successful save may append informational index-health prose; its over-budget notice is opt-in and off by default. Scopes are 'global' (shared everywhere), 'workstream' (this workstream only), 'user' (follows the acting user across workstreams), and 'project' (the shared bucket of an attached project). Any stored project attachment pins unscoped save/get/delete to project: missing, archived, or unauthorized access fails closed without fallback; read-only access permits get but denies mutations, and authorized reactivation restores eligibility. Only no project attachment defaults to global. Pass the displayed scope explicitly when following a search/list result from another scope.",
+      "description": "Persistent memory across sessions. Actions: 'save' stores or updates a memory and needs name, content and a one-line description (at most 512 characters); 'get' returns one memory's full content by name; 'search' and 'list' return each memory's name, description, type and scope, without its content; 'delete' removes one.",
       "parameter_overrides": {
         "scope": {
           "enum": ["global", "workstream", "user", "project"],
-          "description": "Memory scope. 'global' = shared across everything; 'workstream' = private to this workstream; 'user' = follows the acting user across workstreams; 'project' = the shared bucket of the project attached to this workstream. Any stored project attachment pins unscoped save/get/delete to project. Missing, archived, revoked, or mutation-denied access fails closed without fallback; read-only access still permits get, and authorized reactivation restores eligibility. Only no project attachment defaults to global. Search/list without scope use all visible scopes. A valid explicit scope selects exactly that scope."
+          "description": "Where the memory lives: 'global' is shared across everything, 'workstream' is private to this workstream, 'user' follows the acting user across workstreams, and 'project' is the shared store of the project this workstream is attached to. Left out, save/get/delete use 'project' when a project is attached and 'global' otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
         }
       }
     },
     "coordinator": {
-      "description": "Persistent orchestration memory for the acting user. The initial prompt contains a complete immutable body-free index, with the active project ID when present; later turns may contain live metadata pointers. Actions: 'save' requires a one-line description of at most 512 characters, 'get' retrieves live full content by name, 'search' and 'list' return body-free metadata, and 'delete' removes a memory. Only 'get' records an access. A successful save may append informational index-health prose; its over-budget notice is opt-in and off by default. Coordinator memories survive across that user's coordinator sessions and are NOT visible to child workstreams. Any stored project attachment pins unscoped save/get/delete to project: missing, archived, or unauthorized access fails closed without fallback; read-only access permits get but denies mutations, and authorized reactivation restores eligibility. Only no project attachment defaults to coordinator. Pass the displayed scope explicitly when following a search/list result from another scope.",
+      "description": "Persistent orchestration memory for the acting user: it survives across that user's coordinator sessions and is NOT visible to child workstreams. Actions: 'save' stores or updates a memory and needs name, content and a one-line description (at most 512 characters); 'get' returns one memory's full content by name; 'search' and 'list' return each memory's name, description, type and scope, without its content; 'delete' removes one.",
       "parameter_overrides": {
         "scope": {
           "enum": ["coordinator", "project"],
-          "description": "'coordinator' = the acting user's private orchestration namespace, durable across their coordinator sessions; 'project' = the shared bucket of the project attached to this coordinator. Any stored project attachment pins unscoped save/get/delete to project. Missing, archived, revoked, or mutation-denied access fails closed without fallback; read-only access still permits get, and authorized reactivation restores eligibility. Only no project attachment defaults to coordinator. Search/list without scope use all visible scopes. A valid explicit scope selects exactly that scope."
+          "description": "Where the memory lives: 'coordinator' is the acting user's private orchestration store, kept across their coordinator sessions, and 'project' is the shared store of the project this coordinator is attached to. Left out, save/get/delete use 'project' when a project is attached and 'coordinator' otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
         }
       }
     }

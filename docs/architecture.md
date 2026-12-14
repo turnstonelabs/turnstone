@@ -880,6 +880,7 @@ turnstone metadata keys:
 | `primary_key` | `str` | Fallback argument name for bare-string JSON recovery |
 | `kind_variants` | `object` | Override descriptions or parameter schemas for a workstream kind |
 | `cwd_note` / `workspace_note` | `str` | Append a session-specific path note without mutating the shared schema constants |
+| `only_with_tool` | `object` | Remove description text that names another tool from a request that does not send that tool |
 
 Example (`read_file.json`):
 

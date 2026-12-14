@@ -1,6 +1,6 @@
 {
   "name": "edit_file",
-  "description": "Replace exact strings in a file, or apply multiple replacements atomically. Requires read_file on the same path first. Two modes: (1) Single — old_string + new_string replaces a unique match (fails if multiple matches unless near_line disambiguates). (2) Batch — edits array with multiple old_string/new_string pairs applied atomically. Prefer this over write_file for partial modifications. For multi-file edits when filenames are known, go directly to read_file + edit_file for each file. When asked to change something in a file, follow through with edit_file after reading — reading alone is not enough.",
+  "description": "Replace exact strings in a file, or apply multiple replacements atomically. Requires read_file on the same path first. Two modes: (1) Single — old_string + new_string replaces a unique match (fails if multiple matches unless near_line disambiguates). (2) Batch — edits array with multiple old_string/new_string pairs applied atomically. Prefer this over write_file for partial modifications. When asked to change something in a file, follow through with edit_file after reading — reading alone is not enough.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -10,7 +10,7 @@
       },
       "old_string": {
         "type": "string",
-        "description": "The exact text to find and replace. For multiple edits in one call, use the edits array instead."
+        "description": "The exact text to find and replace."
       },
       "new_string": {
         "type": "string",
@@ -26,7 +26,7 @@
       },
       "edits": {
         "type": "array",
-        "description": "Multiple replacements to apply atomically. Each entry has old_string, new_string, and optional near_line. All edits are validated before any are applied. Preferred over multiple edit_file calls when making several changes to the same file.",
+        "description": "Each entry has old_string, new_string, and optional near_line. All edits are validated before any are applied.",
         "items": {
           "type": "object",
           "properties": {
@@ -43,5 +43,6 @@
   "task_agent": true,
   "primary_key": "old_string",
   "cwd_note": "Relative paths resolve against {working_dir}.",
-  "workspace_note": "The user's workspace directory is {workspace_dir}."
+  "workspace_note": "The user's workspace directory is {workspace_dir}.",
+  "only_with_tool": {"write_file": " Prefer this over write_file for partial modifications."}
 }
