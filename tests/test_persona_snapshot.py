@@ -15,7 +15,11 @@ from turnstone.core.personas import (
     PersonaSnapshot,
     snapshot_from_config,
     snapshot_from_persona,
+    with_companion_tools,
+    without_companion_tools,
 )
+
+BASH_AND_COMPANIONS = frozenset({"bash", "bash_output", "kill_shell"})
 
 
 class TestSnapshotFromPersona:
@@ -85,6 +89,59 @@ class TestConfigRoundTrip:
         assert cfg["persona_tools"] == '["a", "b"]'  # sorted → stable across saves
         assert set(cfg) == set(PERSONA_CONFIG_KEYS)
         assert snapshot_from_config(cfg).to_config() == cfg
+
+
+class TestCompanionTools:
+    """A set that holds ``bash`` holds ``bash_output`` and ``kill_shell``: ``bash`` can start a
+    command in the background, and they are the only way to read or stop one."""
+
+    @pytest.mark.parametrize(
+        ("tools", "held"),
+        [
+            (None, None),
+            (frozenset(), frozenset()),
+            (frozenset({"read_file", "search"}), frozenset({"read_file", "search"})),
+            (frozenset({"bash"}), BASH_AND_COMPANIONS),
+            (frozenset({"bash", "read_file"}), BASH_AND_COMPANIONS | {"read_file"}),
+            (BASH_AND_COMPANIONS, BASH_AND_COMPANIONS),
+            # A companion without ``bash`` brings nothing: there is no command to read or stop.
+            (frozenset({"bash_output"}), frozenset({"bash_output"})),
+        ],
+        ids=["unrestricted", "none", "no-bash", "bash", "bash-and-more", "all-three", "companion"],
+    )
+    def test_a_set_with_bash_holds_its_companions(
+        self, tools: frozenset[str] | None, held: frozenset[str] | None
+    ) -> None:
+        assert with_companion_tools(tools) == held
+        assert PersonaSnapshot("p", "", tools, True, True).tools == held
+
+    def test_a_stamp_holds_them_however_it_was_built(self) -> None:
+        """From a persona row, from a stamp stored before the rule, and by hand: the same set,
+        and stamps that differ only in naming the companions are one stamp, so a workstream
+        stamped before the rule still loads."""
+        row = {"name": "p", "base_prompt": "base", "tool_allowlist": ["read_file", "bash"]}
+        from_row = snapshot_from_persona(row)
+        stored = from_row.to_config()
+        stored["persona_tools"] = '["bash", "read_file"]'
+        from_stamp = snapshot_from_config(stored)
+        by_hand = PersonaSnapshot("p", "base", BASH_AND_COMPANIONS | {"read_file"}, True, True)
+
+        assert from_row.tools == BASH_AND_COMPANIONS | {"read_file"}
+        assert from_row == from_stamp == by_hand
+
+    def test_a_set_is_shown_without_them_in_its_own_order(self) -> None:
+        """The other direction: a persona's set is shown by the tools an operator chooses, so
+        the names that only come with another tool are left out, in place."""
+        named = ["search", "kill_shell", "bash", "read_file", "bash_output"]
+        assert without_companion_tools(named) == ["search", "bash", "read_file"]
+        assert without_companion_tools(["bash_output"]) == []
+        assert without_companion_tools([]) == []
+        # What is shown, given back to a session, holds what was named.
+        assert with_companion_tools(frozenset(without_companion_tools(named))) == frozenset(named)
+
+    def test_the_stamp_is_written_with_them(self) -> None:
+        cfg = PersonaSnapshot("p", "", frozenset({"bash"}), True, True).to_config()
+        assert cfg["persona_tools"] == '["bash", "bash_output", "kill_shell"]'
 
 
 class TestConfigParsing:

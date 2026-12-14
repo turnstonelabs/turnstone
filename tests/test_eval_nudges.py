@@ -2331,12 +2331,15 @@ class TestToolLogEffectFlag:
 
     @staticmethod
     def _scripted_lane(monkeypatch, tool_call_turns: list[list[dict[str, Any]]]) -> None:
-        from turnstone.core.model_turn import ModelTurnResult
+        from turnstone.core.model_turn import ModelTurnResult, ToolOffer
         from turnstone.core.trajectory import turn_from_dict as _turn_from_dict
         from turnstone.eval import core as core_module
 
-        results = [
-            ModelTurnResult(
+        sequence = iter(tool_call_turns)
+
+        def plant(*_args: Any, **kwargs: Any) -> ModelTurnResult:
+            calls = next(sequence)
+            return ModelTurnResult(
                 turn=_turn_from_dict(
                     {"role": "assistant", "content": "", "tool_calls": calls}
                     if calls
@@ -2345,11 +2348,12 @@ class TestToolLogEffectFlag:
                 finish_reason="tool_calls" if calls else "stop",
                 usage=None,
                 tool_calls=calls,
+                # As the plant call does: the tools it was handed are the offer its reply is
+                # held to, so the eval's own tool list decides what the real executor runs.
+                offer=ToolOffer.of(kwargs["tools"]),
             )
-            for calls in tool_call_turns
-        ]
-        sequence = iter(results)
-        monkeypatch.setattr(core_module, "model_turn", lambda *a, **k: next(sequence))
+
+        monkeypatch.setattr(core_module, "model_turn", plant)
 
     @staticmethod
     def _wire_call(call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:

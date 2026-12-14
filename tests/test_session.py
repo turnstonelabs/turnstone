@@ -27,10 +27,12 @@ from tests._session_helpers import (
     make_result,
     make_session,
     mock_completion_result,
+    prepare_call,
     replace_session_lane,
     scripted_anthropic_client,
     scripted_chat_client,
     seam_provider,
+    tool_offer,
 )
 from turnstone.core.model_turn import (
     ModelTurnResult,
@@ -602,7 +604,7 @@ class TestTaskExec:
             "_requires_fresh_system_prefix": True,
         }
 
-        def prepare(_tool_call):
+        def prepare(_tool_call, **_kwargs):
             seen["prepare"] = session._tool_prepare_principal_id()
             return item
 
@@ -615,6 +617,7 @@ class TestTaskExec:
         ):
             session._execute_tools(
                 [{"id": "c1", "function": {"name": "task_agent", "arguments": "{}"}}],
+                offer=tool_offer("task_agent"),
                 principal_id="user-a",
                 my_generation=generation,
             )
@@ -922,6 +925,39 @@ class TestTaskExec:
         # write_file + bash dropped by the persona; read_file kept (search was
         # never in the task tool set to begin with).
         assert tool_names == {"read_file"}
+
+    def test_a_sub_agent_persona_with_bash_holds_the_tools_that_come_with_it(self, tmp_db) -> None:
+        """A persona's set that names ``bash`` holds ``bash_output`` and ``kill_shell`` with
+        it, so a sub-agent that can start a background command can read and stop it."""
+        session = _make_session()
+        session._task_tools = [
+            {"function": {"name": name}}
+            for name in ("read_file", "write_file", "bash", "bash_output", "kill_shell")
+        ]
+        persona_row = {
+            "name": "runner",
+            "base_prompt": "# Runner",
+            "base_prompt_file": None,
+            "tool_allowlist": ["read_file", "bash"],
+            "mcp_enabled": True,
+            "memory_enabled": True,
+            "enabled": True,
+            "applies_to_kinds": ["interactive"],
+        }
+        with patch.object(get_storage(), "get_persona_by_name", return_value=persona_row):
+            item = session._prepare_task("c1", {"prompt": "run it", "persona": "runner"})
+        held = frozenset({"read_file", "bash", "bash_output", "kill_shell"})
+        assert item["persona_tools"] == held
+
+        captured: dict = {}
+
+        def fake_run_agent(messages, **kwargs):
+            captured.update(kwargs)
+            return "done"
+
+        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
+            session._exec_task(item)
+        assert {t["function"]["name"] for t in captured["tools"]} == held
 
     def test_no_persona_keeps_full_task_tools(self, tmp_db) -> None:
         session = _make_session()
@@ -1873,6 +1909,7 @@ class TestTaskExec:
                                 "function": {"name": "bash", "arguments": "{}"},
                             }
                         ],
+                        offer=tool_offer("bash"),
                         my_generation=old_generation,
                     )
                 )
@@ -1974,7 +2011,7 @@ class TestTaskExec:
             "execute": MagicMock(return_value=("call-old", "done")),
         }
 
-        def blocking_prepare(_tool_call):
+        def blocking_prepare(_tool_call, **_kwargs):
             prepare_entered.set()
             if not release_prepare.wait(2):
                 raise RuntimeError("test predecessor prepare seam was not released")
@@ -1994,6 +2031,7 @@ class TestTaskExec:
                                 "function": {"name": "bash", "arguments": "{}"},
                             }
                         ],
+                        offer=tool_offer("bash"),
                         my_generation=old_generation,
                     )
                 )
@@ -2148,6 +2186,7 @@ class TestTaskExec:
                 outcomes.append(
                     session._execute_tools(
                         [{"id": "c1", "function": {"name": "bash", "arguments": "{}"}}],
+                        offer=tool_offer("bash"),
                         my_generation=generation,
                     )
                 )
@@ -2279,7 +2318,8 @@ class TestTaskExec:
             patch.object(session.ui, "approve_tools", return_value=(True, None)),
         ):
             session._execute_tools(
-                [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+                [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+                offer=tool_offer("bash"),
             )
         return captured["event"]
 
@@ -2453,6 +2493,7 @@ class TestGateStates:
                             "function": {"name": "bash", "arguments": "{}"},
                         }
                     ],
+                    offer=tool_offer("bash"),
                     my_generation=my_generation,
                 )
         finally:
@@ -2653,7 +2694,9 @@ class TestTaskAgentGateStates:
         """Run prepared *items* (by call id) as one tool batch of a claimed generation, as
         send() runs it: ``_execute_tools`` stamps that generation on each task agent."""
         with (
-            patch.object(session, "_safe_prepare_tool", side_effect=lambda tc: items[tc["id"]]),
+            patch.object(
+                session, "_safe_prepare_tool", side_effect=lambda tc, **_kwargs: items[tc["id"]]
+            ),
             patch("turnstone.core.storage._registry.get_storage", return_value=MagicMock()),
         ):
             return session._execute_tools(
@@ -2665,6 +2708,7 @@ class TestTaskAgentGateStates:
                     }
                     for cid in items
                 ],
+                offer=tool_offer("task_agent"),
                 my_generation=session._claim_generation(),
             )
 
@@ -2742,7 +2786,9 @@ class TestTaskAgentGateStates:
                 patch.object(
                     type(session), "_judge_cfg", new_callable=PropertyMock, return_value=cfg
                 ),
-                patch.object(session, "_prepare_tool", side_effect=lambda _tc: dict(agent_call)),
+                patch.object(
+                    session, "_prepare_tool", side_effect=lambda _tc, **_kwargs: dict(agent_call)
+                ),
                 patch("turnstone.core.policy.evaluate_loaded_tool_policies", return_value={}),
             ):
                 self._run_batch(session, {"t1": task_call})
@@ -4431,7 +4477,7 @@ class TestTitleRetry:
         ]
         capture_cls, started = _capturing_thread_cls()
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             # The title must already be scheduled by the time tools run.
             assert session._title_generated is True
             assert principal_id == "user-a"
@@ -4460,7 +4506,7 @@ class TestTitleRetry:
         and a wake carries none."""
         capture_cls, started = _capturing_thread_cls()
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             return [], None
 
@@ -4842,12 +4888,17 @@ class TestAgentOutputGuard:
         assert [call.args[0] for call in evaluate.call_args_list if call.args[0] == "call_w"] == []
 
     def test_gate_and_unknown_tool_errors_skip_the_guard(self):
-        """The agent's own gate errors (a nested task_agent, a tool outside its
-        list) and its unknown-tool error are framework text: each is marked where
-        it is written, and the guard sees none of them."""
+        """Dispatch's refusal of a tool outside the request's offer, a call for
+        another task agent among them, and the agent's unknown-tool error are
+        framework text: each is marked where it is written, and the guard sees
+        none of them."""
         session, client = self._guarded_session(native=True)
+        real_prepare = session._prepare_tool
 
-        def fake_prepare(tc_dict, **_kwargs):
+        def fake_prepare(tc_dict, *, offer):
+            if tc_dict["function"]["name"] != "read_file":
+                # The shared dispatch path, which refuses what the request did not offer.
+                return real_prepare(tc_dict, offer=offer)
             # Neither an error nor an executor: the agent's unknown-tool branch.
             return {"call_id": tc_dict["id"], "func_name": "read_file"}
 
@@ -4876,8 +4927,12 @@ class TestAgentOutputGuard:
             )
 
         results = [m["content"] for m in create.calls[1]["messages"] if m["role"] == "tool"]
-        assert results[0].startswith("Error: agents cannot spawn further agents")
-        assert results[1].startswith("Error: tool 'rm_everything' is not available")
+        assert results[0].startswith("Tool 'task_agent' is not available now.")
+        assert results[1].startswith("Tool 'rm_everything' is not available now.")
+        # The agent's own offer, through the path the main loop uses.
+        assert results[1].endswith(
+            "Other tools offered now: read_file. To call one, use its name exactly as listed."
+        )
         assert results[2] == "Unknown tool: read_file"
         guarded = {call.args[0] for call in evaluate.call_args_list}
         assert not guarded & {"call_t", "call_x", "call_r"}
@@ -8050,7 +8105,7 @@ class TestBatchEvaluateOutputs:
             )
         ]
 
-        def execute_old(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def execute_old(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             assert my_generation > 0
             return [
@@ -8713,13 +8768,15 @@ class TestSafePrepareTool:
             "function": {"name": "bash", "arguments": "{}"},
         }
         with patch.object(session, "_prepare_tool", side_effect=RuntimeError("preparer blew up")):
-            item = session._safe_prepare_tool(tc)
+            item = session._safe_prepare_tool(tc, offer=tool_offer("bash"))
         assert item["call_id"] == "call_1"
         assert item["func_name"] == "bash"
         assert item["needs_approval"] is False
         assert "Internal error preparing bash" in item["error"]
         # Surface the exception class so triage doesn't have to guess.
         assert "RuntimeError" in item["error"]
+        # The preparer's own failure, not dispatch refusing a call handed to it without an offer.
+        assert "preparer blew up" in item["error"]
         # Sibling-aware guidance — the model must learn that other
         # parallel calls are unaffected so it can pick a recovery path
         # instead of treating this as a session-wide failure.
@@ -8738,7 +8795,7 @@ class TestSafePrepareTool:
             "function": {"name": "bash", "arguments": "{}"},
         }
         with patch.object(session, "_prepare_tool", side_effect=ValueError("nope")):
-            item = session._safe_prepare_tool(tc)
+            item = session._safe_prepare_tool(tc, offer=tool_offer("bash"))
         assert item["call_id"] == "call_specific_id"
 
     def test_safe_prepare_tool_falls_back_for_missing_func_name(self, tmp_db):
@@ -8747,7 +8804,7 @@ class TestSafePrepareTool:
         session = _make_session()
         tc = {"id": "call_1", "function": {}}  # no name
         with patch.object(session, "_prepare_tool", side_effect=KeyError("name")):
-            item = session._safe_prepare_tool(tc)
+            item = session._safe_prepare_tool(tc, offer=tool_offer("bash"))
         # Must not blow up reading the malformed tc — the shield's
         # raison d'être is to absorb this kind of bad input.
         assert item["call_id"] == "call_1"
@@ -8775,7 +8832,7 @@ class TestSafePrepareTool:
         for bad in non_dict_cases:
             tc = {"id": "call_1", "function": bad}
             with patch.object(session, "_prepare_tool", side_effect=RuntimeError("preparer crash")):
-                item = session._safe_prepare_tool(tc)
+                item = session._safe_prepare_tool(tc, offer=tool_offer("bash"))
             assert item["call_id"] == "call_1"
             assert item["func_name"] == "unknown"
             assert "Internal error preparing unknown" in item["error"]
@@ -8788,7 +8845,8 @@ class TestSafePrepareTool:
             "id": "call_1",
             "function": {"name": "bash", "arguments": '{"command": "echo hi"}'},
         }
-        item = session._safe_prepare_tool(tc)
+        # Through the shield as dispatch enters it, with the offer the real preparer is held to.
+        item = prepare_call(session, tc, safe=True)
         assert item["call_id"] == "call_1"
         assert item["func_name"] == "bash"
         assert "error" not in item or not item.get("error")
@@ -8812,13 +8870,13 @@ class TestSafePrepareTool:
             patch.object(session, "_prepare_tool", side_effect=GenerationCancelled()),
             _pytest.raises(GenerationCancelled),
         ):
-            session._safe_prepare_tool(tc)
+            session._safe_prepare_tool(tc, offer=tool_offer("bash"))
 
         with (
             patch.object(session, "_prepare_tool", side_effect=KeyboardInterrupt()),
             _pytest.raises(KeyboardInterrupt),
         ):
-            session._safe_prepare_tool(tc)
+            session._safe_prepare_tool(tc, offer=tool_offer("bash"))
 
     def test_safe_prepare_tool_redacts_credentials_in_error_text(self, tmp_db):
         """The error item returned by the shield carries
@@ -8838,7 +8896,7 @@ class TestSafePrepareTool:
         # item is built.
         leaky_msg = "ConnectError: bad config https://admin:hunter2@host/v1"
         with patch.object(session, "_prepare_tool", side_effect=RuntimeError(leaky_msg)):
-            item = session._safe_prepare_tool(tc)
+            item = session._safe_prepare_tool(tc, offer=tool_offer("bash"))
 
         # Password gone, but the host (useful for triage) survives.
         assert "hunter2" not in item["error"]
@@ -8885,7 +8943,7 @@ class TestSafePrepareTool:
                     "function": {"name": "bash", "arguments": "{}"},
                 }
             ]
-            results, _fb = session._execute_tools(tool_calls)
+            results, _fb = session._execute_tools(tool_calls, offer=tool_offer("bash"))
         assert len(results) == 1
         _, output = results[0]
         # ``output`` is the stringified tool_result that goes back to
@@ -8905,7 +8963,7 @@ class TestPreparedItemsKeepTheArgumentsAsWritten:
         raw = '{"command": "printf \'%s\\\\n\' ' + "a" * 400 + '", "timeout": 30}'
         tc = {"id": "call_1", "function": {"name": "bash", "arguments": raw}}
 
-        item = session._prepare_tool_for_principal(tc, "user-a")
+        item = session._prepare_tool_for_principal(tc, "user-a", offer=tool_offer("bash"))
 
         assert item["_raw_arguments"] == raw
         assert item["func_name"] == "bash"
@@ -8924,7 +8982,9 @@ class TestPreparedItemsKeepTheArgumentsAsWritten:
         session = _make_session()
         tc = {"id": "call_1", "function": function}
 
-        item = session._prepare_tool_for_principal(tc, "user-a", safe=True)
+        item = session._prepare_tool_for_principal(
+            tc, "user-a", offer=tool_offer("bash"), safe=True
+        )
 
         assert item["error"]
         assert item["_raw_arguments"] == expected
@@ -8978,7 +9038,7 @@ class TestToolBatchPolicy:
             patch.object(session, "_safe_prepare_tool", side_effect=items),
             patch.object(session.ui, "approve_tools", return_value=(True, None)),
         ):
-            results, _ = session._execute_tools(self._tool_calls(2))
+            results, _ = session._execute_tools(self._tool_calls(2), offer=tool_offer("state_tool"))
 
         assert executed == []
         assert all("cannot run together" in str(result) for _, result in results)
@@ -9014,7 +9074,7 @@ class TestToolBatchPolicy:
                 side_effect=AssertionError("serialized writes must not enter the parallel pool"),
             ),
         ):
-            results, _ = session._execute_tools(self._tool_calls(2))
+            results, _ = session._execute_tools(self._tool_calls(2), offer=tool_offer("state_tool"))
 
         assert executed == ["call_0", "call_1"]
         assert [call_id for call_id, _ in results] == executed
@@ -9637,7 +9697,8 @@ class TestMemoryToolAudit:
 
         session = _make_registered_session(ws_id="shared", user_id="owner")
         session.bind_acting_user("guest")
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             {
                 "id": "call_1",
                 "function": {
@@ -9652,7 +9713,7 @@ class TestMemoryToolAudit:
                         }
                     ),
                 },
-            }
+            },
         )
         assert item["_principal_id"] == "guest"
         assert item["scope_id"] == "guest"
@@ -9679,7 +9740,8 @@ class TestMemoryToolAudit:
         )
         session = _make_registered_session(ws_id="shared", user_id="owner")
         session.bind_acting_user("guest")
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             {
                 "id": "call_1",
                 "function": {
@@ -9688,7 +9750,7 @@ class TestMemoryToolAudit:
                         {"action": "get", "name": "owner_secret", "scope": "user"}
                     ),
                 },
-            }
+            },
         )
 
         _, message = _execute_prepared_tool(session, item)
@@ -10139,7 +10201,9 @@ class TestMemoryIndexSnapshotLifecycle:
         from turnstone.core.personas import PersonaSnapshot
         from turnstone.core.storage import get_storage
 
-        for index in range(20):
+        # Enough entries that the index alone outgrows the window: the refusal must not
+        # depend on how long the rest of the prefix happens to be.
+        for index in range(30):
             self._save(
                 f"oversized_{index}",
                 "private body",
@@ -10207,7 +10271,7 @@ class TestMemoryIndexSnapshotLifecycle:
         assert admitted_user.text.startswith("Use the available context.")
         assert admitted_user.meta.extra["sender"] == "owner"
 
-        for index in range(18):
+        for index in range(28):
             assert delete_structured_memory_returning_strict(f"oversized_{index}") is not None
         session.send("Retry after remediation.", acting_user_id="owner")
 
@@ -10425,7 +10489,8 @@ class TestMemoryIndexSnapshotLifecycle:
         from turnstone.core.personas import PersonaSnapshot
         from turnstone.core.storage import get_storage
 
-        for index in range(20):
+        # Enough entries that the index alone outgrows the loser's window.
+        for index in range(30):
             self._save(
                 f"raced_{index}",
                 "private body",
@@ -11573,7 +11638,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             session._queue_tool_advisory("denial", "consider saving the user's feedback")
             return [("call_x", "denied")], None
@@ -11626,7 +11691,7 @@ class TestMetacognitiveBuffers:
                     "function": {"name": "notify", "arguments": "{}"},
                 }
             ]
-            results, feedback = session._execute_tools(tool_calls)
+            results, feedback = session._execute_tools(tool_calls, offer=tool_offer("notify"))
 
         # The denied item surfaced the operator's feedback as its result…
         assert results == [("call_1", "Denied by user: use /tmp instead")]
@@ -11688,7 +11753,8 @@ class TestMetacognitiveBuffers:
                         "type": "function",
                         "function": {"name": "notify", "arguments": "{}"},
                     }
-                ]
+                ],
+                offer=tool_offer("notify"),
             )
 
         assert results == [("call_1", denial_msg)]
@@ -11714,7 +11780,8 @@ class TestMetacognitiveBuffers:
                         "type": "function",
                         "function": {"name": "notify", "arguments": "{}"},
                     }
-                ]
+                ],
+                offer=tool_offer("notify"),
             )
         assert results == [(call_id, "Denied by user: not that file")]
 
@@ -11781,7 +11848,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             # Queue arrives DURING the tool batch — Seam 1 fires on
             # the last result of the batch.
             assert principal_id == ""
@@ -11842,7 +11909,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             return [("call_x", "ok")], "y, use full path"
 
@@ -11890,7 +11957,7 @@ class TestMetacognitiveBuffers:
             make_result("late ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             return [("call_x", "ok")], "y, use full path"
 
@@ -11988,7 +12055,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             session.queue_message("during", queue_msg_id="q-d")
             return [("call_x", "raw output")], None
@@ -12028,7 +12095,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             return [("call_x", "raw output")], None
 
@@ -12065,7 +12132,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             session.queue_message("about that image", queue_msg_id="q-i")
             return [
@@ -12114,7 +12181,7 @@ class TestMetacognitiveBuffers:
             make_result("ack"),
         ]
 
-        def mock_execute(_tool_calls, *, principal_id: str = "", my_generation: int = 0):
+        def mock_execute(_tool_calls, *, offer, principal_id: str = "", my_generation: int = 0):
             assert principal_id == ""
             session.queue_message("inspect the histogram", queue_msg_id="q-i")
             return [

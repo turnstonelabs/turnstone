@@ -70,8 +70,32 @@ trajectory (phase 4).
 
 ### Phase 1: Prepare
 
-`_prepare_tool(tc)` is called for each tool call returned by the model.
+`_prepare_tool(tc, offer=...)` is called for each tool call returned by the
+model.
 
+- Refuses a call that names a tool the request did not offer, and a call to
+  a tool an operator revoked. The offer is the tool list of the request the
+  model was answering, recorded by the call that sent it
+  (`ModelTurnResult.offer`) and handed to dispatch by every loop: the main
+  loop, a task agent, and the eval harness. Dispatch has no list of its own
+  to fall back on: the offer is a required argument all the way down. A
+  refused call is not parsed, raises no approval, and runs nothing; its
+  refusal is its result.
+  The model reads that refusal as it would for a name no tool has ("Tool 'x'
+  is not available now. ..."), whatever kept the tool out, so it learns
+  nothing about tools it was not offered. The operator is shown an error
+  naming the call. The one exception is a tool that the request's own tool
+  search can load: the model is told to load it first, and the operator is
+  shown a notice saying so instead of an error.
+  The rule holds for a built-in tool the session's kind does not send, one a
+  persona hides, one left out for lack of a backend, an MCP tool that tool
+  search has not loaded, and a task agent's call for another task agent. A
+  revoked tool reads "revoked" where the request offered it or its tool
+  search could load it; a revoked name the request never offered is refused
+  like any other name it did not offer. The list is recorded as it is handed
+  to the provider:
+  a tool the provider runs in its own form (a hosted web search in place of
+  `web_search`) stays in the offer under its own name.
 - Parses the JSON arguments (with fallback for malformed JSON).
 - If JSON parsing fails entirely, uses `PRIMARY_KEY_MAP` to map a bare string
   to the correct parameter.
@@ -461,6 +485,7 @@ Search the web using a text query.
   - **Anthropic**: Replaced at the API boundary with Anthropic's `web_search_20250305` server-side tool. Claude decides when to search; the API executes it and returns results with citations inline. No backend needed.
   - **OpenAI search models** (`gpt-5-search-api`): Replaced with `web_search_options` parameter. The model always searches and returns `url_citation` annotations.
   - **Local/vLLM models**: Falls back to a self-hosted [SearxNG](https://searxng.org) instance. Set `searxng_url` in `config.toml` `[tools]` or `$TURNSTONE_SEARXNG_URL` (the docker-compose stack bundles a `searxng` service and points at it by default). Operators with a custom MCP search server can instead set `web_search_backend = "mcp:server:tool"`.
+- **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, for the session and for task agents alike, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
 - **Auto-approve**: Yes (auto-approved for all tool dispatch paths).
 - **Agent availability**: `task_agent`.
 
@@ -689,6 +714,7 @@ Search conversation history for past messages and tool results.
 - **What it does**: Searches conversation history across sessions using FTS5 full-text search. Returns matching messages, tool calls, and tool results with timestamps and workstream context.
 - **Auto-approve**: Yes.
 - **Agent availability**: Not available to task agents.
+- **Session kinds**: Interactive and coordinator sessions. On both, results are limited to what the acting user may see: workstreams in another user's private project are left out.
 
 ---
 
@@ -956,6 +982,15 @@ CLI flags override the config file:
 
 4. **Multi-turn persistence**: Expanded tools are never removed. This avoids
    confusing the model when it references a tool it discovered in an earlier turn.
+
+5. **Calling a deferred tool**: With client-side search a deferred tool is in no
+   request until a search has expanded it, so a call to one is refused (see
+   [Phase 1](#phase-1-prepare)) and the refusal tells the model to load it with
+   tool search first.
+   The expanded set is kept in the session's memory: after the session is
+   rebuilt (a restart, or a workstream reopened from storage) the model searches
+   again before it calls a tool it found earlier. With provider-run search the
+   deferred tools are in every request, so this does not arise.
 
 ### Agent exemption
 

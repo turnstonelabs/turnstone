@@ -10,6 +10,40 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-13]
+
+### Changed
+
+- **A tool call runs only when the request the model was answering offered
+  that tool.** A call that names any other tool is refused before it is
+  parsed, approved or run, and the model reads the refusal as it would for a
+  tool that does not exist; a session's operator is shown an error naming the
+  tool. The rule is the same in the main loop, task agents, the intent
+  judge's evidence loop and the eval harness. A persona's tool set is
+  enforced by it: a tool the persona hides is refused. A tool that the
+  request's tool search could load is answered with a pointer to load it
+  first, and the operator sees a notice in place of the error; a model also
+  has to load it again after a restart or after a workstream is reopened
+  from storage.
+- **`web_search` is offered only when the provider runs it or a search
+  backend is configured, and the system prompt follows the tools a session
+  offers.** Otherwise the request leaves the tool out and the prompt carries
+  neither its tool pattern nor the web search policy. Whether a backend is
+  configured is decided when a workstream is created or rehydrated, so a
+  backend configured later reaches an open workstream when it is next
+  rehydrated. A tool pattern in a session's system prompt is shown only while
+  every tool it names is in the session's tool set, so a session whose
+  persona narrows the set reads no example for a tool it is not offered.
+- **Coordinators have `recall`, and the seeded `researcher` and `executive`
+  personas have wider tool sets.** `recall` counts toward a coordinator's
+  tool-search threshold like any other tool, so tool search starts one MCP
+  tool sooner. Migration `090` adds `bash` to `researcher`, and `tasks`,
+  `skills`, `notify`, `recall`, `close_all_children` and `delete_workstream`
+  to `executive`; a set an operator has edited is left as it is. A persona
+  set that names `bash` also holds `bash_output` and `kill_shell`, which read
+  and stop a background command, so the two are not chosen or listed
+  separately.
+
 ## [2026-12-06]
 
 ### Changed

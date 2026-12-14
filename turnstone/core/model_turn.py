@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from types import EllipsisType
 
     from turnstone.core.model_registry import ModelConfig, ModelRegistry
@@ -1060,6 +1060,48 @@ def finalize_provider_blocks(
 # The arrow.
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True, slots=True)
+class ToolOffer:
+    """The tools one request offered the model: what a reply to that request may call.
+
+    Built from the tool list the plant call hands the provider for that request (:meth:`of`), so
+    no caller records it and none can record a different list, and tool dispatch refuses a call
+    that names anything else. *names* is every tool in that list. *deferred* is the part of it
+    sent for the provider's own tool search to load rather than shown outright: those tools can
+    be called, and a refusal leaves them to tool search instead of listing them.
+
+    The list is read before a provider adapter lowers it. An adapter that turns an entry into a
+    feature the provider runs itself (a hosted web search in place of the ``web_search``
+    function) leaves the name in the offer: the request offered that tool, in the provider's
+    form.
+    """
+
+    names: frozenset[str] = frozenset()
+    deferred: frozenset[str] = frozenset()
+
+    @classmethod
+    def of(
+        cls,
+        tools: Iterable[Mapping[str, Any]] | None,
+        deferred_names: Iterable[str] | None = None,
+    ) -> ToolOffer:
+        """The offer a request makes by sending *tools*, *deferred_names* of them deferred."""
+        names = frozenset(
+            name
+            for tool in tools or ()
+            if isinstance(name := (tool.get("function") or {}).get("name"), str) and name
+        )
+        return cls(names=names, deferred=frozenset(deferred_names or ()) & names)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.names
+
+    @property
+    def shown(self) -> frozenset[str]:
+        """The tools offered outright: every one but those left to tool search."""
+        return self.names - self.deferred
+
+
+@dataclass(frozen=True, slots=True)
 class ModelTurnResult:
     """One plant call's outcome.
 
@@ -1070,6 +1112,11 @@ class ModelTurnResult:
     ``function.name`` / ``function.arguments`` dicts everywhere today.
     *finish_reason* / *usage* are transport facts, not trajectory content
     — which is why they ride the result, not the Turn.
+
+    *offer* is the tool list of the request this result answers, recorded by the same call that
+    sent it. Whoever executes *tool_calls* hands dispatch this offer, never a set of its own: a
+    retry sends a rebuilt list, and the offer that counts is the one the model was answering. It
+    has no default, so no result exists without it.
 
     *wire_msgs* is the exact lowered list handed to ``create_streaming``,
     after every pass including the caller's ``prepare_wire`` — the main
@@ -1095,6 +1142,7 @@ class ModelTurnResult:
     finish_reason: str
     usage: UsageInfo | None
     tool_calls: list[dict[str, Any]]
+    offer: ToolOffer
     provenance: TurnProvenance = field(default_factory=TurnProvenance)
     wire_msgs: list[dict[str, Any]] | None = None
     producer: str = ""
@@ -1317,6 +1365,7 @@ def _ingest_completion(
     wire_msgs: list[dict[str, Any]],
     request_metrics: ProviderRequestMetrics | None,
     tools: list[dict[str, Any]] | None,
+    deferred_names: frozenset[str] | None = None,
 ) -> ModelTurnResult:
     """Build the canonical turn from a completed provider attempt."""
     raw_calls: list[dict[str, Any]] = list(result.tool_calls or [])
@@ -1397,6 +1446,7 @@ def _ingest_completion(
         finish_reason=result.finish_reason,
         usage=result.usage,
         tool_calls=raw_calls,
+        offer=ToolOffer.of(tools, deferred_names),
         provenance=provenance,
         wire_msgs=wire_msgs,
         producer=producer,
@@ -1524,10 +1574,10 @@ def model_turn(
     list that went to the wire comes back as
     ``ModelTurnResult.wire_msgs``.
 
-    *deferred_names* passes through to ``create_streaming``: the
-    tool-search deferred-loading set is per-call state (it grows as the
-    session discovers tools), so it is a parameter and not a
-    ``ModelLane`` field.
+    *deferred_names* passes through to ``create_streaming``: the tool-search deferred-loading set
+    is per-call state (it grows as the session discovers tools), so it is a parameter and not a
+    ``ModelLane`` field. With *tools* it is recorded on the result as ``ModelTurnResult.offer``,
+    the tools a reply to this request may call.
 
     *admit_request* is the request-admission seam used when admission changes
     the cached prefix itself. It runs before ``prepare_wire``, dynamic backend
@@ -1793,6 +1843,7 @@ def model_turn(
                     wire_msgs=dispatched_wire,
                     request_metrics=request_metrics[-1] if request_metrics else None,
                     tools=tools,
+                    deferred_names=deferred_names,
                 )
             if not product_recovery:
                 return completed

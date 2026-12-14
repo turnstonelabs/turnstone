@@ -1554,6 +1554,108 @@ class TestMultiTurnToolUse:
         # Should have called create_streaming exactly _JUDGE_MAX_TURNS times
         assert provider.create_streaming.call_count == 5
 
+    @staticmethod
+    def _judge_reading(tmp_path: Path, replies: int, **config: Any) -> tuple[Any, ...]:
+        """A judge whose model answers *replies* times with a ``read_file`` call on a real
+        file, then with a verdict. The real executor stays in place behind a record of what it
+        ran, so a call that does run would put the file's contents on the next request."""
+        from turnstone.core.judge import _JUDGE_MAX_TURNS
+
+        evidence = tmp_path / "notes.txt"
+        evidence.write_text("EVIDENCE-FILE-CONTENT\n")
+        call = {
+            "id": "tc_judge_1",
+            "function": {"name": "read_file", "arguments": json.dumps({"path": str(evidence)})},
+        }
+        provider = _make_mock_provider()
+        script = [as_stream(_mock_result("", [call])) for _ in range(replies)]
+        script.append(as_stream(_mock_result(_good_verdict_json())))
+        provider.create_streaming.side_effect = script[:_JUDGE_MAX_TURNS]
+        judge = _make_judge(provider, **config)
+        ran: list[str] = []
+        real = IntentJudge._exec_read_only_tool
+
+        def execute(name: str, args: dict[str, Any]) -> str:
+            ran.append(name)
+            return real(name, args)
+
+        judge._exec_read_only_tool = execute  # type: ignore[method-assign]
+        return judge, provider, ran
+
+    @staticmethod
+    def _sent(request: Any) -> tuple[set[str], str]:
+        """The tool names one request carried, and its messages as text."""
+        tools = {tool["function"]["name"] for tool in request.kwargs["tools"] or []}
+        return tools, json.dumps(request.kwargs["messages"], default=str)
+
+    def test_evidence_tools_switched_off_are_not_run(self, tmp_path):
+        """With ``read_only_tools`` off the judge's requests carry no tools. A reply that calls
+        one anyway is answered as a call to a tool that does not exist: nothing is read, nothing
+        of the file reaches the judge model, and it still renders its verdict."""
+        judge, provider, ran = self._judge_reading(tmp_path, replies=1, read_only_tools=False)
+
+        verdict = judge._evaluate_single(
+            _make_item(),
+            [{"role": "user", "content": "test"}],
+            cancel_event=None,
+            client=MagicMock(),
+        )
+
+        first, second = (
+            self._sent(request) for request in provider.create_streaming.call_args_list
+        )
+        assert first[0] == set()
+        assert ran == []
+        assert "EVIDENCE-FILE-CONTENT" not in second[1]
+        # The call still has its result on the next request, as the wire requires.
+        assert "tc_judge_1" in second[1]
+        # ...in the words the executor has for a tool it does not know.
+        assert IntentJudge._exec_read_only_tool("no_such_tool", {}) == (
+            "Error: unknown tool: no_such_tool"
+        )
+        assert "Error: unknown tool: read_file" in second[1]
+        assert verdict is not None
+        assert verdict.tier == "llm"
+
+    def test_evidence_tools_switched_on_are_run(self, tmp_path):
+        """The control: the same reply to a request that did carry the tools is run."""
+        judge, provider, ran = self._judge_reading(tmp_path, replies=1, read_only_tools=True)
+
+        verdict = judge._evaluate_single(
+            _make_item(),
+            [{"role": "user", "content": "test"}],
+            cancel_event=None,
+            client=MagicMock(),
+        )
+
+        first, second = (
+            self._sent(request) for request in provider.create_streaming.call_args_list
+        )
+        assert first[0] == {"read_file", "list_directory"}
+        assert ran == ["read_file"]
+        assert "EVIDENCE-FILE-CONTENT" in second[1]
+        assert verdict is not None
+
+    def test_a_call_answering_the_last_turn_is_not_run(self, tmp_path):
+        """The last turn's request strips the evidence tools and says "No more tool calls".
+        A reply that calls one anyway does not run it."""
+        from turnstone.core.judge import _JUDGE_MAX_TURNS
+
+        judge, provider, ran = self._judge_reading(tmp_path, replies=_JUDGE_MAX_TURNS)
+
+        verdict = judge._evaluate_single(
+            _make_item(),
+            [{"role": "user", "content": "test"}],
+            cancel_event=None,
+            client=MagicMock(),
+        )
+
+        carried = [self._sent(request)[0] for request in provider.create_streaming.call_args_list]
+        assert carried == [{"read_file", "list_directory"}] * (_JUDGE_MAX_TURNS - 1) + [set()]
+        # One run for each reply to a request that carried the tool, none for the last.
+        assert ran == ["read_file"] * (_JUDGE_MAX_TURNS - 1)
+        assert verdict is None
+
 
 # ---------------------------------------------------------------------------
 # Context preparation

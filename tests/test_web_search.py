@@ -14,6 +14,7 @@ from turnstone.core.web_search import (
     _format_searxng,
     _format_snippet,
     resolve_web_search_client,
+    web_search_backend_configured,
 )
 
 # A faithful SearxNG JSON payload — shape verified against searxng/searxng:latest
@@ -341,6 +342,75 @@ def _results(*titles):
             {"title": t, "url": f"http://{t.lower()}", "content": f"{t} snippet"} for t in titles
         ]
     }
+
+
+class TestBackendConfigured:
+    """Whether settings name a backend, which a session decides once. It reads the backend
+    name as the resolver does, and does not ask whether an MCP backend is connected."""
+
+    @pytest.mark.parametrize("backend", ["", "searxng"])
+    def test_a_searxng_backend_is_configured_by_its_url(self, backend):
+        assert web_search_backend_configured(backend, "http://searxng:8080") is True
+        for url in (None, "", "   "):
+            assert web_search_backend_configured(backend, url) is False
+
+    @pytest.mark.parametrize("connected", [True, False])
+    def test_an_mcp_backend_is_configured_whether_or_not_its_server_is_connected(self, connected):
+        mcp = MagicMock()
+        mcp.server_names = ["search"]
+        mcp.is_mcp_tool.return_value = connected
+        mcp.server_auth_type.return_value = None
+
+        assert web_search_backend_configured("mcp:search:web", None, mcp) is True
+        mcp.server_auth_type.assert_called_with("search")
+        mcp.is_mcp_tool.assert_not_called()
+        # The resolver, for the same settings, wants the tool there.
+        resolved = resolve_web_search_client("mcp:search:web", searxng_url=None, mcp_client=mcp)
+        assert (resolved is not None) is connected
+
+    @pytest.mark.parametrize("auth_type", ["oauth_user", "oauth_obo"])
+    def test_an_mcp_server_with_per_user_sessions_is_not_a_backend(self, auth_type):
+        mcp = MagicMock()
+        mcp.server_names = ["search"]
+        mcp.server_auth_type.return_value = auth_type
+
+        assert web_search_backend_configured("mcp:search:web", None, mcp) is False
+
+    @pytest.mark.parametrize("backend", ["mcp:serch:web", "mcp::web", "mcp:search:"])
+    def test_a_name_that_points_at_no_configured_server_is_no_backend(self, backend):
+        """A server still connecting is in the node's configuration. A name with a typo, or
+        with a part left empty, is not, and nothing will ever connect under it."""
+        mcp = MagicMock()
+        mcp.server_names = ["search"]
+        mcp.server_auth_type.return_value = None
+
+        assert web_search_backend_configured(backend, None, mcp) is False
+
+    @pytest.mark.parametrize("backend", ["mcp:search", "mcp:", "typo_backend"])
+    def test_a_name_the_resolver_cannot_read_is_no_backend(self, backend):
+        mcp = MagicMock()
+        mcp.server_names = ["search"]
+        mcp.server_auth_type.return_value = None
+
+        assert web_search_backend_configured(backend, "http://searxng:8080", mcp) is False
+
+    def test_an_mcp_backend_needs_an_mcp_client(self):
+        assert web_search_backend_configured("mcp:search:web", "http://searxng:8080") is False
+
+    @pytest.mark.parametrize(
+        ("backend", "url"),
+        [
+            ("", "http://searxng:8080"),
+            ("", None),
+            ("searxng", "http://searxng:8080"),
+            ("searxng", None),
+            ("typo_backend", "http://searxng:8080"),
+        ],
+    )
+    def test_without_mcp_it_agrees_with_the_resolver(self, backend, url):
+        resolved = resolve_web_search_client(backend, searxng_url=url)
+
+        assert web_search_backend_configured(backend, url) is (resolved is not None)
 
 
 class TestWebSearchReranking:

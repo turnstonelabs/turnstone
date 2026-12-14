@@ -9,6 +9,7 @@ import pytest
 import sqlalchemy as sa
 
 from tests._oidc_test_helpers import keyed_app_state
+from tests._session_helpers import offer_for, prepare_call
 from turnstone.core import model_registry as mr_module
 from turnstone.core.memory import (
     delete_workstream,
@@ -1081,7 +1082,7 @@ class TestParallelToolExceptionIsolation:
             patch.object(session, "_check_cancelled"),
         ):
             session.ui.approve_tools.return_value = (True, None)
-            results, _ = session._execute_tools(tool_calls)
+            results, _ = session._execute_tools(tool_calls, offer=offer_for(tool_calls))
 
         assert results[0] == ("c1", "ok")
         assert results[1][0] == "c2"
@@ -1093,81 +1094,53 @@ class TestParallelToolExceptionIsolation:
 
 
 class TestWebSearchGating:
-    """Bug #117: web_search should not be offered without a backend."""
+    """Bug #117: web_search should not be offered without a backend.
 
-    def test_web_search_filtered_when_no_backend(self, tmp_db, mock_openai_client):
+    Whether a backend is configured is decided when the session is created, so each session
+    here is built with the settings its case is about.
+    """
+
+    @staticmethod
+    def _tools(mock_openai_client, *, model: str, native: bool, searxng_url: str | None):
         from unittest.mock import patch
 
         from turnstone.core.providers._protocol import ModelCapabilities
 
-        session = ChatSession(
-            client=mock_openai_client,
-            model="local-model",
-            ui=MagicMock(),
-            instructions=None,
-            temperature=0.5,
-            max_tokens=1000,
-            tool_timeout=10,
-        )
-
-        caps = ModelCapabilities(supports_web_search=False)
-        with (
-            patch.object(session, "_get_capabilities", return_value=caps),
-            patch("turnstone.core.session.get_searxng_url", return_value=None),
-        ):
+        with patch("turnstone.core.session.get_searxng_url", return_value=searxng_url):
+            session = ChatSession(
+                client=mock_openai_client,
+                model=model,
+                ui=MagicMock(),
+                instructions=None,
+                temperature=0.5,
+                max_tokens=1000,
+                tool_timeout=10,
+            )
+        caps = ModelCapabilities(supports_web_search=native)
+        with patch.object(session, "_get_capabilities", return_value=caps):
             tools = session._get_active_tools()
+        return [t.get("function", {}).get("name") for t in tools]
 
-        names = [t.get("function", {}).get("name") for t in tools]
+    def test_web_search_filtered_when_no_backend(self, tmp_db, mock_openai_client):
+        names = self._tools(mock_openai_client, model="local-model", native=False, searxng_url=None)
+
         assert "web_search" not in names
 
     def test_web_search_kept_when_searxng_configured(self, tmp_db, mock_openai_client):
-        from unittest.mock import patch
-
-        from turnstone.core.providers._protocol import ModelCapabilities
-
-        session = ChatSession(
-            client=mock_openai_client,
+        names = self._tools(
+            mock_openai_client,
             model="local-model",
-            ui=MagicMock(),
-            instructions=None,
-            temperature=0.5,
-            max_tokens=1000,
-            tool_timeout=10,
+            native=False,
+            searxng_url="http://searxng:8080",
         )
 
-        caps = ModelCapabilities(supports_web_search=False)
-        with (
-            patch.object(session, "_get_capabilities", return_value=caps),
-            patch("turnstone.core.session.get_searxng_url", return_value="http://searxng:8080"),
-        ):
-            tools = session._get_active_tools()
-
-        names = [t.get("function", {}).get("name") for t in tools]
         assert "web_search" in names
 
     def test_web_search_kept_when_native_support(self, tmp_db, mock_openai_client):
-        from unittest.mock import patch
-
-        from turnstone.core.providers._protocol import ModelCapabilities
-
-        session = ChatSession(
-            client=mock_openai_client,
-            model="gpt-5-search-api",
-            ui=MagicMock(),
-            instructions=None,
-            temperature=0.5,
-            max_tokens=1000,
-            tool_timeout=10,
+        names = self._tools(
+            mock_openai_client, model="gpt-5-search-api", native=True, searxng_url=None
         )
 
-        caps = ModelCapabilities(supports_web_search=True)
-        with (
-            patch.object(session, "_get_capabilities", return_value=caps),
-            patch("turnstone.core.session.get_searxng_url", return_value=None),
-        ):
-            tools = session._get_active_tools()
-
-        names = [t.get("function", {}).get("name") for t in tools]
         assert "web_search" in names
 
     def test_resolve_search_client_config_store_precedence(self, tmp_db, mock_openai_client):
@@ -1421,7 +1394,10 @@ class TestMCPActingUserBinding:
 
     def _make(self, mock_openai_client, owner="alice"):
         mcp_client = MagicMock()
-        mcp_client.get_tools.return_value = []
+        # The catalog lists the tool these tests call: dispatch refuses a tool no request offers.
+        mcp_client.get_tools.return_value = [
+            {"type": "function", "function": {"name": "mcp__srv__tool", "parameters": {}}}
+        ]
         mcp_client.call_tool_sync.return_value = mcp_types.CallToolResult(
             content=[mcp_types.TextContent(text="ok")]
         )
@@ -1443,11 +1419,12 @@ class TestMCPActingUserBinding:
 
     @staticmethod
     def _prepare(session, call_id, name, arguments):
-        return session._prepare_tool(
+        return prepare_call(
+            session,
             {
                 "id": call_id,
                 "function": {"name": name, "arguments": json.dumps(arguments)},
-            }
+            },
         )
 
     def test_effective_identity_defaults_to_owner(self, tmp_db, mock_openai_client):

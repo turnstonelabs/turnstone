@@ -16762,9 +16762,12 @@ async def admin_list_personas(request: Request) -> JSONResponse:
     Also carries ``tool_inventory``: the per-kind builtin tool names (plus
     the synthetic ``tool_search``) so the shelf's visibility checklist is
     derived from the server's authoritative sets instead of a hand-mirrored
-    JS constant that drifts every time a tool ships.
+    JS constant that drifts every time a tool ships.  A tool that only comes
+    with another (``bash_output`` and ``kill_shell`` with ``bash``) is not a
+    choice of its own, so it is not listed.
     """
     from turnstone.core.auth import require_permission
+    from turnstone.core.personas import COMPANION_TOOL_NAMES
     from turnstone.core.tools import COORDINATOR_TOOLS, INTERACTIVE_TOOLS
     from turnstone.core.web_helpers import require_storage_or_503
 
@@ -16778,7 +16781,8 @@ async def admin_list_personas(request: Request) -> JSONResponse:
     def _names(tools: list[dict[str, Any]]) -> list[str]:
         # ``tool_search`` is synthetic (not a builtin) but listed because its
         # membership decides whether a visibility set is soft or hard.
-        return sorted({t["function"]["name"] for t in tools} | {"tool_search"})
+        names = {t["function"]["name"] for t in tools} | {"tool_search"}
+        return sorted(names - COMPANION_TOOL_NAMES)
 
     personas = await asyncio.to_thread(storage.list_personas, include_disabled=True)
     return JSONResponse(

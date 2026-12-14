@@ -198,6 +198,37 @@ class TestRouteContracts:
         assert "tool_search" in inv["interactive"]
         assert "tool_search" in inv["coordinator"]
 
+    def test_the_inventory_offers_no_tool_that_only_comes_with_another(
+        self, tmp_db: Any, seeded: str
+    ) -> None:
+        """``bash`` brings ``bash_output`` and ``kill_shell``, so the editor's checklist has
+        ``bash`` and neither of the two: a tool that cannot be left out is not a choice."""
+        c = _client(tmp_db, _ALL)
+        inv = c.get("/v1/api/admin/personas").json()["tool_inventory"]
+        assert "bash" in inv["interactive"]
+        for kind in ("interactive", "coordinator"):
+            assert not {"bash_output", "kill_shell"} & set(inv[kind])
+
+    def test_a_persona_written_with_them_is_returned_without_them(
+        self, tmp_db: Any, seeded: str
+    ) -> None:
+        """An API client may still send the two. The persona is returned by the tools an
+        operator chooses, so the editor never shows them as extra names."""
+        c = _client(tmp_db, _ALL)
+        created = c.post(
+            "/v1/api/admin/personas",
+            json={
+                "name": "test-runner",
+                "base_prompt": "You run things.",
+                "tool_allowlist": ["read_file", "bash", "bash_output", "kill_shell"],
+            },
+        )
+        assert created.status_code == 200, created.text
+        assert created.json()["tool_allowlist"] == ["read_file", "bash"]
+        listed = c.get("/v1/api/admin/personas").json()["personas"]
+        [row] = [p for p in listed if p["name"] == "test-runner"]
+        assert row["tool_allowlist"] == ["read_file", "bash"]
+
     def test_missing_persona_is_404(self, tmp_db: Any) -> None:
         c = _client(tmp_db, _ALL)
         assert c.get("/v1/api/admin/personas/nope").status_code == 404

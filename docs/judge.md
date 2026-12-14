@@ -262,6 +262,11 @@ Security hardening blocks access to sensitive paths:
 | Credential directories | `.ssh`, `.gnupg`, `.aws`, `.config` |
 | Key files | `*.pem`, `*.key`, `*.p12`, `*.pfx` |
 
+The judge runs a tool call only when the request it was answering sent that
+tool. With `read_only_tools` off its requests carry no tools, and neither does
+the request for its last turn, so a call made there is answered as a call to an
+unknown tool and nothing is read.
+
 ### Timeout
 
 The `timeout` setting (default 120 seconds) applies **per turn**, not as a total

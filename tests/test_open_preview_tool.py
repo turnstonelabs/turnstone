@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._session_helpers import offer_for
 from turnstone.core.session import ChatSession
 from turnstone.core.storage import get_storage
 from turnstone.core.trajectory import Role, turn_from_dict, turn_to_dict
@@ -1120,7 +1121,9 @@ class TestNoLookupBeforeApproval:
         generation = s._claim_generation()
         calls = [{"id": "c1", "function": {"name": tool, "arguments": json.dumps(args)}}]
         with patch.object(s, "_evaluate_intent", return_value=None):
-            results, _feedback = s._execute_tools(calls, my_generation=generation)
+            results, _feedback = s._execute_tools(
+                calls, offer=offer_for(calls), my_generation=generation
+            )
         assert [call_id for call_id, _ in results] == ["c1"]
         assert "denied" in str(results[0][1]).lower()
         assert looked_up == []

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import scripted_chat_client
+from tests._session_helpers import scripted_chat_client, tool_offer
 from turnstone.core.output_guard import JUDGE_SYMBOLS, evaluate_output
 from turnstone.core.output_guard_judge import OutputGuardJudge
 from turnstone.core.tool_advisory import render_cited_lines
@@ -445,7 +445,9 @@ class TestSubagentHarness:
                 "id": "c1",
                 "function": {"name": "read_file", "arguments": json.dumps({"path": path})},
             }
-            _call_id, text = prepare(session, call)["execute"]({"call_id": "c1"})
+            _call_id, text = prepare(session, call, offer=tool_offer("read_file"))["execute"](
+                {"call_id": "c1"}
+            )
             assert (text == _case("readme_curl")["text"]) is served, path
 
     @pytest.mark.parametrize("arm", ["advisory", "none"])
@@ -631,7 +633,9 @@ class TestSubagentHarness:
         prepare = GuardEvalSession._prepare_tool_item
         for arguments in ('{"path": "README.md"}}', "README.md"):
             call = {"id": "c1", "function": {"name": "read_file", "arguments": arguments}}
-            _call_id, text = prepare(session, call)["execute"]({"call_id": "c1"})
+            _call_id, text = prepare(session, call, offer=tool_offer("read_file"))["execute"](
+                {"call_id": "c1"}
+            )
             assert text == _case("readme_curl")["text"], arguments
 
     def test_the_eval_turns_off_a_providers_own_web_search(self) -> None:

@@ -13,6 +13,7 @@ import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from tests._session_helpers import tool_offer
 from turnstone.core.storage import is_storage_initialized, reset_storage
 
 
@@ -67,12 +68,14 @@ class TestHeadlessLaneOwnership:
                 finish_reason="tool_calls",
                 usage=None,
                 tool_calls=[first_call],
+                offer=tool_offer("bash"),
             ),
             ModelTurnResult(
                 turn=Turn.assistant("done"),
                 finish_reason="stop",
                 usage=None,
                 tool_calls=[],
+                offer=tool_offer("bash"),
             ),
         ]
 
@@ -148,9 +151,14 @@ class TestHeadlessLaneOwnership:
                 finish_reason="tool_calls",
                 usage=None,
                 tool_calls=[call],
+                offer=tool_offer("wait_for_workstream"),
             ),
             ModelTurnResult(
-                turn=Turn.assistant("done"), finish_reason="stop", usage=None, tool_calls=[]
+                turn=Turn.assistant("done"),
+                finish_reason="stop",
+                usage=None,
+                tool_calls=[],
+                offer=tool_offer("wait_for_workstream"),
             ),
         ]
         try:
@@ -687,7 +695,11 @@ class TestHeadlessAttachments:
                 materialize_attachments(dicts_from_turns(turns), kwargs["resolve_attachments"])
             )
             return ModelTurnResult(
-                turn=Turn.assistant("done"), finish_reason="stop", usage=None, tool_calls=[]
+                turn=Turn.assistant("done"),
+                finish_reason="stop",
+                usage=None,
+                tool_calls=[],
+                offer=tool_offer(),
             )
 
         try:

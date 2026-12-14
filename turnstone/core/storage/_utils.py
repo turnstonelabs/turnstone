@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from turnstone.core.attachments import AUDIO_MIME_TO_FORMAT, unreadable_placeholder
 from turnstone.core.log import get_logger
+from turnstone.core.personas import without_companion_tools
 from turnstone.core.project_access import decide_project_access, fold_role_permissions
 from turnstone.core.storage._lease import unheld_since_predicate, unleased_predicate
 from turnstone.core.storage._protocol import (
@@ -1722,6 +1723,10 @@ def persona_row_to_dict(row: Any) -> dict[str, Any]:
     """Convert a personas row to the Python-typed dict shape the Protocol
     documents: JSON columns parsed, 0/1 columns as bool.  ``tool_allowlist``
     keeps its tri-state — None (unrestricted) vs [] (hard empty) vs [names].
+    A tool that only comes with another (``bash_output`` and ``kill_shell``
+    with ``bash``) is left out of [names], whatever the row stores: a set is
+    shown by the tools an operator chooses.  This is the one place that
+    happens, so every reader sees the same list.
 
     Raises ValueError on a corrupt row: a malformed allowlist or kinds
     column must fail loudly (mirroring ``snapshot_from_config``), never
@@ -1744,7 +1749,7 @@ def persona_row_to_dict(row: Any) -> dict[str, Any]:
         tools = _load_json("tool_allowlist", raw)
         if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
             raise ValueError(f"corrupt tool_allowlist on persona {d.get('persona_id')!r}")
-        d["tool_allowlist"] = tools
+        d["tool_allowlist"] = without_companion_tools(tools)
     kinds_raw = d.get("applies_to_kinds")
     kinds = _load_json("applies_to_kinds", kinds_raw) if kinds_raw else None
     if not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) for k in kinds):

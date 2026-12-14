@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from turnstone.core.tools import BUILTIN_TOOL_NAMES
 from turnstone.core.workstream import WorkstreamKind
 
 log = logging.getLogger(__name__)
@@ -35,6 +38,64 @@ def _load(relpath: str) -> str:
         # persona-resolve time.
         _FILE_CACHE[path] = path.read_text(encoding="utf-8")
     return _FILE_CACHE[path]
+
+
+# A builtin tool's name where *text* uses it as a word of its own.
+_TOOL_NAME = re.compile(
+    r"(?<!\w)(?:"
+    + "|".join(re.escape(name) for name in sorted(BUILTIN_TOOL_NAMES, key=len, reverse=True))
+    + r")(?!\w)"
+)
+
+
+@functools.cache
+def _pattern_blocks(module: str) -> tuple[tuple[tuple[str, frozenset[str]], ...], ...]:
+    """A tool-patterns module as blocks of patterns, each with the tools it names.
+
+    Blank lines separate blocks. Within a block a pattern is a line at the margin, which says
+    what to do and with which tool, and the example calls indented under it. The tools a
+    pattern names are read from its own text: every builtin tool's name it uses as a word.
+    """
+    blocks = []
+    for block in _load(module).rstrip("\n").split("\n\n"):
+        patterns: list[list[str]] = []
+        for line in block.split("\n"):
+            if patterns and line[:1].isspace():
+                patterns[-1].append(line)
+            else:
+                patterns.append([line])
+        texts = ["\n".join(lines) for lines in patterns]
+        blocks.append(tuple((text, frozenset(_TOOL_NAME.findall(text))) for text in texts))
+    return tuple(blocks)
+
+
+def _tool_patterns(module: str, available_tools: frozenset[str]) -> str:
+    """The patterns of *module* that a session sent *available_tools* can follow.
+
+    A pattern is kept only while every tool it names is available. The block is there to show
+    how the session's tools are used; a pattern that names a tool the session's requests do not
+    send (its kind does not hold it, its persona hides it, or nothing can run it) steers the
+    model into a call that dispatch refuses. The tools are read from the pattern's own text,
+    its heading line and its example calls alike, so a pattern added to a module is gated by
+    what it says. That makes one rule for whoever writes a pattern: its prose names a tool
+    only to have it called, never as an ordinary word or as the thing to avoid, or the
+    pattern is hidden from every session that lacks that tool. ``tool_search`` is not a
+    builtin tool and is never read as one.
+
+    The heading names no tool and stays while any pattern does; with no pattern left the result
+    is empty. A session that is sent every tool the module names gets the module as written.
+    """
+    text = _load(module)
+    kept_blocks: list[str] = []
+    any_pattern = False
+    for block in _pattern_blocks(module):
+        kept = [(pattern, tools) for pattern, tools in block if tools <= available_tools]
+        any_pattern = any_pattern or any(tools for _pattern, tools in kept)
+        if kept:
+            kept_blocks.append("\n".join(pattern for pattern, _tools in kept))
+    if not any_pattern:
+        return ""
+    return "\n\n".join(kept_blocks) + text[len(text.rstrip("\n")) :]
 
 
 def load_persona_prompt(filename: str) -> str:
@@ -280,7 +341,8 @@ def compose_system_message(
     context:
         Per-session variables (datetime, timezone, username).
     available_tools:
-        Set of available tool names (used for policy gating).
+        Set of available tool names: the tools the session's requests send.
+        Gates the policies and the tool patterns that name a tool.
     policies:
         Explicit file-based policy names to include (e.g. ``["web_search"]``).
     db_policies:
@@ -344,11 +406,14 @@ def compose_system_message(
     _validate_context(context)
     parts.append(_build_context(context, kind))
 
-    # 4. TOOLS — kind-specific patterns.  Coordinators get the
-    #    orchestrator block; interactive sessions get the IC block.
+    # 4. TOOLS — kind-specific patterns.  Coordinators get the orchestrator block; interactive
+    #    sessions get the IC block.  Either way a pattern is shown only while every tool it
+    #    names is available (``_tool_patterns``).
     if available_tools:
         tools_module = "tools_coordinator.md" if kind == WorkstreamKind.COORDINATOR else "tools.md"
-        parts.append(_load(tools_module))
+        patterns = _tool_patterns(tools_module, available_tools)
+        if patterns:
+            parts.append(patterns)
 
     # 5. POLICIES — resolve from DB first, fall back to files
     #    DB policies indexed by name for O(1) override lookup.

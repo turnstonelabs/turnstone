@@ -993,8 +993,9 @@ personas = sa.Table(
     sa.Column("base_prompt", sa.Text, nullable=True),
     sa.Column("base_prompt_file", sa.Text, nullable=True),
     # tool_allowlist: JSON, tri-state — NULL = unrestricted (tracks tool
-    # growth + MCP dynamics), "[]" = hard empty, '["name", ...]' = exact
-    # visibility set (tool_search membership decides soft vs hard).
+    # growth + MCP dynamics), "[]" = hard empty, '["name", ...]' = the
+    # visibility set (tool_search membership decides soft vs hard; a session
+    # given a set that names bash also gets bash_output and kill_shell).
     sa.Column("tool_allowlist", sa.Text, nullable=True),
     sa.Column("mcp_enabled", sa.Integer, nullable=False, server_default="1"),
     sa.Column("memory_enabled", sa.Integer, nullable=False, server_default="1"),

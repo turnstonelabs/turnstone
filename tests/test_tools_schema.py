@@ -70,7 +70,7 @@ class TestToolsMetadata:
     def test_coordinator_tools_count(self):
         from turnstone.core.tools import COORDINATOR_TOOLS
 
-        assert len(COORDINATOR_TOOLS) == 17
+        assert len(COORDINATOR_TOOLS) == 18
         assert {t["function"]["name"] for t in COORDINATOR_TOOLS} == {
             "spawn_workstream",
             "spawn_batch",
@@ -109,6 +109,12 @@ class TestToolsMetadata:
             # other MCP-backed action.
             "read_resource",
             "use_prompt",
+            # ``recall`` is dual-kind so a coordinator can get back what
+            # compaction truncated: the compaction summary and the resume
+            # nudge point a session at ``recall``, and a tool that is not
+            # in a request cannot be called.  It returns what the acting
+            # user may see, as on an interactive session.
+            "recall",
         }
 
     def test_auto_approve_sets_match(self):

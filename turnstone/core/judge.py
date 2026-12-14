@@ -1955,15 +1955,26 @@ class IntentJudge:
                 for tc in result.tool_calls:
                     tc_func = tc.get("function", {})
                     tc_name = tc_func.get("name", "")
-                    tc_args_str = tc_func.get("arguments", "{}")
-                    try:
-                        tc_args = (
-                            json.loads(tc_args_str) if isinstance(tc_args_str, str) else tc_args_str
-                        )
-                    except (ValueError, TypeError, RecursionError):
-                        tc_args = {}
-
-                    tool_result = self._exec_read_only_tool(tc_name, tc_args)
+                    if tc_name not in result.offer:
+                        # A call must name a tool that was in the request this reply answers,
+                        # as in the session's own dispatch.  The evidence tools are in no
+                        # request when ``read_only_tools`` is off, nor in the last turn's, so
+                        # a call to one there is not run.  It is answered in the executor's
+                        # words for a tool it does not know.  The call still gets a result,
+                        # which the wire requires.
+                        log.warning("judge.tool.not_offered", tool=tc_name, turn=turn + 1)
+                        tool_result = f"Error: unknown tool: {tc_name}"
+                    else:
+                        tc_args_str = tc_func.get("arguments", "{}")
+                        try:
+                            tc_args = (
+                                json.loads(tc_args_str)
+                                if isinstance(tc_args_str, str)
+                                else tc_args_str
+                            )
+                        except (ValueError, TypeError, RecursionError):
+                            tc_args = {}
+                        tool_result = self._exec_read_only_tool(tc_name, tc_args)
                     judge_turns.append(Turn.tool(tc.get("id", ""), tool_result))
                 turn += 1
                 continue

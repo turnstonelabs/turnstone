@@ -69,9 +69,9 @@ NUDGE_COMPACTION_RESUME = (
     "conversation. If the task is already complete, give your final answer."
 )
 
-# Variant for sessions whose persona hides the recall tool (empty/hard
-# visibility sets): same resume instruction, no pointer at a tool that isn't
-# on the wire — mirrors the compaction summary's own recall-pointer gating.
+# Variant for sessions that are not offered the recall tool (a tool list that does not hold it, or
+# a persona whose empty or hard visibility set hides it): same resume instruction, no pointer at
+# a tool that isn't on the wire — mirrors the compaction summary's own recall-pointer gating.
 NUDGE_COMPACTION_RESUME_NO_RECALL = (
     "The conversation was just compacted to free context. If there is remaining "
     "work, continue from the summary above — pick up the open tasks and next "
@@ -398,7 +398,8 @@ NUDGE_IDLE_TASKS_WAIT_SLOT = wait_call([NUDGE_IDLE_TASKS_CHILD_SLOT])
 # paragraph spacing intact without either one knowing where it sits.
 NUDGE_IDLE_TASKS_OPEN_LIST_SLOT = "\n\n  - <your open task ids appear here, one per line>"
 
-# THE BLOCKED-ON-A-CHILD BRANCH, whole — prose, link call and wait call.
+# THE BLOCKED-ON-A-CHILD BRANCH, whole — prose, link call and wait call
+# (the wait call goes only to a session that is sent ``wait_for_workstream``).
 #
 # Conditional on EXACTLY the children fact lines' condition (any child
 # row passed), and its own constant so the removal is a LITERAL-anchored
@@ -508,6 +509,9 @@ NUDGE_CHILD_RUNNING_LINE = (
 NUDGE_CHILD_STOPPED_LINE = (
     "\nChild {ws_id} has stopped — wait_for_workstream returns immediately for it."
 )
+# The stopped line for a session that is not sent ``wait_for_workstream``: the fact, without
+# the tool.
+NUDGE_CHILD_STOPPED_LINE_NO_WAIT = "\nChild {ws_id} has stopped."
 
 # Overflow line for a fact block that hits the display cap — the same
 # cap-and-summarise idiom :func:`format_idle_children_nudge` ships,
@@ -665,7 +669,7 @@ def sanitize_display(text: str) -> str:
     return _NAME_CONTROL_CHARS.sub(" ", text).strip()
 
 
-def format_idle_children_nudge(children: list[dict[str, Any]]) -> str:
+def format_idle_children_nudge(children: list[dict[str, Any]], *, wait_offered: bool = True) -> str:
     """Render the ``idle_children`` reminder body — ids and states ONLY.
 
     *children* is a list of dicts carrying at least ``ws_id`` and
@@ -713,6 +717,11 @@ def format_idle_children_nudge(children: list[dict[str, Any]]) -> str:
     ``ws_ids`` list caps at :data:`NUDGE_IDLE_CHILDREN_WAIT_CAP`.
     Empty input returns the empty string so callers can short-circuit
     on ``if not text: return``.
+
+    *wait_offered* says whether the session is sent
+    ``wait_for_workstream``.  When it is not, the roster stands alone:
+    the wake and its facts are the payload, and a suggested call to a
+    tool the session is not sent would only be refused.
     """
     if not children:
         return ""
@@ -725,9 +734,10 @@ def format_idle_children_nudge(children: list[dict[str, Any]]) -> str:
     overflow = len(children) - len(shown)
     if overflow > 0:
         lines.append(f"  ...and {overflow} more")
-    lines.append("")
-    wait_ids = [c.get("ws_id", "") for c in children[:NUDGE_IDLE_CHILDREN_WAIT_CAP]]
-    lines.append(f"To block on them: {wait_call(wait_ids)}.")
+    if wait_offered:
+        lines.append("")
+        wait_ids = [c.get("ws_id", "") for c in children[:NUDGE_IDLE_CHILDREN_WAIT_CAP]]
+        lines.append(f"To block on them: {wait_call(wait_ids)}.")
     return "\n".join(lines)
 
 
@@ -810,6 +820,7 @@ def format_idle_tasks_nudge(
     *,
     open_task_ids: list[tuple[str, str]],
     children: list[tuple[str, str]],
+    wait_offered: bool = True,
 ) -> str:
     """Render the ``idle_tasks`` reminder body — counts, open IDS,
     per-child fact lines and typed branches, NO task text.
@@ -956,6 +967,11 @@ def format_idle_tasks_nudge(
     first-class ``{"role": "system"}`` turn whose content is this text.
     An empty or all-zero mapping returns the empty string so callers
     can short-circuit on ``if not text: return``.
+
+    *wait_offered* says whether the session is sent
+    ``wait_for_workstream``.  When it is not, the blocked-on-a-child
+    branch keeps its link call and drops its wait call, and a stopped
+    child's fact line states the stop without the tool.
     """
     total = sum(open_counts.values())
     if total <= 0:
@@ -1011,11 +1027,16 @@ def format_idle_tasks_nudge(
         # The wait call FIRST: its slot literal contains the child slot,
         # so substituting the scalar first would consume the bytes this
         # replace matches on and strand the prose call.
-        tail = tail.replace(
-            NUDGE_IDLE_TASKS_WAIT_SLOT,
-            wait_call([ws_id for ws_id, _state in live[:NUDGE_IDLE_CHILDREN_WAIT_CAP]]),
-            1,
-        )
+        if wait_offered:
+            tail = tail.replace(
+                NUDGE_IDLE_TASKS_WAIT_SLOT,
+                wait_call([ws_id for ws_id, _state in live[:NUDGE_IDLE_CHILDREN_WAIT_CAP]]),
+                1,
+            )
+        else:
+            # Not sent the wait tool: the line goes whole, and the link call above it
+            # ends the branch.
+            tail = tail.replace(f"\n    {NUDGE_IDLE_TASKS_WAIT_SLOT}", "", 1)
         tail = tail.replace(NUDGE_IDLE_TASKS_CHILD_SLOT, live[0][0])
 
     # The per-child fact lines — FORMATTER-BUILT, like the counts opener,
@@ -1024,22 +1045,22 @@ def format_idle_tasks_nudge(
     # states the observed fact (the caller's read, this same event) and
     # pairs it with the protection that is true FOR THAT STATE — no
     # "may" about a state the read returned, no invented context, and
-    # nothing about results: the stopped line asserts the stop and the
-    # immediate wait, because whether the child produced anything is a
-    # thing no read observed and the cheap check finds whatever is
-    # there.  CAPPED at the roster formatter's display cap with a
+    # nothing about results: the stopped line asserts the stop and, for a
+    # session sent the wait tool, the immediate wait, because whether the
+    # child produced anything is a thing no read observed and the cheap
+    # check finds whatever is there.  CAPPED at the roster formatter's
+    # display cap with a
     # counts-only overflow line — the body is a persistent system turn
     # replayed on every request, and an uncapped block would grow with
     # every finished-but-unclosed child a coordinator accumulates; the
     # wait slot above keeps its own larger cap (display-capped prose,
     # handle-capped call, the split the roster body already ships).
     shown = live[:NUDGE_IDLE_CHILDREN_DISPLAY_CAP]
+    stopped_line = NUDGE_CHILD_STOPPED_LINE if wait_offered else NUDGE_CHILD_STOPPED_LINE_NO_WAIT
     facts = "".join(
-        (
-            NUDGE_CHILD_STOPPED_LINE
-            if state in NUDGE_CHILD_STOPPED_STATES
-            else NUDGE_CHILD_RUNNING_LINE
-        ).format(ws_id=ws_id)
+        (stopped_line if state in NUDGE_CHILD_STOPPED_STATES else NUDGE_CHILD_RUNNING_LINE).format(
+            ws_id=ws_id
+        )
         for ws_id, state in shown
     )
     if len(live) > len(shown):
