@@ -10,259 +10,146 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
-## [2026-12-14]
+## [1.9.5]
 
-### Security
-
-- **The node's watch routes apply the workstream access check
-  (GHSA-qcq9-2fcg-g59p).** `GET /v1/api/watches` lists, and
-  `POST /v1/api/watches/{watch_id}/cancel` cancels, a watch only for a caller
-  who can reach its workstream, so a private project's watches follow the
-  same rule as its workstreams. The console's admin watch list follows it too,
-  so it no longer shows a private project's watches to an admin outside the
-  project, or a watch whose workstream was deleted. Through the console's node
-  proxy, a watch cancel now also needs `write` scope at the console, as it
-  already did at the node. Reported by
-  [@BrookeYangRui](https://github.com/BrookeYangRui).
-
-## [2026-12-13]
-
-### Changed
-
-- **A tool call runs only when the request the model was answering offered
-  that tool.** A call that names any other tool is refused before it is
-  parsed, approved or run, and the model reads the refusal as it would for a
-  tool that does not exist; a session's operator is shown an error naming the
-  tool. The rule is the same in the main loop, task agents, the intent
-  judge's evidence loop and the eval harness. A persona's tool set is
-  enforced by it: a tool the persona hides is refused. A tool that the
-  request's tool search could load is answered with a pointer to load it
-  first, and the operator sees a notice in place of the error; a model also
-  has to load it again after a restart or after a workstream is reopened
-  from storage.
-- **`web_search` is offered only when the provider runs it or a search
-  backend is configured, and the system prompt follows the tools a session
-  offers.** Otherwise the request leaves the tool out and the prompt carries
-  neither its tool pattern nor the web search policy. Whether a backend is
-  configured is decided when a workstream is created or rehydrated, so a
-  backend configured later reaches an open workstream when it is next
-  rehydrated. A tool pattern in a session's system prompt is shown only while
-  every tool it names is in the session's tool set, so a session whose
-  persona narrows the set reads no example for a tool it is not offered.
-- **Coordinators have `recall`, and the seeded `researcher` and `executive`
-  personas have wider tool sets.** `recall` counts toward a coordinator's
-  tool-search threshold like any other tool, so tool search starts one MCP
-  tool sooner. Migration `090` adds `bash` to `researcher`, and `tasks`,
-  `skills`, `notify`, `recall`, `close_all_children` and `delete_workstream`
-  to `executive`; a set an operator has edited is left as it is. A persona
-  set that names `bash` also holds `bash_output` and `kill_shell`, which read
-  and stop a background command, so the two are not chosen or listed
-  separately.
-- **Tool descriptions are shorter, and the `bash` and `edit_file` sentences
-  that point at `write_file` are sent only when `write_file` is in the same
-  request.** Measured in characters, the built-in tool list is 22% smaller
-  for an interactive session, about 10% for a coordinator and about 14.5% for
-  a task agent. Statements that did not match the code are corrected: for
-  example, `list_workstreams` lists only a coordinator's own children, and a
-  `task_agent` persona limits the sub-agent to that persona's tools. A
-  sentence marked with the new `only_with_tool` key in a tool's JSON is
-  dropped from a request that does not carry the tool it names. A task
-  agent's built-in identity and guidance name no tool.
-
-### Fixed
-
-- **Approval cards for `skills` say what a skill's `auto_approve` and
-  `allowed_tools` grant.** A card that creates, updates or enables a skill
-  warns that a new interactive workstream created with the skill approves
-  every tool call, or the listed tools, without asking. An update card shows
-  the grant the skill is left with and marks one the update does not name as
-  unchanged. A list that cannot be read is shown as granting none when a
-  create or an update sets it, and the intent judge is given the grants the
-  skill will have after an update or an enable.
-
-## [2026-12-06]
-
-### Changed
-
-- **anthropic 2.17.0 is the minimum, and an Anthropic reply whose connection
-  drops mid-response is handled as before.** From 2.17.0 the SDK reports the
-  drop as its own connection error, where earlier releases passed the HTTP
-  library's error through, and Turnstone did not recognize that error as a
-  mid-response drop: a drop after the reply had finished was treated as a failed
-  request instead of ending the reply cleanly, and a drop the retries could not
-  recover was reported as an unreachable backend or a timeout. Installs that
-  resolved anthropic 2.17.0 were affected; images built from the lock were not.
-- **Images and other installs from the lock move to anthropic 2.17.0.** An
-  Anthropic API error now shows the API's own message and request ID instead of
-  the whole response body, and a failure while an Anthropic reply is read that
-  is not a dropped connection, such as a body that cannot be decoded, is retried
-  as a connection error.
-
-## [2026-11-30]
-
-### Changed
-
-- **httpx2 2.16.2 is the minimum, and a redirect with an unusable `Location` is
-  handled as the redirect it is.** From 2.16.2 a client that does not follow
-  redirects gets such a 3xx as a reply, where earlier releases raised. The
-  console's proxies now relay it instead of answering 502, and `web_fetch` and
-  `open_preview` follow a `Location` that has the request's scheme and no host,
-  such as `http:foo`, as a path on the same host, which is looked up and
-  screened like every other hop. A `Location` that is not a URL, or that names
-  another scheme and no host, is still a fetch error.
-- **A `NO_PROXY` entry written `*.example.com` excludes that domain's
-  subdomains for every outbound connection.** httpx2 2.16.2 reads the entry
-  that way, so requests to those hosts from model providers, MCP servers, the
-  console's connections to nodes and the SDK now connect directly where they
-  went through `HTTP_PROXY` or `HTTPS_PROXY` before. The domain itself is still
-  proxied; write `example.com` to exclude both.
-- **A redirect is an error to the coordinator's tools and to the SDK.** A
-  coordinator's send, close, delete or spawn answered with a 3xx reported
-  success; it now reports `HTTP 302`. The SDK raises `TurnstoneAPIError` for a
-  3xx it did not follow, as the documentation says of every non-2xx reply,
-  where it raised a JSON error or returned an empty attachment: any 3xx with
-  an `httpx_client` that does not follow redirects, and one with no `Location`
-  otherwise. A scheduled task whose create is answered that way is tried again
-  like one answered with a 4xx, where the firing was recorded as unresolved.
-
-### Fixed
-
-- **URL fetches read `NO_PROXY` the way every other connection does.** The
-  fetch tools kept their own reading of it: a network such as `10.0.0.0/8`, a
-  bracketed IPv6 address or `*.example.com` was not honored, so the fetch was
-  refused with a request to configure `NO_PROXY`, and an entry with a path,
-  which excludes nothing, let fetches skip the proxy. They now use the HTTP
-  client's own reading.
-- **Adding an MCP server whose address redirects to an unusable `Location`
-  reports the redirect.** The status named an MCP protocol error from the
-  server.
-
-## [2026-11-11]
-
-### Fixed
-
-- **Assistant replies are styled the same in the console as on a node's own
-  page.** Tables, callouts, headings, emphasis, quotes, images, `<details>`
-  blocks, definition lists and footnotes were styled only on a node's page,
-  opened directly or as a proxied node view. In a workstream pane on the
-  console, and in a coordinator pane, a table had no borders, a callout was
-  plain text and headings were uncoloured. All three now use the node page's
-  styling, so a coordinator's replies change the most.
-- **A workstream pane behaves the same in the console as on a node's own
-  page.** In the console's pane an info line, such as a command's output, now
-  keeps its line breaks, your own messages use the brighter text colour, the
-  "Drop file to attach" overlay shows while a file is dragged over the pane,
-  and the composer's buttons stop animating when reduced motion is requested.
-  In a coordinator pane your own messages take the brighter colour too.
-- **Attachment chips above the message box are the same on every page.** A
-  node's own page still drew them as 280px pills, which pushed the remove
-  button onto a row of its own and clipped a text file's preview. It now
-  draws the chip the console already had.
-- **Copying a table with Enter shows its outcome on a node's page.** The
-  outline that flashes on a copied fence or diagram now flashes on a table
-  there too; the table's own focus ring used to cover it.
-- **Keyboard focus shows inside a `<details>` block in a reply.** The block's
-  summary showed no focus ring while closed, and a code fence or diagram
-  placed directly in the block showed only the top and bottom of its ring.
-  Both now show the whole ring.
-
-## [2026-11-10]
-
-> **Before upgrading:** the database advances from migration 088 to 089.
+> **Before upgrading:** the database advances from migration 088 to 090.
 > Migrations run automatically; upgrade every process that shares the database
 > together.
 >
 > - 089 adds an index on `audit_events`. PostgreSQL builds it without blocking
 >   writes, so with a large audit table the first start after the upgrade takes
->   longer while it builds. A build that is interrupted is dropped and rebuilt
->   at the next start.
+>   longer. An interrupted build is dropped and rebuilt at the next start.
+> - The compose files' database image moves from PostgreSQL 18 to 19 (#1626).
+>   Its first start upgrades the data directory in place, so back up the
+>   database volume before upgrading.
 > - Tool restrictions placed on a coordinator with `/restrict` before the
 >   upgrade were held in memory only and are lost at the upgrade restart.
 >   Re-apply them afterwards; from then on they are saved.
+> - A `NO_PROXY` entry written `*.example.com` now sends that domain's
+>   subdomains direct on every outbound connection. See **Changed** below.
 > - An open coordinator tab no longer keeps its coordinator loaded. One that the
->   idle timeout closes now stays closed and its pane closes; open it again to
->   continue. See **Changed** below.
+>   idle timeout closes stays closed and its pane closes; open it again to
+>   continue.
 
 ### Added
 
-- **Coordinator panes come back after a console restart.** A coordinator
-  pane's event stream now resumes a coordinator that was running when the
-  console stopped, so an open pane reconnects without a click, including one
-  that was reopened from the saved list and only read. A coordinator that was
-  closed, by a user, the idle timeout or the orphan sweep, stays closed. The
-  resume needs write scope. A console that takes longer than about a minute to
-  come back leaves the pane on its reconnect banner.
-- **Tool restrictions on a coordinator are saved and can be lifted.**
-  Restrictions placed with `POST /v1/api/workstreams/{ws_id}/restrict` now
-  survive a console restart and a close and reopen, which used to lift them
-  silently. `{"restore": [...]}` lifts restrictions. A call carries exactly one
-  of `revoke` and `restore`. Names are trimmed, a name with whitespace inside
-  or one that differs only in case from a known tool is refused, and a name no
-  tool matches is applied and listed in `unknown_tools`. When the change can't
-  be saved the call answers 503: a revoke stays active for the running session,
-  a restore lifts nothing. A fork does not inherit restrictions. See
-  [the coordinator API tour](docs/coordinator-api-tour.md).
+- **Right-to-left conversations (#1641).** The message box, your messages and
+  assistant replies take their direction from their text, so Hebrew or Arabic
+  reads right to left, while code keeps left to right.
+- **Coordinator panes come back after a console restart (#1601).** A pane's
+  event stream resumes a coordinator that was running when the console stopped,
+  so an open pane reconnects without a click. A coordinator that was closed, by
+  a user, the idle timeout or the orphan sweep, stays closed. The resume needs
+  write scope.
+- **A coordinator's tool restrictions are saved and can be lifted (#1601).**
+  Restrictions placed with `POST /v1/api/workstreams/{ws_id}/restrict` survive
+  a console restart and a close and reopen, and `{"restore": [...]}` lifts
+  them. A call carries exactly one of `revoke` and `restore`, and answers 503
+  when the change can't be saved. A fork does not inherit restrictions, and
+  `coordinator.restricted` audit rows carry `restored` and `saved` beside
+  `revoked`. See [the coordinator API tour](docs/coordinator-api-tour.md).
+- **Helm: `server.imagePullSecrets` (#1603)** lets the server pod pull its
+  images, such as MCP server sidecars, from an authenticated registry.
 
 ### Changed
 
-- **The interactive and coordinator panes share one stream and recovery
-  implementation (#904, #905).** They now behave the same when a stream drops,
-  a tab is hidden, a server restarts or the history has to be reloaded:
-  - A refused stream is redialled after 1, 2, 4, 8, 16 and 30 s and given up
-    after seven refusals in a row, about a minute; the pane then says
-    Disconnected and offers a reconnect. The interactive pane used to give up
-    after about 15 s, and the coordinator pane retried forever.
-  - The status bar names each phase in both panes: loading, connecting,
-    reconnecting, paused while hidden, catching up, history out of date, sign
-    in to reconnect, disconnected.
-  - Signing in again leaves a healthy stream alone and reloads no history.
-    When a different user signs in, the open workstream panes close and the
-    standalone coordinator page reloads.
-  - Events that arrive while the history reloads are held and shown after it,
-    so a rewind or retry no longer drops or repeats rows of a turn that is
-    already running.
-  - Every history load is bounded: 15 s, doubling to 120 s while loads keep
-    expiring.
-  - An edit-and-resend written before the signed-in user changed is not sent.
-    The text goes back to the composer with a note.
-  - Stream messages in the browser console name the workstream.
-- **A stream error no longer reopens a coordinator.** The coordinator pane
-  used to request its workstream on every stream error, which reloaded a
-  coordinator that had been closed elsewhere or by the idle timeout for as long
-  as a tab stayed open. Closing a pane still leaves its session running; only
-  closing the session ends it.
-- **Closing a coordinator that isn't loaded closes it.** The close used to
-  answer 404 and the coordinator came back on the next open. It now answers 409
-  `workstream_lease_held` while another console holds the coordinator, and 503
-  when the close can't be recorded.
-- **Idle cleanup waits one window after a clean stop.** A process that stops
-  cleanly now records when it last held each workstream, as a crashed one
-  already did through its lease. The idle close and the pruning of old
-  workstreams leave a row alone for one window after that (the idle timeout
-  for the idle close; the orphan grace or the retention period for pruning),
-  where a clean stop used to make a workstream with an old last-use time
-  eligible at once. A coordinator reopened to read is therefore still
-  resumable after a console restart. Workstreams on nodes follow the same
-  rule. A custom storage backend gets it by setting the lease expiry to the
-  release time in `release_workstream_lease` instead of clearing it.
-- **`coordinator.restricted` audit rows** carry `restored` and `saved` beside
-  `revoked`.
+- **A tool call runs only when the request the model was answering offered
+  that tool (#1647).** Any other call is refused before it is parsed, approved
+  or run, in the main loop, task agents, the intent judge's evidence loop and
+  the eval harness, so a persona's tool set is enforced. A tool the request's
+  tool search could load is answered with a pointer to load it first.
+- **`web_search` is offered only when the provider runs it or a search backend
+  is configured (#1647),** and a session's system prompt carries the tool
+  patterns and policies only for the tools it offers. A backend configured
+  later reaches an open workstream when it is next rehydrated.
+- **Coordinators have `recall`, and migration 090 widens the seeded personas
+  (#1647).** `researcher` gains `bash`; `executive` gains `tasks`, `skills`,
+  `notify`, `recall`, `close_all_children` and `delete_workstream`. A set an
+  operator has edited is left as it is. A set that names `bash` also holds
+  `bash_output` and `kill_shell`, which are no longer chosen separately.
+- **Built-in tool descriptions are shorter and match the code (#1647,
+  #1618).** The tool list is about 22% smaller for an interactive session, 10%
+  for a coordinator and 14.5% for a task agent, and the sentences that point at
+  `write_file` are sent only when it is offered.
+- **The interactive and coordinator panes share one stream and recovery core
+  (#904, #905, #1601).** Both retry a refused stream for about a minute before
+  offering a reconnect, name each phase in the status bar, hold events that
+  arrive during a history reload instead of dropping or repeating them, and
+  bound every history load. A different user signing in closes the open
+  workstream panes.
+- **A stream error no longer reopens a coordinator, and closing one that isn't
+  loaded closes it (#1601).** The close answers 409 `workstream_lease_held`
+  while another console holds the coordinator, and 503 when the close can't be
+  recorded.
+- **Idle cleanup waits one window after a clean stop (#1601).** A process that
+  stops cleanly records when it last held each workstream, so the idle close
+  and pruning leave the row alone for one window after a restart. A custom
+  storage backend gets this by setting the lease expiry to the release time in
+  `release_workstream_lease`.
+- **anthropic 2.17.0 is the minimum (#1633).** Turnstone recognizes the SDK's
+  report of a connection dropped mid-reply, which installs outside the lock
+  misread as a failed request or an unreachable backend. An Anthropic API error
+  shows the API's message and request ID instead of the whole response body.
+- **httpx2 2.16.2 is the minimum, and a redirect with an unusable `Location` is
+  handled as a redirect (#1622).** The console's proxies relay it instead of
+  answering 502, and `web_fetch` and `open_preview` follow a `Location` such as
+  `http:foo` as a path on the same host, screened like every other hop.
+- **A `NO_PROXY` entry written `*.example.com` excludes that domain's
+  subdomains for every outbound connection (#1622).** Those hosts now connect
+  directly where they went through `HTTP_PROXY` or `HTTPS_PROXY`; the domain
+  itself is still proxied, so write `example.com` to exclude both.
+- **A redirect is an error to the coordinator's tools and the SDK (#1622).** A
+  coordinator's send, close, delete or spawn answered with a 3xx reports the
+  status instead of success, the SDK raises `TurnstoneAPIError` for a 3xx it
+  did not follow, and a scheduled task whose create is answered that way is
+  tried again like one answered with a 4xx.
+- **`session.instructions` is edited in a multiline box** on the console's
+  admin settings page (#1638).
 
 ### Fixed
 
-- **A coordinator pane closes when its session is closed elsewhere**, from
-  another tab, by the idle timeout or by a delete, instead of staying open on a
-  reconnect banner. Unsent text in its composer is lost, as in an interactive
-  pane.
-- **Opening a session no longer reads every auto-approval in the audit log.**
-  The lookup of a workstream's recent auto-approvals uses the index migration
-  089 adds, so a wave of opens, such as the resumes after a console restart,
-  no longer queues behind it.
+- **Approval cards for `skills` say what `auto_approve` and `allowed_tools`
+  grant (#1647).** A card that creates, updates or enables a skill warns that a
+  new interactive workstream created with it approves every tool call, or the
+  listed tools, without asking, and the intent judge sees the grants the skill
+  will have.
+- **A pane whose stream the node refuses for good stops reconnecting (#1611).**
+  The console passes a fatal status from the node, such as a closed
+  workstream's 404, through to the browser, so the pane reaches its
+  disconnected banner and can reopen the workstream. The console also stops a
+  node stream when the browser goes away and bounds its wait for the node to
+  answer.
+- **URL fetches read `NO_PROXY` the way every other connection does (#1622).**
+  A network such as `10.0.0.0/8`, a bracketed IPv6 address and `*.example.com`
+  are honored, and an entry with a path no longer lets fetches skip the proxy.
+- **Adding an MCP server whose address redirects to an unusable `Location`
+  reports the redirect (#1622)** instead of an MCP protocol error.
+- **Replies and workstream panes look and behave the same in the console as on
+  a node's own page (#1602).** Tables, callouts, headings and the rest of a
+  reply's styling apply in console and coordinator panes, info lines keep their
+  line breaks, the drop-file overlay shows, attachment chips match, a copied
+  table flashes its outline, and keyboard focus shows inside a `<details>`
+  block.
+- **A coordinator pane closes when its session is closed elsewhere (#1601),**
+  from another tab, by the idle timeout or by a delete, instead of staying on a
+  reconnect banner.
+- **Opening a session no longer reads every auto-approval in the audit log
+  (#1601).** The lookup uses the index migration 089 adds, so a wave of opens
+  after a console restart no longer queues behind it.
 - **Interactive pane:** a node restart shorter than a minute no longer needs a
   manual reconnect, and hiding the tab no longer cancels the Stop button's
-  timers or voice playback.
+  timers or voice playback (#1601).
 - **Coordinator pane:** a history reload that crossed a reconnect no longer
   draws over the replayed events (#904).
+
+### Security
+
+- **The node's watch routes apply the workstream access check
+  (GHSA-qcq9-2fcg-g59p, #1650).** Listing or cancelling a watch needs access to
+  its workstream, so a private project's watches reach the same people as its
+  workstreams, on the console's admin watch list too, and a cancel through the
+  console's node proxy needs `write` scope there as well. Reported by
+  [@BrookeYangRui](https://github.com/BrookeYangRui).
 
 ## [1.9.4]
 
