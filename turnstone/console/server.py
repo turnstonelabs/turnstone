@@ -39,6 +39,7 @@ from sse_starlette import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 
@@ -172,6 +173,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 
     from starlette.requests import Request
+    from starlette.types import Message, Receive, Scope, Send
 
     from turnstone.core.mcp_crypto import MCPTokenStore
     from turnstone.core.session import ChatSession
@@ -3872,7 +3874,7 @@ async def _proxy_sse(
     (the ``/node/{node_id}/v1/api/`` route is already gated by the
     console's ``AuthMiddleware``).
 
-    A non-2xx upstream status is passed through as the browser-facing
+    A non-200 upstream status is passed through as the browser-facing
     status.  The legacy shape demoted it to an in-band ``event: error``
     frame on an already-committed 200 stream: to the browser's
     EventSource a 200 is a *successful* connection, so it announced
@@ -3911,6 +3913,7 @@ async def _proxy_sse(
             return JSONResponse(
                 {"error": "console service token unavailable"},
                 status_code=503,
+                headers={"Cache-Control": "no-store"},
             )
         sse_auth = dict(proxy_token_mgr.bearer_header)
     else:
@@ -3935,91 +3938,122 @@ async def _proxy_sse(
     if last_event_id_hdr is not None:
         upstream_headers["Last-Event-ID"] = last_event_id_hdr
 
-    # Open the upstream before committing any byte to the browser.  The
-    # browser-facing headers below are sent on the first body chunk, so a
-    # non-2xx upstream must be known *before* this returns: the legacy
-    # shape committed the 200 first and demoted the status to an in-band
-    # ``event: error`` frame, which the browser reads as a successful
-    # connection that dropped — see the docstring for why that looped.
-    try:
-        # build_request is inside the guard: an unsanitized path can hold
-        # characters httpx2 refuses to put in a URL, which it raises while
-        # building the request, not while sending it.
-        sse_request = sse_client.build_request(
-            "GET",
-            target,
-            headers=upstream_headers,
-            timeout=httpx2.Timeout(connect=10, read=None, write=5, pool=None),
-        )
-        upstream = await sse_client.send(sse_request, stream=True)
-    except REQUEST_FAILURES:
-        # Transport failure (node down, TLS, unparseable redirect):
-        # transient, so keep the legacy 200 + immediate close whose
-        # browser-side native retry self-heals when the node returns.
-        log.debug("SSE proxy stream ended for %r", target)
+    return _SSEProxyResponse(sse_client, target, upstream_headers)
 
-        async def closed_stream() -> AsyncGenerator[bytes]:
-            return
-            yield  # unreachable: marks this an async generator
 
-        return StreamingResponse(
-            closed_stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-store",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+# Bound pool acquisition, connection and response headers together. An established
+# event stream can legitimately be silent indefinitely. A log preview can wait
+# only briefly once we already know which status to send to the browser.
+_SSE_OPEN_TIMEOUT_S = 15.0
+_SSE_PREVIEW_TIMEOUT_S = 0.5
+_SSE_RESPONSE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
 
-    if upstream.status_code != 200:
-        status = upstream.status_code
-        body_preview = await bounded_stream_preview(upstream)
-        await upstream.aclose()
-        # Non-200 from a service-auth-backed SSE path is
-        # operator-actionable: 4xx = scope/tenant drift,
-        # 5xx = upstream outage.  Raise the log floor to
-        # WARNING so it surfaces in ops logs; the browser
-        # also receives the status as a fatal EventSource
-        # error.
-        log.warning(
-            "proxy.sse.non_200 status=%d url=%r body=%s",
-            status,
-            target,
-            body_preview,
-        )
-        # Pass the status through unchanged: the fatal (non-2xx)
-        # response is what makes the browser's EventSource treat the
-        # connection as refused, so the sync core's strike budget
-        # bounds the retries and the pane reaches the designed dead
-        # banner whose click revives the session via POST /open.
-        return JSONResponse(
-            {"error": f"Upstream returned status {status}"},
-            status_code=status,
-        )
 
-    async def raw_stream() -> AsyncGenerator[bytes]:
+class _SSEProxyResponse(Response):
+    """Watch for disconnects from before the node request through the final browser write."""
+
+    def __init__(self, client: httpx2.AsyncClient, target: str, headers: dict[str, str]) -> None:
+        super().__init__()
+        self._client = client
+        self._target = target
+        self._upstream_headers = headers
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def watch_browser() -> None:
+            while True:
+                if (await receive())["type"] == "http.disconnect":
+                    return
+
+        async def write(message: Message) -> None:
+            # ASGI 2.4 may signal a disconnect here before receive wakes.
+            try:
+                await send(message)
+            except OSError as exc:
+                raise ClientDisconnect from exc
+
+        # Cancel the loser once. Repeated cancellation at each await can
+        # interrupt httpx2's own cleanup while unwinding a blocked read.
+        async with contextlib.AsyncExitStack() as cleanup:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    relay = group.create_task(self._relay(scope, receive, write, cleanup))
+                    watcher = group.create_task(watch_browser())
+                    _, pending = await asyncio.wait(
+                        (relay, watcher), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+            except* ClientDisconnect:
+                pass
+
+    async def _relay(
+        self, scope: Scope, receive: Receive, send: Send, cleanup: contextlib.AsyncExitStack
+    ) -> None:
+        # Resolve the status before committing a 200 to EventSource. Building
+        # the request can itself raise on an invalid URL.
         try:
-            # No per-chunk disconnect check: under ASGI spec < 2.4, which uvicorn reports for
-            # HTTP, the StreamingResponse cancels this generator when the browser goes away,
-            # which closes the upstream stream. Under 2.4 or later the response learns of the
-            # disconnect only when a send fails, at the next upstream byte.
-            async for chunk in upstream.aiter_bytes():
-                yield chunk
-        except REQUEST_FAILURES:
-            log.debug("SSE proxy stream ended for %r", target)
-        finally:
-            await upstream.aclose()
+            request = self._client.build_request(
+                "GET",
+                self._target,
+                headers=self._upstream_headers,
+                timeout=httpx2.Timeout(connect=10, read=None, write=5, pool=None),
+            )
+            async with asyncio.timeout(_SSE_OPEN_TIMEOUT_S):
+                upstream = await self._client.send(request, stream=True)
+        except (*REQUEST_FAILURES, TimeoutError):
+            # A transient failure must leave EventSource free to reconnect.
+            log.debug("SSE proxy stream ended for %r", self._target)
+            await Response(media_type="text/event-stream", headers=_SSE_RESPONSE_HEADERS)(
+                scope, receive, send
+            )
+            return
 
-    return StreamingResponse(
-        raw_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-store",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+        # Own the response outside both tasks. A browser write can fail before
+        # the iterator starts or while it is suspended at a yield.
+        cleanup.push_async_callback(upstream.aclose)
+        if upstream.status_code != 200:
+            status = upstream.status_code
+            if status in (204, 205, 304):
+                # EventSource can be told to stop with 204. These statuses
+                # forbid a response body, including our usual JSON error.
+                await Response(status_code=status, headers={"Cache-Control": "no-store"})(
+                    scope, receive, send
+                )
+                return
+            try:
+                async with asyncio.timeout(_SSE_PREVIEW_TIMEOUT_S):
+                    body_preview = await bounded_stream_preview(upstream)
+            except TimeoutError:
+                body_preview = "<timed out>"
+            log.warning(
+                "proxy.sse.non_200 status=%d url=%r body=%s",
+                status,
+                self._target,
+                body_preview,
+            )
+            await JSONResponse(
+                {"error": f"Upstream returned status {status}"},
+                status_code=status,
+                headers={"Cache-Control": "no-store"},
+            )(scope, receive, send)
+            return
+
+        async def raw_stream() -> AsyncGenerator[bytes]:
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            except REQUEST_FAILURES:
+                log.debug("SSE proxy stream ended for %r", self._target)
+
+        # The outer listener already owns receive, including during idle periods.
+        response = StreamingResponse(
+            raw_stream(), media_type="text/event-stream", headers=_SSE_RESPONSE_HEADERS
+        )
+        await response.stream_response(send)
 
 
 # ---------------------------------------------------------------------------
