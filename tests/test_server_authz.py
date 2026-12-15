@@ -3792,3 +3792,162 @@ class TestCreateForkRollback:
         destination.worker_thread.join(timeout=5)
         assert not destination.worker_thread.is_alive()
         assert destination.session.sends == [("continue from the fork", None, None)]
+
+
+# ---------------------------------------------------------------------------
+# Watch routes follow the workstream access check
+# ---------------------------------------------------------------------------
+
+
+class TestWatchRoutesFollowWorkstreamAccess:
+    """``GET /v1/api/watches`` and ``POST /v1/api/watches/{watch_id}/cancel`` answer
+    a watch only to callers who pass its workstream's access check, the one the
+    workstream routes use: a private project's watches reach the workstream's
+    creator, the project's owner and members, and service callers."""
+
+    _READ = frozenset({"read"})
+    _WRITE = frozenset({"read", "write"})
+    _SERVICE = frozenset({"read", "write", "service"})
+
+    @staticmethod
+    def _seed(client: TestClient) -> Any:
+        from turnstone.core.storage import get_storage
+
+        storage = get_storage()
+        assert storage is not None
+        client.app.state.node_id = "node-test"
+        storage.create_project("secret-project", "Secret", "owner-user", visibility="private")
+        storage.add_project_member("secret-project", "member-user")
+        storage.create_project("open-project", "Open", "owner-user", visibility="public")
+        storage.register_workstream(
+            "secret-ws", node_id="node-test", user_id="creator-user", project_id="secret-project"
+        )
+        storage.register_workstream(
+            "public-ws", node_id="node-test", user_id="creator-user", project_id="open-project"
+        )
+        storage.register_workstream("plain-ws", node_id="node-test", user_id="creator-user")
+        # "gone-ws" has no row: its watch outlived the workstream.
+        for watch_id, ws_id in (
+            ("aa11", "secret-ws"),
+            ("bb22", "plain-ws"),
+            ("cc33", "gone-ws"),
+            ("dd44", "public-ws"),
+        ):
+            storage.create_watch(
+                watch_id=watch_id,
+                ws_id=ws_id,
+                node_id="node-test",
+                name=f"watch-{watch_id}",
+                command=f"echo {watch_id}",
+                interval_secs=60.0,
+                stop_on=None,
+                max_polls=10,
+                created_by="creator-user",
+                next_poll="2099-01-01T00:00:00",
+            )
+        return storage
+
+    @staticmethod
+    def _listed(
+        client: TestClient, user: str, *, scopes: frozenset[str], query: str = ""
+    ) -> set[str]:
+        resp = client.get(
+            f"/v1/api/watches{query}",
+            headers=_auth(user, scopes=scopes, permissions=frozenset()),
+        )
+        assert resp.status_code == 200, resp.text
+        return {watch["watch_id"] for watch in resp.json()["watches"]}
+
+    @staticmethod
+    def _cancel(client: TestClient, user: str, watch_id: str, *, scopes: frozenset[str]) -> Any:
+        return client.post(
+            f"/v1/api/watches/{watch_id}/cancel",
+            json={},
+            headers=_auth(user, scopes=scopes, permissions=frozenset()),
+        )
+
+    def test_node_list_leaves_out_watches_the_caller_cannot_reach(self, app_client) -> None:
+        client, _mgr = app_client
+        self._seed(client)
+        # Workstreams with no project or a non-private one stay readable to every reader.
+        assert self._listed(client, "outsider", scopes=self._READ) == {"bb22", "dd44"}
+
+    @pytest.mark.parametrize("user", ["creator-user", "owner-user", "member-user"])
+    def test_node_list_keeps_private_watch_for_its_readers(self, app_client, user: str) -> None:
+        client, _mgr = app_client
+        self._seed(client)
+        assert self._listed(client, user, scopes=self._READ) == {"aa11", "bb22", "dd44"}
+
+    def test_service_caller_lists_every_watch(self, app_client) -> None:
+        client, _mgr = app_client
+        self._seed(client)
+        listed = self._listed(client, "cluster-collector", scopes=frozenset({"read", "service"}))
+        assert listed == {"aa11", "bb22", "cc33", "dd44"}
+
+    def test_ws_filter_refuses_a_reader_outside_the_project(self, app_client) -> None:
+        client, _mgr = app_client
+        self._seed(client)
+        resp = client.get(
+            "/v1/api/watches?ws_id=secret-ws",
+            headers=_auth("outsider", scopes=self._READ, permissions=frozenset()),
+        )
+        assert resp.status_code == 403
+        assert "aa11" not in resp.text
+
+    def test_ws_filter_answers_a_project_member(self, app_client) -> None:
+        client, _mgr = app_client
+        self._seed(client)
+        assert self._listed(client, "member-user", scopes=self._READ, query="?ws_id=secret-ws") == {
+            "aa11"
+        }
+
+    def test_cancel_refuses_a_writer_outside_the_project(self, app_client) -> None:
+        client, _mgr = app_client
+        storage = self._seed(client)
+        resp = self._cancel(client, "outsider", "aa11", scopes=self._WRITE)
+        assert resp.status_code == 403
+        assert storage.is_watch_active("aa11")
+
+    @pytest.mark.parametrize(
+        ("user", "scopes"),
+        [
+            ("creator-user", _WRITE),
+            ("owner-user", _WRITE),
+            ("member-user", _WRITE),
+            ("cluster-collector", _SERVICE),
+        ],
+    )
+    def test_cancel_by_a_caller_who_can_reach_the_workstream_ends_the_watch(
+        self, app_client, user: str, scopes: frozenset[str]
+    ) -> None:
+        client, _mgr = app_client
+        storage = self._seed(client)
+        resp = self._cancel(client, user, "aa11", scopes=scopes)
+        assert resp.status_code == 200, resp.text
+        assert not storage.is_watch_active("aa11")
+
+    def test_cancel_of_a_watch_whose_workstream_is_gone_answers_404(self, app_client) -> None:
+        client, _mgr = app_client
+        storage = self._seed(client)
+        resp = self._cancel(client, "creator-user", "cc33", scopes=self._WRITE)
+        assert resp.status_code == 404
+        assert resp.json() == {"error": "Workstream not found"}
+        assert storage.is_watch_active("cc33")
+
+    def test_unreadable_workstream_fails_closed(self, app_client, monkeypatch) -> None:
+        client, _mgr = app_client
+        storage = self._seed(client)
+
+        def _unreadable(_ws_id: str) -> Any:
+            raise RuntimeError("storage down")
+
+        monkeypatch.setattr(storage, "get_workstream", _unreadable)
+        assert self._listed(client, "member-user", scopes=self._READ) == set()
+        resp = client.get(
+            "/v1/api/watches?ws_id=secret-ws",
+            headers=_auth("member-user", scopes=self._READ, permissions=frozenset()),
+        )
+        assert resp.status_code == 503
+        resp = self._cancel(client, "member-user", "aa11", scopes=self._WRITE)
+        assert resp.status_code == 503
+        assert storage.is_watch_active("aa11")
