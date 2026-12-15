@@ -107,6 +107,9 @@ import { STREAM_STATUS_TEXT, WorkstreamSync } from "./workstream_sync.js";
 // timestamp (history replay); falls back to the local creation time (live).
 // Shows local wall-clock time; the raw ISO sits in the title attribute.
 function _msgTimeEl(ts) {
+  if (typeof window.__turnstoneShowTimestamps === "function" && !window.__turnstoneShowTimestamps()) {
+    return null;
+  }
   const t = (typeof ts === "string" && ts) ? ts : new Date().toISOString();
   const meta = document.createElement("div");
   meta.className = "msg-meta";
@@ -557,7 +560,8 @@ class Pane {
     const el = document.createElement("div");
     el.className =
       "msg system-context operator-context" + (important ? " important" : "");
-    el.appendChild(_msgTimeEl(timestamp));
+    const stamp = _msgTimeEl(timestamp);
+    if (stamp) el.appendChild(stamp);
     const body = document.createElement("div");
     body.className = "msg-body";
     const labelEl = document.createElement("span");
@@ -621,7 +625,8 @@ class Pane {
     this.removeEmptyState();
     const el = document.createElement("div");
     el.className = "msg user";
-    el.appendChild(_msgTimeEl(opts.timestamp));
+    const stamp = _msgTimeEl(opts.timestamp);
+    if (stamp) el.appendChild(stamp);
     if (opts.clientSendId) el.dataset.clientSendId = opts.clientSendId;
     if (opts.eventId != null) el.dataset.eventId = String(opts.eventId);
     if (opts.sender) el.dataset.sender = opts.sender;
@@ -1990,7 +1995,8 @@ class Pane {
   _newAssistantBubble(ts) {
     this.currentAssistantEl = document.createElement("div");
     this.currentAssistantEl.className = "msg assistant";
-    this.currentAssistantEl.appendChild(_msgTimeEl(ts));
+    const stamp = _msgTimeEl(ts);
+    if (stamp) this.currentAssistantEl.appendChild(stamp);
     this.currentAssistantBodyEl = document.createElement("div");
     this.currentAssistantBodyEl.className = "msg-body";
     this.currentAssistantEl.appendChild(this.currentAssistantBodyEl);
@@ -2700,7 +2706,8 @@ class Pane {
         if (msg.content && msg.content.trim()) {
           const el = document.createElement("div");
           el.className = "msg assistant";
-          el.appendChild(_msgTimeEl(msg.timestamp));
+          const stamp = _msgTimeEl(msg.timestamp);
+          if (stamp) el.appendChild(stamp);
           const bodyEl = document.createElement("div");
           bodyEl.className = "msg-body";
           el.appendChild(bodyEl);
@@ -4673,7 +4680,8 @@ function _convApprovalHead(kickerText, items, timestamp) {
     items.length >= 2 ? first + " + " + (items.length - 1) + " more" : first;
   head.appendChild(summary);
   if (timestamp) {
-    head.appendChild(buildConvBatchTime(timestamp));
+    const stamp = buildConvBatchTime(timestamp);
+    if (stamp) head.appendChild(stamp);
   }
   head.appendChild(buildConvBatchDisclosure());
   return head;

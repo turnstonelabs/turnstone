@@ -1344,6 +1344,13 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+/* Timestamp visibility toggle — when the setting is off the shell adds
+   .timestamps-off to <html> and the stamps disappear without re-rendering. */
+.timestamps-off .msg-meta,
+.timestamps-off .conv-batch-time {
+  display: none;
+}
+
 /* Per-batch <time> element — the stamp inside a conv-batch header. */
 .conv-batch-time {
   font-family: var(--font-mono);

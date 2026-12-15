@@ -820,6 +820,9 @@ function createCoordinatorPane(root, wsId, opts) {
   // (live bubbles).  Shows local wall-clock time; the raw ISO sits in the
   // title attribute.  Mono 11px --ink-3 via the shared .msg-meta row.
   function _msgTimeEl(ts) {
+    if (typeof window.__turnstoneShowTimestamps === "function" && !window.__turnstoneShowTimestamps()) {
+      return null;
+    }
     const t = (typeof ts === "string" && ts) ? ts : new Date().toISOString();
     const meta = document.createElement("div");
     meta.className = "msg-meta";
@@ -1019,7 +1022,8 @@ function createCoordinatorPane(root, wsId, opts) {
     // Conversation bubbles (user / assistant / system) carry the stamp;
     // reasoning / tool / error / info bubbles stay clean.
     if (role === "user" || role === "assistant" || role === "system") {
-      el.insertBefore(_msgTimeEl(opts.timestamp), el.firstChild);
+      const stamp = _msgTimeEl(opts.timestamp);
+      if (stamp) el.insertBefore(stamp, el.firstChild);
     }
     // Every assistant bubble gets a persistent copy button at creation
     // (O(1) per message — appendMsg is the single chokepoint for assistant
@@ -4105,7 +4109,10 @@ function createCoordinatorPane(root, wsId, opts) {
     pill.appendChild(spin);
     pill.appendChild(document.createTextNode(" loading…"));
     header.appendChild(pill);
-    if (timestamp) header.appendChild(buildConvBatchTime(timestamp));
+    if (timestamp) {
+      const stamp = buildConvBatchTime(timestamp);
+      if (stamp) header.appendChild(stamp);
+    }
     block.appendChild(header);
     return block;
   }
@@ -4243,7 +4250,10 @@ function createCoordinatorPane(root, wsId, opts) {
     // Stamp — the moment the child went into approval (the SSE event that
     // drove this render).  Right-aligned, same date-aware label as the
     // batch header.
-    if (timestamp) header.appendChild(buildConvBatchTime(timestamp));
+    if (timestamp) {
+      const stamp = buildConvBatchTime(timestamp);
+      if (stamp) header.appendChild(stamp);
+    }
 
     block.appendChild(header);
 
