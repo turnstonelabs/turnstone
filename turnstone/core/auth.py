@@ -1289,11 +1289,12 @@ def required_scope(method: str, path: str) -> str:
     # Write endpoints
     if method == "POST" and normalized in WRITE_PATHS:
         return "write"
-    # Watch cancel has a path parameter: /api/watches/{id}/cancel
+    # Watch cancel has a path parameter: /api/watches/{id}/cancel, on the node or proxied
     if (
         method == "POST"
-        and normalized.startswith("/api/watches/")
-        and normalized.endswith("/cancel")
+        and api_path
+        and api_path.startswith("/api/watches/")
+        and api_path.endswith("/cancel")
     ):
         return "write"
     # Memory delete: /api/memories/{name}

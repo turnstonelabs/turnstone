@@ -2226,8 +2226,7 @@ class TestConsoleProxy:
 
         sse_client = httpx2.AsyncClient(transport=httpx2.MockTransport(reply))
         client.app.state.proxy_sse_client = sse_client
-        # The relay's headers are already sent when it connects upstream, so an
-        # exception escaping it would still read as an empty 200 unless raised here.
+        # A transport failure must end cleanly, even with server exceptions enabled.
         strict = TestClient(client.app, headers=_TEST_AUTH_HEADERS)
         try:
             resp = strict.get(f"/node/node-a/v1/api/workstreams/{'a' * 32}/events")
@@ -3132,6 +3131,8 @@ class TestSSEProxy:
 
     def test_proxy_sse_preserves_pings_and_events(self):
         """SSE proxy should forward ping comments and events verbatim."""
+        import httpx2
+
         from turnstone.console.server import _proxy_sse
 
         # Simulate an upstream SSE response with a ping comment and a real event
@@ -3147,14 +3148,11 @@ class TestSSEProxy:
             async def aclose(self):
                 pass
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
         class FakeClient:
-            def stream(self, method, url, **kwargs):
+            def build_request(self, method, url, **kwargs):
+                return (method, url, kwargs)
+
+            async def send(self, request, *, stream=False):
                 return FakeResponse()
 
         class FakeRequest:
@@ -3172,12 +3170,10 @@ class TestSSEProxy:
             response = await _proxy_sse(
                 FakeRequest(), "http://fake:8080", "events", api_prefix="v1/api"
             )
-            assert response.media_type == "text/event-stream"
-            # Collect the streamed bytes
-            chunks: list[bytes] = []
-            async for chunk in response.body_iterator:
-                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
-            body = b"".join(chunks)
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=response)) as browser:
+                reply = await browser.get("http://console/events")
+            assert reply.headers["content-type"].startswith("text/event-stream")
+            body = reply.content
             # Ping comment must be preserved (not filtered)
             assert b": ping" in body
             # Real event must be preserved
@@ -3187,7 +3183,12 @@ class TestSSEProxy:
         asyncio.run(_run())
 
     def test_proxy_sse_upstream_error_status(self):
-        """Non-200 upstream status should yield an error event."""
+        """Non-200 upstream status passes through as the browser-facing
+        status (fatal to the browser's EventSource) — not an in-band
+        error frame on a 200 stream, which the browser native-retries
+        forever (see _proxy_sse's docstring)."""
+
+        import httpx2
 
         from turnstone.console.server import _proxy_sse
 
@@ -3201,14 +3202,11 @@ class TestSSEProxy:
             async def aclose(self):
                 pass
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
         class FakeClient:
-            def stream(self, method, url, **kwargs):
+            def build_request(self, method, url, **kwargs):
+                return (method, url, kwargs)
+
+            async def send(self, request, *, stream=False):
                 return FakeResponse()
 
         class FakeRequest:
@@ -3224,20 +3222,17 @@ class TestSSEProxy:
 
         async def _run():
             response = await _proxy_sse(FakeRequest(), "http://fake:8080", "events")
-            chunks: list[bytes] = []
-            async for chunk in response.body_iterator:
-                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
-            body = b"".join(chunks)
-            assert b"event: error" in body
-            assert b"502" in body
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=response)) as browser:
+                reply = await browser.get("http://console/events")
+            assert reply.status_code == 502
+            body = reply.json()
+            assert body["error"] == "Upstream returned status 502"
 
         asyncio.run(_run())
 
-    def test_proxy_sse_closes_an_idle_upstream_through_uvicorn(self):
-        """Through uvicorn and the console's middleware, the relay closes its upstream connection
-        once the browser's connection closes, while the upstream has nothing more to send. This
-        also pins that uvicorn still reports an ASGI spec under which the response listens for
-        the disconnect."""
+    @pytest.mark.parametrize("before_headers", [True, False])
+    def test_proxy_sse_closes_an_idle_upstream_through_uvicorn(self, before_headers):
+        """A browser disconnect releases the node socket even before the first response byte."""
         import httpx2
         import uvicorn
         from starlette.applications import Starlette
@@ -3246,19 +3241,22 @@ class TestSSEProxy:
         from turnstone.console.server import _build_console_middleware, _proxy_sse
 
         async def _run():
+            upstream_connected = asyncio.Event()
             upstream_eof = asyncio.Event()
 
             async def upstream(reader, writer):
                 await reader.readuntil(b"\r\n\r\n")
-                body = b"data: chunk1\n\n"
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
-                    b"transfer-encoding: chunked\r\n\r\n"
-                    + f"{len(body):x}\r\n".encode()
-                    + body
-                    + b"\r\n"
-                )
-                await writer.drain()
+                upstream_connected.set()
+                if not before_headers:
+                    body = b"data: chunk1\n\n"
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+                        b"transfer-encoding: chunked\r\n\r\n"
+                        + f"{len(body):x}\r\n".encode()
+                        + body
+                        + b"\r\n"
+                    )
+                    await writer.drain()
                 await reader.read()  # idle until the relay drops the connection
                 upstream_eof.set()
                 writer.close()
@@ -3293,10 +3291,13 @@ class TestSSEProxy:
                 port = server.servers[0].sockets[0].getsockname()[1]
                 reader, writer = await asyncio.open_connection("127.0.0.1", port)
                 writer.write(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                received = b""
-                while b"chunk1" not in received:
-                    received += await asyncio.wait_for(reader.read(4096), 5)
-                writer.close()
+                try:
+                    await asyncio.wait_for(upstream_connected.wait(), 5)
+                    if not before_headers:
+                        await asyncio.wait_for(reader.readuntil(b"chunk1"), 5)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
                 await asyncio.wait_for(upstream_eof.wait(), 2)
             finally:
                 server.should_exit = True
@@ -3307,7 +3308,8 @@ class TestSSEProxy:
 
         asyncio.run(_run())
 
-    def test_proxy_sse_disconnect_handling(self):
+    @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+    def test_proxy_sse_disconnect_handling(self, spec_version):
         """The relay stops, and closes its upstream stream, once the browser disconnects, even
         while the upstream has nothing more to send."""
 
@@ -3326,14 +3328,14 @@ class TestSSEProxy:
                     # relay.
                     await asyncio.Event().wait()
 
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, *args):
+                async def aclose(self):
                     upstream_closed.set()
 
             class FakeClient:
-                def stream(self, method, url, **kwargs):
+                def build_request(self, method, url, **kwargs):
+                    return (method, url, kwargs)
+
+                async def send(self, request, *, stream=False):
                     return FakeResponse()
 
             class FakeRequest:
@@ -3359,10 +3361,7 @@ class TestSSEProxy:
                     bodies.append(message["body"])
                     first_sent.set()
 
-            # The ASGI spec version uvicorn reports, under which the response listens for the
-            # disconnect itself (the uvicorn test above checks the real server). Under 2.4 nothing
-            # reads the disconnect, so the relay waits on its idle upstream and this times out.
-            scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+            scope = {"type": "http", "asgi": {"spec_version": spec_version}}
             await asyncio.wait_for(response(scope, receive, send), timeout=5)
             return bodies, upstream_closed.is_set()
 

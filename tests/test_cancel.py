@@ -16,9 +16,11 @@ from tests._session_helpers import (
     make_registered_session,
     make_result,
     make_session,
+    offer_for,
     provider_shell,
     replace_session_lane,
     scripted_chat_client,
+    tool_offer,
 )
 from turnstone.cli import WorkstreamTerminalUI
 from turnstone.console.coordinator_ui import ConsoleCoordinatorUI
@@ -463,6 +465,7 @@ class TestCancelDuringToolExecution:
         def cancel_before_execute(
             tool_calls,
             *,
+            offer,
             principal_id: str = "",
             my_generation: int = 0,
         ):
@@ -829,7 +832,9 @@ class TestTaskAgentStreamAbort:
     def _run_batch(session, items, *, my_generation):
         """Run *items* (prepared items by call id) through ``_execute_tools`` as one batch."""
         with (
-            patch.object(session, "_safe_prepare_tool", side_effect=lambda tc: items[tc["id"]]),
+            patch.object(
+                session, "_safe_prepare_tool", side_effect=lambda tc, **_kwargs: items[tc["id"]]
+            ),
             patch("turnstone.core.storage._registry.get_storage", return_value=MagicMock()),
         ):
             session._execute_tools(
@@ -841,6 +846,7 @@ class TestTaskAgentStreamAbort:
                     }
                     for cid, item in items.items()
                 ],
+                offer=tool_offer(*(item["func_name"] for item in items.values())),
                 my_generation=my_generation,
             )
 
@@ -1383,7 +1389,7 @@ class TestTaskAgentStreamAbort:
         executor = MagicMock(return_value=("call-soft-close", "must not run"))
         send_errors: list[BaseException] = []
 
-        def _prepare(tc: dict[str, Any]) -> dict[str, Any]:
+        def _prepare(tc: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
             return {
                 "call_id": tc["id"],
                 "func_name": "read_file",
@@ -1462,7 +1468,7 @@ class TestTaskAgentStreamAbort:
         executor = MagicMock(return_value=("call-cli-close", "must not run"))
         send_errors: list[BaseException] = []
 
-        def _prepare(tc: dict[str, Any]) -> dict[str, Any]:
+        def _prepare(tc: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
             return {
                 "call_id": tc["id"],
                 "func_name": "read_file",
@@ -1571,7 +1577,7 @@ class TestTaskAgentStreamAbort:
         executor = MagicMock(return_value=("provider-child", "must not run"))
         outcomes: list[object] = []
 
-        def prepare_tool(tc):
+        def prepare_tool(tc, **_kwargs):
             return {
                 "call_id": tc["id"],
                 "func_name": "write_file",
@@ -2464,7 +2470,7 @@ class TestTaskAgentStreamAbort:
                 raise RuntimeError("task tool was not released")
             return item["call_id"], "late child result"
 
-        def prepare_tool(tc):
+        def prepare_tool(tc, **_kwargs):
             return {
                 "call_id": tc["id"],
                 "func_name": "read_file",
@@ -2629,7 +2635,7 @@ class TestTaskAgentStreamAbort:
             )
             return child_id, "Timed out. Outcome UNKNOWN; reconcile before retrying."
 
-        def prepare_child(tc):
+        def prepare_child(tc, **_kwargs):
             return {
                 "call_id": tc["id"],
                 "func_name": "read_file",
@@ -2733,7 +2739,7 @@ class TestToolResultGenerationPublication:
             "execute": fresh_execute,
         }
 
-        def prepare(tc):
+        def prepare(tc, **_kwargs):
             return stale_item if tc["_test_generation"] == "old" else fresh_item
 
         def run_old():
@@ -2747,6 +2753,7 @@ class TestToolResultGenerationPublication:
                                 "function": {"name": "open_preview", "arguments": "{}"},
                             }
                         ],
+                        offer=tool_offer("open_preview"),
                         my_generation=old_generation,
                     )
                 )
@@ -2768,6 +2775,7 @@ class TestToolResultGenerationPublication:
                             "function": {"name": "read_file", "arguments": "{}"},
                         }
                     ],
+                    offer=tool_offer("read_file"),
                     my_generation=successor_generation,
                 )
                 release_execute.set()
@@ -3608,7 +3616,9 @@ class TestMainToolCancellationDisposition:
             patch.object(session, "_emit_state", side_effect=cancel_at_running),
             pytest.raises(GenerationCancelled),
         ):
-            session._execute_tools(tool_calls, my_generation=generation)
+            session._execute_tools(
+                tool_calls, offer=offer_for(tool_calls), my_generation=generation
+            )
 
         for call_id, execute in executes.items():
             execute.assert_not_called()
@@ -3648,7 +3658,7 @@ class TestMainToolCancellationDisposition:
         prepared_ids: list[str] = []
         outcomes: list[BaseException | object] = []
 
-        def prepare(tool_call: dict[str, Any]) -> dict[str, Any]:
+        def prepare(tool_call: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
             call_id = str(tool_call["id"])
             prepared_ids.append(call_id)
             if call_id == call_ids[0]:
@@ -3661,7 +3671,11 @@ class TestMainToolCancellationDisposition:
 
         def run_batch() -> None:
             try:
-                outcomes.append(session._execute_tools(tool_calls, my_generation=generation))
+                outcomes.append(
+                    session._execute_tools(
+                        tool_calls, offer=offer_for(tool_calls), my_generation=generation
+                    )
+                )
             except BaseException as exc:
                 outcomes.append(exc)
 
@@ -3731,7 +3745,9 @@ class TestMainToolCancellationDisposition:
             patch.object(session.ui, "approve_tools", approve),
             pytest.raises(GenerationCancelled),
         ):
-            session._execute_tools(tool_calls, my_generation=generation)
+            session._execute_tools(
+                tool_calls, offer=offer_for(tool_calls), my_generation=generation
+            )
 
         approve.assert_not_called()
         for call_id, execute in executors.items():
@@ -3777,7 +3793,7 @@ class TestMainToolCancellationDisposition:
         )
         session._msg_tokens.append(1)
 
-        def prepare(tool_call: dict[str, Any]) -> dict[str, Any]:
+        def prepare(tool_call: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
             call_id = str(tool_call["id"])
             if cancel_seam == "prepare":
                 session.cancel()
@@ -3794,7 +3810,9 @@ class TestMainToolCancellationDisposition:
             patch.object(session, "_evaluate_intent", side_effect=evaluate_intent),
             pytest.raises(GenerationCancelled),
         ):
-            session._execute_tools(tool_calls, my_generation=generation)
+            session._execute_tools(
+                tool_calls, offer=offer_for(tool_calls), my_generation=generation
+            )
 
         assert ui.tool_results == []
         for execute in executors.values():
@@ -3882,7 +3900,9 @@ class TestMainToolCancellationDisposition:
             patch.object(session, "_safe_prepare_tool", return_value=prepared),
             patch.object(session, "_evaluate_intent", return_value=None),
         ):
-            results, feedback = session._execute_tools(tool_calls, my_generation=generation)
+            results, feedback = session._execute_tools(
+                tool_calls, offer=offer_for(tool_calls), my_generation=generation
+            )
 
         assert results == [(call_id, output)]
         assert feedback is None
@@ -3968,7 +3988,9 @@ class TestMainToolCancellationDisposition:
 
         def run_batch() -> None:
             try:
-                session._execute_tools(tool_calls, my_generation=generation)
+                session._execute_tools(
+                    tool_calls, offer=offer_for(tool_calls), my_generation=generation
+                )
             except BaseException as exc:
                 errors.append(exc)
 
@@ -5424,6 +5446,7 @@ class TestCancelledAgentDisposition:
                         },
                     }
                 ],
+                offer=tool_offer("task_agent"),
                 my_generation=generation,
             )
 

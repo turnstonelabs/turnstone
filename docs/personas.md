@@ -12,13 +12,31 @@ A persona is exactly four levers — no more:
 | Lever | What it does |
 |---|---|
 | **Base prompt** | Replaces the BASE module of the composed system message. *Only* BASE: ENV, CONTEXT, TOOLS, and POLICIES keep composing, so mandatory [prompt policies](governance.md) ride on top of every persona. Built-in personas source their prose from a repo file; operator personas store it inline — see [Where persona prompts live](#where-persona-prompts-live). |
-| **Tool visibility** | Which tools the session advertises. Tri-state: *unrestricted* (tracks tool growth and MCP catalogs), *no tools* (the TOOLS prompt block self-suppresses and zero definitions go on the wire), or an *exact set* of names. Including `tool_search` in a set makes it **soft** — tools the model discovers through search join the visible set; omitting it makes the set **hard** (the search pathway is disabled entirely). On commercial providers a soft set costs one prompt-cache re-prime per `tool_search` expansion, since each expansion rewrites the wire tool set and recomposes the prompt. |
+| **Tool visibility** | Which tools the session advertises. Tri-state: *unrestricted* (tracks tool growth and MCP catalogs), *no tools* (the TOOLS prompt block self-suppresses and zero definitions go on the wire), or an *exact set* of names. Including `tool_search` in a set makes it **soft** — tools the model discovers through search join the visible set; omitting it makes the set **hard** (the search pathway is disabled entirely). On commercial providers a soft set costs one prompt-cache re-prime per `tool_search` expansion, since each expansion rewrites the wire tool set and recomposes the prompt. A set that names `bash` also holds `bash_output` and `kill_shell`, which read and stop a background command: `bash` is never offered without them, so the two are not chosen or listed separately. |
 | **MCP** | Whether the workstream talks to MCP at all. **Session-wide**: off means no MCP tools for the persona's own hands *or* for in-process task agents, no resource/prompt catalogs, and no listener registrations. This lever expresses infrastructure intent, not behavior shaping. |
 | **Memory** | Whether the persona's **own hands** get memory: the immutable metadata index, live metadata pointers, memory-directed metacognitive nudges, and the `memory` tool. Production task agents are memory-disabled in 1.8 regardless of a child persona's memory flag; a persona may narrow the final task-agent capability envelope but cannot add memory to that lane ([follow-up #1017](https://github.com/turnstonelabs/turnstone/issues/1017)). Compaction spill/markers are session mechanics and are never memory-gated. An exact tool set that hides `memory` also suppresses the index, pointers, and memory nudges, while the compaction-resume pointer follows `recall`'s visibility. |
 
-Visibility is behavior shaping, **not** a security boundary: any tool call
-that does reach the wire still clears the same approval, judge, and policy
-machinery as always. RBAC and tool policies remain the enforcement layers.
+Visibility is enforced where tool calls are dispatched: a call must name a
+tool that was in the request the model was answering, so a tool the persona
+hides is refused rather than run, whatever name the model tries. The model
+reads that refusal as it would for a tool that does not exist. A persona
+is still not a sandbox for the tools it does offer: a call to one clears the
+same approval, judge, and policy machinery as always, and RBAC and tool
+policies remain the enforcement layers for what an offered tool may do.
+Hiding a tool removes that tool, not everything it could do: `watch` runs
+shell commands of its own, so a set that offers `watch` without `bash` still
+gives the model a shell.
+
+The system prompt follows the same set. The TOOLS block shows a tool pattern
+only while every tool it names is offered, so a persona with a narrowed set
+reads no example for a tool it would be refused, and with no pattern left the
+block is omitted. A session with no narrowed set reads the block as written,
+less the `web_search` pattern when nothing can run web search. The prompt
+follows the persona's set and web search availability, and nothing finer:
+the two MCP tools `read_resource` and `use_prompt` are sent only while a
+server offers resources or prompts, and tool search holds MCP tools back
+until they are loaded. A persona's own base prompt is the author's text and
+is not checked: it should not promise a tool the set hides.
 
 ## Snapshot semantics — resolve once, stamp forever
 
@@ -49,25 +67,41 @@ reads only the stamp:
 
 Migration `063` seeds six personas. The two per-kind **defaults** carry no
 overrides at all, so a zero-touch launch behaves exactly as it did before
-personas existed:
+personas existed. Migration `090` widens the tool sets of `researcher` and
+`executive` to the ones shown here; a set an operator has edited is left as
+it is:
 
 | Persona | Kind | Base prompt | Tools | MCP | Memory |
 |---|---|---|---|---|---|
 | `engineer` *(default)* | interactive | stock | unrestricted | on | on |
 | `orchestrator` *(default)* | coordinator | stock | unrestricted | on | on |
 | `scribe` | interactive | custom (faithful structuring of given material) | none | off | off |
-| `researcher` | interactive | custom (evidence-first) | `read_file`, `search`, `web_fetch`, `web_search`, `recall`, `memory`, `tool_search` (soft) | off | on |
+| `researcher` | interactive | custom (evidence-first) | `read_file`, `search`, `bash` (with `bash_output`, `kill_shell`), `web_fetch`, `web_search`, `recall`, `memory`, `tool_search` (soft) | off | on |
 | `writer` | interactive | custom (creative writing partner — replaces the removed `/creative`) | none | off | on |
-| `executive` | coordinator | custom (delegate, interrogate plans, judge outcomes) | spawn/inspect/lifecycle tools plus `memory`: `spawn_workstream`, `spawn_batch`, `send_to_workstream`, `wait_for_workstream`, `inspect_workstream`, `list_workstreams`, `list_nodes`, `close_workstream`, `cancel_workstream`, `memory` (hard) | off | on |
+| `executive` | coordinator | custom (delegate, interrogate plans, judge outcomes) | spawn/inspect/lifecycle tools, `tasks`, `skills`, `notify`, `recall` and `memory`: `spawn_workstream`, `spawn_batch`, `send_to_workstream`, `wait_for_workstream`, `inspect_workstream`, `list_workstreams`, `list_nodes`, `close_workstream`, `close_all_children`, `cancel_workstream`, `delete_workstream`, `tasks`, `skills`, `notify`, `recall`, `memory` (hard) | off | on |
 
 Notes:
 
 - `scribe` turns memory off deliberately: an index or live pointer could
   contaminate faithful summarization with unrelated context.
-- `researcher`'s set is soft (includes `tool_search`): it starts with
-  read and evidence tools but can pull in others on demand — e.g. load
-  `bash` to run a snippet and verify a calculation. It is evidence-first,
-  not sandboxed; any escalated tool still hits the normal approval path.
+- `researcher` reads, and runs a snippet when evidence has to be produced:
+  its set holds `bash`, and with it `bash_output` and `kill_shell`, the two
+  tools that read and stop a background command. Any set that holds `bash`
+  holds those two: the editor offers no choice of them, and a set that an
+  API client sends with them is returned without them. It has no tool that
+  edits a file. The set is soft (includes `tool_search`): a tool it finds
+  through search joins the set. Search covers the MCP catalog only, never
+  built-in tools, and `researcher` runs with MCP off, so as seeded it has
+  nothing to find and works with the tools listed. A built-in tool outside
+  the set, such as `edit_file`, is not offered to it, and a call to one is
+  refused; an operator who wants it to have one adds it to the set. A call
+  to a tool it is offered still hits the normal approval path.
+- `executive` holds the coordinator tools that spawn, steer and end
+  workstreams, with `tasks`, `skills`, `notify`, `recall` and `memory`. Its
+  set is hard (no `tool_search`). The only coordinator tools it leaves out
+  are `read_resource` and `use_prompt`, the two MCP tools, as the persona
+  runs with MCP off. A tool outside the set is not offered to it, and a
+  call to one is refused.
 - Coordinator sessions merge the live MCP catalog into their main, directly
   advertised wire-tool surface when the persona MCP lever permits it.
   Coordinators have no task-agent tool lane. Turning MCP off removes the

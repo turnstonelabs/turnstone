@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -433,9 +434,7 @@ class TestFetchLiveBlock4xxLogLevel:
 class TestProxySseNon200LogLevel:
     @pytest.mark.anyio
     async def test_non_200_upstream_logs_warning_with_preview(self, caplog):
-        """Non-200 on a service-auth SSE proxy hop is operator-
-        actionable; the browser already sees the error event, but
-        operators need the drift in ops logs too."""
+        """Operators need the error preview even when the browser sees the refusal."""
         from starlette.requests import Request
 
         from turnstone.console.server import _proxy_sse
@@ -466,10 +465,15 @@ class TestProxySseNon200LogLevel:
         # auth_result.
 
         with caplog.at_level(logging.WARNING, logger="turnstone.console.server"):
-            response = await _proxy_sse(request, "http://node-1:8001", "events", api_prefix="api")
-            # Drain the streaming body so the async gen executes.
-            async for _ in response.body_iterator:  # type: ignore[attr-defined]
-                pass
+            relay = await _proxy_sse(request, "http://node-1:8001", "events", api_prefix="api")
+            response = await _read_sse_response(relay)
+
+        # The upstream status must reach the browser as that status: a
+        # 200 text/event-stream with an in-band error frame reads as a
+        # successful connection that dropped, which the browser's
+        # EventSource native-retries forever (see _proxy_sse's docstring).
+        assert response.status_code == 403
+        assert response.headers["content-type"].startswith("application/json")
 
         matches = [
             r
@@ -480,6 +484,238 @@ class TestProxySseNon200LogLevel:
         # Control-char scrub replaces the literal \n byte with a
         # space so the preview can't forge a log-line break.
         assert "\n" not in matches[0].getMessage().split("body=", 1)[-1]
+
+
+# ---------------------------------------------------------------------------
+# _proxy_sse — fatal upstream statuses pass through to the browser (ES9)
+# ---------------------------------------------------------------------------
+
+
+def _sse_proxy_request(handler, header_pairs=()):
+    """A Starlette Request wired to a MockTransport upstream for ``_proxy_sse``."""
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/node/n/api/workstreams/ws-1/events",
+        "headers": list(header_pairs),
+        "query_string": b"",
+        "app": MagicMock(
+            state=SimpleNamespace(
+                proxy_sse_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+                proxy_client=MagicMock(),
+            )
+        ),
+    }
+
+    async def _receive():
+        return {"type": "http.request", "body": b""}
+
+    return Request(scope, receive=_receive)
+
+
+async def _read_sse_response(response):
+    """Drive the ASGI response so assertions see the headers and bytes sent to the browser."""
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=response)) as browser:
+        return await browser.get("http://console/events")
+
+
+class TestProxySseFatalStatusPassthrough:
+    """A non-2xx upstream status must reach the browser as that status.
+
+    The legacy shape demoted a non-200 to an in-band ``event: error``
+    frame on an already-committed 200 ``text/event-stream``.  To the
+    browser's EventSource a 200 is a successful connection: ``open``
+    resets ``workstream_sync.js``'s strike budget, and when the stream
+    ends the browser native-retries — so a permanent 404 (closed
+    workstream, session gone) looped "Reconnecting…" forever without
+    ever reaching the dead state whose banner offers the POST /open
+    revive.  A non-2xx response is a *fatal* connection failure per the
+    HTML spec (the ES9 rule the JS contract tests pin): ``error`` fires,
+    ``readyState`` is ``CLOSED``, no native retry follows, and the sync
+    core's strike budget bounds the recovery."""
+
+    @pytest.mark.parametrize("status", [403, 404, 503])
+    @pytest.mark.anyio
+    async def test_non_200_upstream_passes_the_status_through(self, status):
+        from turnstone.console.server import _proxy_sse
+
+        def handler(_req: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(status, json={"error": "upstream says no"})
+
+        request = _sse_proxy_request(handler)
+        relay = await _proxy_sse(request, "http://node-1:8001", "events", api_prefix="api")
+        response = await _read_sse_response(relay)
+
+        assert response.status_code == status
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["content-type"].startswith("application/json")
+        body = response.json()
+        assert body["error"] == f"Upstream returned status {status}"
+        # And it must not be the legacy in-band error frame on a 200
+        # stream — that is exactly the shape the browser looped on.
+        assert b"event: error" not in response.content
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [204, 205, 304])
+    async def test_bodyless_status_has_no_json_payload(self, status):
+        from turnstone.console.server import _proxy_sse
+
+        request = _sse_proxy_request(lambda _: httpx2.Response(status))
+        relay = await _proxy_sse(request, "http://node", "events")
+        response = await _read_sse_response(relay)
+        assert response.status_code == status
+        assert response.headers["cache-control"] == "no-store"
+        assert response.content == b""
+
+    @pytest.mark.anyio
+    async def test_200_upstream_stays_an_event_stream_and_relays_verbatim(self):
+        from turnstone.console.server import _proxy_sse
+
+        def handler(_req: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                text="id: 1\ndata: {}\n\n: ping\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+
+        request = _sse_proxy_request(handler)
+        relay = await _proxy_sse(request, "http://node-1:8001", "events", api_prefix="api")
+        response = await _read_sse_response(relay)
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.content == b"id: 1\ndata: {}\n\n: ping\n\n"
+
+
+class TestSseProxyLifetime:
+    @pytest.mark.anyio
+    async def test_open_timeout_does_not_limit_an_established_stream(self, monkeypatch):
+        from turnstone.console import server
+
+        monkeypatch.setattr(server, "_SSE_OPEN_TIMEOUT_S", 0.05)
+
+        class QuietStream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                await asyncio.sleep(0.1)
+                yield b": ping\n\n"
+
+        request = _sse_proxy_request(lambda _: httpx2.Response(200, stream=QuietStream()))
+        response = await server._proxy_sse(request, "http://node", "events")
+        reply = await _read_sse_response(response)
+        assert reply.content == b": ping\n\n"
+
+    @pytest.mark.anyio
+    async def test_silent_node_times_out_as_a_transient_failure(self, monkeypatch):
+        from turnstone.console import server
+
+        monkeypatch.setattr(server, "_SSE_OPEN_TIMEOUT_S", 0.05)
+        stopped = asyncio.Event()
+
+        async def handler(_req):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        request = _sse_proxy_request(handler)
+        async with asyncio.timeout(2):
+            response = await server._proxy_sse(request, "http://node", "events")
+            reply = await _read_sse_response(response)
+        assert stopped.is_set()
+        assert reply.status_code == 200
+        assert reply.headers["content-type"].startswith("text/event-stream")
+        assert reply.content == b""
+
+    @pytest.mark.anyio
+    async def test_stalled_error_preview_preserves_status_and_closes_stream(self, monkeypatch):
+        from turnstone.console import server
+
+        monkeypatch.setattr(server, "_SSE_PREVIEW_TIMEOUT_S", 0.05)
+        closed = asyncio.Event()
+
+        class StalledBody(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"partial"
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                closed.set()
+
+        request = _sse_proxy_request(lambda _: httpx2.Response(404, stream=StalledBody()))
+        async with asyncio.timeout(2):
+            response = await server._proxy_sse(request, "http://node", "events")
+            reply = await _read_sse_response(response)
+        assert reply.status_code == 404
+        assert reply.json() == {"error": "Upstream returned status 404"}
+        assert closed.is_set()
+
+    @pytest.mark.anyio
+    async def test_disconnect_cancels_the_error_preview(self, monkeypatch):
+        from turnstone.console import server
+
+        monkeypatch.setattr(server, "_SSE_PREVIEW_TIMEOUT_S", 30)
+        reading = asyncio.Event()
+        closed = asyncio.Event()
+
+        class StalledBody(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"partial"
+                reading.set()
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                closed.set()
+
+        async def receive():
+            await reading.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pytest.fail(f"Unexpected write after disconnect: {message}")
+
+        request = _sse_proxy_request(lambda _: httpx2.Response(404, stream=StalledBody()))
+        async with asyncio.timeout(2):
+            response = await server._proxy_sse(request, "http://node", "events")
+            await response({"type": "http"}, receive, send)
+        assert closed.is_set()
+
+    @pytest.mark.parametrize("signal", ["disconnect", "write_error"])
+    @pytest.mark.parametrize("during", ["http.response.start", "http.response.body"])
+    @pytest.mark.anyio
+    async def test_disconnect_during_send_releases_stream(self, during, signal):
+        from turnstone.console.server import _proxy_sse
+
+        sending = asyncio.Event()
+        closed = asyncio.Event()
+
+        class Events(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield b": ping\n\n"
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                closed.set()
+
+        async def send(message):
+            if message["type"] == during:
+                if signal == "write_error":
+                    raise BrokenPipeError
+                sending.set()
+                await asyncio.Event().wait()
+
+        async def receive():
+            await sending.wait()
+            return {"type": "http.disconnect"}
+
+        request = _sse_proxy_request(lambda _: httpx2.Response(200, stream=Events()))
+        spec = "2.4" if signal == "write_error" else "2.3"
+        async with asyncio.timeout(2):
+            response = await _proxy_sse(request, "http://node", "events")
+            await response({"type": "http", "asgi": {"spec_version": spec}}, receive, send)
+        assert closed.is_set()
 
 
 # ---------------------------------------------------------------------------
@@ -531,9 +767,7 @@ class TestProxySseLastEventIdForwarding:
         response = await _proxy_sse(
             request, "http://node-1:8001", "workstreams/ws-1/events", api_prefix="api"
         )
-        # Drain so the upstream call actually fires.
-        async for _ in response.body_iterator:  # type: ignore[attr-defined]
-            pass
+        await _read_sse_response(response)
 
         assert captured_headers.get("last-event-id") == "42", (
             f"Last-Event-ID not forwarded to upstream; got headers={captured_headers!r}"
@@ -576,8 +810,7 @@ class TestProxySseLastEventIdForwarding:
         response = await _proxy_sse(
             request, "http://node-1:8001", "workstreams/ws-1/events", api_prefix="api"
         )
-        async for _ in response.body_iterator:  # type: ignore[attr-defined]
-            pass
+        await _read_sse_response(response)
 
         assert "last-event-id" not in captured_headers, (
             f"upstream got an unexpected Last-Event-ID; headers={captured_headers!r}"

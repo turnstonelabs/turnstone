@@ -83,6 +83,41 @@ class TestPersonaCRUD:
         assert backend.get_persona_by_name("empty")["tool_allowlist"] == []
         assert backend.get_persona_by_name("listed")["tool_allowlist"] == ["read_file", "search"]
 
+    def test_a_set_reads_without_the_tools_that_come_with_bash(self, backend: Any) -> None:
+        """``bash_output`` and ``kill_shell`` come with ``bash`` and are no choice of their own:
+        a set reads back as the tools an operator chooses, in their order, and a session under
+        it still holds all three."""
+        from turnstone.core.personas import snapshot_from_persona
+
+        named = ["read_file", "bash_output", "bash", "kill_shell", "search"]
+        created = _mk(backend, "runner", tool_allowlist=named)
+        assert created["tool_allowlist"] == ["read_file", "bash", "search"]
+        assert backend.update_persona("id-runner", tool_allowlist=["kill_shell", "bash"])
+        row = backend.get_persona("id-runner")
+        assert row["tool_allowlist"] == ["bash"]
+        assert snapshot_from_persona(row).tools == {"bash", "bash_output", "kill_shell"}
+        # Without ``bash`` the two have nothing to work on: a set that names only them reads
+        # as a set of no tools.
+        assert backend.update_persona("id-runner", tool_allowlist=["bash_output", "kill_shell"])
+        assert backend.get_persona("id-runner")["tool_allowlist"] == []
+
+    def test_a_row_written_before_the_rule_reads_without_them(self, backend: Any) -> None:
+        """A row that names the two, as migration 090 writes ``researcher`` and as an operator
+        could before the rule, is read without them by every reader."""
+        _mk(backend, "earlier", tool_allowlist=["read_file"])
+        with backend._engine.begin() as conn:
+            conn.execute(
+                sa.text("UPDATE personas SET tool_allowlist = :tools WHERE persona_id = :pid"),
+                {
+                    "tools": '["bash", "bash_output", "kill_shell", "read_file"]',
+                    "pid": "id-earlier",
+                },
+            )
+        assert backend.get_persona("id-earlier")["tool_allowlist"] == ["bash", "read_file"]
+        [listed] = [p for p in backend.list_personas() if p["persona_id"] == "id-earlier"]
+        assert listed["tool_allowlist"] == ["bash", "read_file"]
+        assert backend.get_persona_by_name("earlier")["tool_allowlist"] == ["bash", "read_file"]
+
     def test_tool_allowlist_survives_update(self, backend: Any) -> None:
         _mk(backend, "p", tool_allowlist=["memory"])
         assert backend.update_persona("id-p", tool_allowlist=[])

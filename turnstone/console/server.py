@@ -39,6 +39,7 @@ from sse_starlette import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 
@@ -172,6 +173,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 
     from starlette.requests import Request
+    from starlette.types import Message, Receive, Scope, Send
 
     from turnstone.core.mcp_crypto import MCPTokenStore
     from turnstone.core.session import ChatSession
@@ -3865,11 +3867,29 @@ async def _proxy_sse(
     console's service token. The ``events/global`` upstream
     (``server.py``'s ``global_events_sse``) requires ``service`` scope
     by design — end-user JWTs lack it, so a user-scoped proxy call
-    would 403-loop forever as the browser's EventSource auto-retries.
-    Treating it as a service-to-service call mirrors how the cluster
-    collector itself subscribes; the user identity stays with the
-    console-side gate (the ``/node/{node_id}/v1/api/`` route is
-    already gated by the console's ``AuthMiddleware``).
+    would 403, and the fatal-status pass-through below makes that a
+    closed stream instead of a retry storm. Treating it as a
+    service-to-service call mirrors how the cluster collector itself
+    subscribes; the user identity stays with the console-side gate
+    (the ``/node/{node_id}/v1/api/`` route is already gated by the
+    console's ``AuthMiddleware``).
+
+    A non-200 upstream status is passed through as the browser-facing
+    status.  The legacy shape demoted it to an in-band ``event: error``
+    frame on an already-committed 200 stream: to the browser's
+    EventSource a 200 is a *successful* connection, so it announced
+    ``open`` — which resets ``workstream_sync.js``'s strike budget —
+    and native-retried when the stream then ended, looping a permanent
+    404 (closed workstream, session gone) through "Reconnecting…"
+    forever without ever reaching the dead state whose banner offers
+    the designed ``POST /open`` revive.  Per the HTML spec — the ES9
+    rule this repo's JS contract tests pin — a non-2xx reply is a
+    *fatal* connection failure: ``error`` fires, ``readyState`` is
+    ``CLOSED``, no native retry follows, and the sync core counts the
+    refusal against its strike budget.  A transport failure (node
+    down) is transient by contrast, so it keeps the legacy 200 +
+    immediate close whose native retry self-heals when the node
+    returns.
     """
     target = f"{server_url}/{api_prefix}/{path}"
     if request.url.query:
@@ -3881,10 +3901,10 @@ async def _proxy_sse(
         proxy_token_mgr = getattr(request.app.state, "proxy_token_mgr", None)
         if proxy_token_mgr is None:
             # Fail fast on misconfig — without a service token the
-            # upstream 401/403s on every request and the browser's
-            # EventSource auto-retries forever, filling logs.
-            # Surface as 503 so the operator sees a single clear
-            # signal instead of a retry storm.
+            # upstream 401/403s on every request.  Surface as 503 so
+            # the operator sees a single clear signal; as a non-2xx
+            # it is fatal to the browser's EventSource, so the
+            # misconfig cannot produce a retry storm either.
             log.error(
                 "proxy.sse.no_service_token url=%s — proxy_token_mgr "
                 "not configured; events/global proxy unavailable",
@@ -3893,6 +3913,7 @@ async def _proxy_sse(
             return JSONResponse(
                 {"error": "console service token unavailable"},
                 status_code=503,
+                headers={"Cache-Control": "no-store"},
             )
         sse_auth = dict(proxy_token_mgr.bearer_header)
     else:
@@ -3917,48 +3938,122 @@ async def _proxy_sse(
     if last_event_id_hdr is not None:
         upstream_headers["Last-Event-ID"] = last_event_id_hdr
 
-    async def raw_stream() -> AsyncGenerator[bytes]:
-        try:
-            async with sse_client.stream(
-                "GET",
-                target,
-                headers=upstream_headers,
-                timeout=httpx2.Timeout(connect=10, read=None, write=5, pool=None),
-            ) as response:
-                if response.status_code != 200:
-                    status = response.status_code
-                    body_preview = await bounded_stream_preview(response)
-                    # Non-200 from a service-auth-backed SSE path is
-                    # operator-actionable: 4xx = scope/tenant drift,
-                    # 5xx = upstream outage.  Raise the log floor to
-                    # WARNING so it surfaces in ops logs; the browser
-                    # also receives the error event for UX.
-                    log.warning(
-                        "proxy.sse.non_200 status=%d url=%r body=%s",
-                        status,
-                        target,
-                        body_preview,
-                    )
-                    yield f"event: error\ndata: Upstream returned status {status}\n\n".encode()
-                    return
-                # No per-chunk disconnect check: under ASGI spec < 2.4, which uvicorn reports for
-                # HTTP, the StreamingResponse cancels this generator when the browser goes away,
-                # which closes the upstream stream. Under 2.4 or later the response learns of the
-                # disconnect only when a send fails, at the next upstream byte.
-                async for chunk in response.aiter_bytes():
-                    yield chunk
-        except REQUEST_FAILURES:
-            log.debug("SSE proxy stream ended for %r", target)
+    return _SSEProxyResponse(sse_client, target, upstream_headers)
 
-    return StreamingResponse(
-        raw_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-store",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+
+# Bound pool acquisition, connection and response headers together. An established
+# event stream can legitimately be silent indefinitely. A log preview can wait
+# only briefly once we already know which status to send to the browser.
+_SSE_OPEN_TIMEOUT_S = 15.0
+_SSE_PREVIEW_TIMEOUT_S = 0.5
+_SSE_RESPONSE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+class _SSEProxyResponse(Response):
+    """Watch for disconnects from before the node request through the final browser write."""
+
+    def __init__(self, client: httpx2.AsyncClient, target: str, headers: dict[str, str]) -> None:
+        super().__init__()
+        self._client = client
+        self._target = target
+        self._upstream_headers = headers
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def watch_browser() -> None:
+            while True:
+                if (await receive())["type"] == "http.disconnect":
+                    return
+
+        async def write(message: Message) -> None:
+            # ASGI 2.4 may signal a disconnect here before receive wakes.
+            try:
+                await send(message)
+            except OSError as exc:
+                raise ClientDisconnect from exc
+
+        # Cancel the loser once. Repeated cancellation at each await can
+        # interrupt httpx2's own cleanup while unwinding a blocked read.
+        async with contextlib.AsyncExitStack() as cleanup:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    relay = group.create_task(self._relay(scope, receive, write, cleanup))
+                    watcher = group.create_task(watch_browser())
+                    _, pending = await asyncio.wait(
+                        (relay, watcher), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+            except* ClientDisconnect:
+                pass
+
+    async def _relay(
+        self, scope: Scope, receive: Receive, send: Send, cleanup: contextlib.AsyncExitStack
+    ) -> None:
+        # Resolve the status before committing a 200 to EventSource. Building
+        # the request can itself raise on an invalid URL.
+        try:
+            request = self._client.build_request(
+                "GET",
+                self._target,
+                headers=self._upstream_headers,
+                timeout=httpx2.Timeout(connect=10, read=None, write=5, pool=None),
+            )
+            async with asyncio.timeout(_SSE_OPEN_TIMEOUT_S):
+                upstream = await self._client.send(request, stream=True)
+        except (*REQUEST_FAILURES, TimeoutError):
+            # A transient failure must leave EventSource free to reconnect.
+            log.debug("SSE proxy stream ended for %r", self._target)
+            await Response(media_type="text/event-stream", headers=_SSE_RESPONSE_HEADERS)(
+                scope, receive, send
+            )
+            return
+
+        # Own the response outside both tasks. A browser write can fail before
+        # the iterator starts or while it is suspended at a yield.
+        cleanup.push_async_callback(upstream.aclose)
+        if upstream.status_code != 200:
+            status = upstream.status_code
+            if status in (204, 205, 304):
+                # EventSource can be told to stop with 204. These statuses
+                # forbid a response body, including our usual JSON error.
+                await Response(status_code=status, headers={"Cache-Control": "no-store"})(
+                    scope, receive, send
+                )
+                return
+            try:
+                async with asyncio.timeout(_SSE_PREVIEW_TIMEOUT_S):
+                    body_preview = await bounded_stream_preview(upstream)
+            except TimeoutError:
+                body_preview = "<timed out>"
+            log.warning(
+                "proxy.sse.non_200 status=%d url=%r body=%s",
+                status,
+                self._target,
+                body_preview,
+            )
+            await JSONResponse(
+                {"error": f"Upstream returned status {status}"},
+                status_code=status,
+                headers={"Cache-Control": "no-store"},
+            )(scope, receive, send)
+            return
+
+        async def raw_stream() -> AsyncGenerator[bytes]:
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            except REQUEST_FAILURES:
+                log.debug("SSE proxy stream ended for %r", self._target)
+
+        # The outer listener already owns receive, including during idle periods.
+        response = StreamingResponse(
+            raw_stream(), media_type="text/event-stream", headers=_SSE_RESPONSE_HEADERS
+        )
+        await response.stream_response(send)
 
 
 # ---------------------------------------------------------------------------
@@ -16762,9 +16857,12 @@ async def admin_list_personas(request: Request) -> JSONResponse:
     Also carries ``tool_inventory``: the per-kind builtin tool names (plus
     the synthetic ``tool_search``) so the shelf's visibility checklist is
     derived from the server's authoritative sets instead of a hand-mirrored
-    JS constant that drifts every time a tool ships.
+    JS constant that drifts every time a tool ships.  A tool that only comes
+    with another (``bash_output`` and ``kill_shell`` with ``bash``) is not a
+    choice of its own, so it is not listed.
     """
     from turnstone.core.auth import require_permission
+    from turnstone.core.personas import COMPANION_TOOL_NAMES
     from turnstone.core.tools import COORDINATOR_TOOLS, INTERACTIVE_TOOLS
     from turnstone.core.web_helpers import require_storage_or_503
 
@@ -16778,7 +16876,8 @@ async def admin_list_personas(request: Request) -> JSONResponse:
     def _names(tools: list[dict[str, Any]]) -> list[str]:
         # ``tool_search`` is synthetic (not a builtin) but listed because its
         # membership decides whether a visibility set is soft or hard.
-        return sorted({t["function"]["name"] for t in tools} | {"tool_search"})
+        names = {t["function"]["name"] for t in tools} | {"tool_search"}
+        return sorted(names - COMPANION_TOOL_NAMES)
 
     personas = await asyncio.to_thread(storage.list_personas, include_disabled=True)
     return JSONResponse(

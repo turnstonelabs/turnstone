@@ -286,7 +286,9 @@ def test_interactive_and_coordinator_tool_sets_overlap_only_on_dual_kind():
     # a child purely to ship a message.  ``read_resource``/``use_prompt``
     # joined in 1.8 (#725): coordinators get the full MCP surface —
     # tools, resources, prompts — persona-gated like every session.
-    dual_kind = {"memory", "skills", "notify", "read_resource", "use_prompt"}
+    # ``recall`` joined so a coordinator can get back what compaction
+    # truncated: the compaction summary and resume nudge point at it.
+    dual_kind = {"memory", "skills", "notify", "read_resource", "use_prompt", "recall"}
 
     overlap = interactive_names & coord_names
     assert overlap == dual_kind, (

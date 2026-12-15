@@ -1335,7 +1335,9 @@ class PersonaInfo(BaseModel):
         default=None,
         description=(
             "Tool visibility set: null = unrestricted, [] = no tools, [names] = "
-            "exact set (include 'tool_search' to keep the set soft/expandable)"
+            "the tools listed (include 'tool_search' to keep the set soft/expandable). "
+            "'bash' brings 'bash_output' and 'kill_shell': they are not chosen "
+            "separately, and a list that names them is returned without them"
         ),
     )
     mcp_enabled: bool = True
@@ -1404,7 +1406,8 @@ class ListPersonasResponse(BaseModel):
         description=(
             "Per-kind builtin tool names (plus the synthetic 'tool_search') "
             "for the visibility checklist — derived server-side so clients "
-            "never hand-mirror the inventory"
+            "never hand-mirror the inventory. A tool that only comes with "
+            "another is not listed ('bash_output' and 'kill_shell' come with 'bash')"
         ),
     )
 

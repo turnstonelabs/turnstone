@@ -26,6 +26,7 @@ from turnstone.core.model_turn import (
     ModelAdmissionError,
     ModelLane,
     ModelTurnResult,
+    ToolOffer,
     finalize_provider_blocks,
     is_empty_completion,
     maybe_attach_vllm_chat_reasoning,
@@ -228,6 +229,7 @@ def test_empty_completion_native_output_is_conservative(blocks, empty):
         finish_reason="stop",
         usage=None,
         tool_calls=[],
+        offer=ToolOffer(),
     )
     assert is_empty_completion(result) is empty
 
@@ -251,13 +253,17 @@ def test_empty_completion_native_output_is_conservative(blocks, empty):
     ],
 )
 def test_empty_completion_excludes_answer_attachment_and_either_tool_mirror(turn, raw_calls):
-    result = ModelTurnResult(turn=turn, finish_reason="stop", usage=None, tool_calls=raw_calls)
+    result = ModelTurnResult(
+        turn=turn, finish_reason="stop", usage=None, tool_calls=raw_calls, offer=ToolOffer()
+    )
     assert not is_empty_completion(result)
 
 
 @pytest.mark.parametrize("finish", ["length", "content_filter", "pause_turn", "unknown"])
 def test_empty_completion_requires_ordinary_stop(finish):
-    result = ModelTurnResult(turn=Turn.assistant(), finish_reason=finish, usage=None, tool_calls=[])
+    result = ModelTurnResult(
+        turn=Turn.assistant(), finish_reason=finish, usage=None, tool_calls=[], offer=ToolOffer()
+    )
     assert not is_empty_completion(result)
 
 

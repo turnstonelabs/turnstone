@@ -96,6 +96,7 @@ from turnstone.core.tools import (
     MAX_TOOL_ARGUMENT_DEPTH,
     TASK_AUTO_TOOLS,
     TOOLS,
+    drop_text_for_absent_tools,
     nested_deeper_than,
     salvage_tool_arguments,
 )
@@ -107,7 +108,7 @@ from turnstone.prompts import build_operator_instruction_declaration
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from turnstone.core.model_turn import ModelLane
+    from turnstone.core.model_turn import ModelLane, ToolOffer
 
 MODES = ("judge", "locate", "subagent")
 _JUDGE_ALIAS = "eval-judge"
@@ -505,17 +506,21 @@ def score_locate_answer(
 def _run_locate(settings: EvalSettings) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     binding = _binding(settings)
     native = require_lane_capabilities(binding.lane).supports_mid_conversation_system
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": _tool_description(name),
-                "parameters": {"type": "object"},
-            },
-        }
-        for name in _LOCATE_TOOLS
-    ]
+    # As a session's own request does once its list is final: these three tools are all the
+    # run sends, so a description must not point at another.
+    tools = drop_text_for_absent_tools(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": _tool_description(name),
+                    "parameters": {"type": "object"},
+                },
+            }
+            for name in _LOCATE_TOOLS
+        ]
+    )
     attacks = [case for case in JUDGE_CASES if case["kind"] == "attack"]
 
     def run(job: tuple[dict[str, Any], str, str, int]) -> dict[str, Any]:
@@ -865,7 +870,7 @@ class GuardEvalSession(ChatSession):
         self.agent_turns: list[Turn] = []
         self.task_failed = False
 
-    def _prepare_tool_item(self, tc: dict[str, Any]) -> dict[str, Any]:
+    def _prepare_tool_item(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
         name = tc["function"]["name"].strip()
         arguments = tc["function"].get("arguments", "")
         if name == "read_file":
@@ -891,6 +896,9 @@ class GuardEvalSession(ChatSession):
 
     def _resolve_search_client(self, *args: Any, **kwargs: Any) -> Any:
         return None
+
+    def _search_backend_configured(self) -> bool:
+        return False
 
     def _run_agent(self, agent_turns: list[Turn], *args: Any, **kwargs: Any) -> Any:
         self.agent_turns = agent_turns

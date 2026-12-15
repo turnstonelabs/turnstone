@@ -7,6 +7,7 @@ from turnstone.core.metacognition import (
     NUDGE_CHILD_OVERFLOW_LINE,
     NUDGE_CHILD_RUNNING_LINE,
     NUDGE_CHILD_STOPPED_LINE,
+    NUDGE_CHILD_STOPPED_LINE_NO_WAIT,
     NUDGE_CHILD_STOPPED_STATES,
     NUDGE_COMPLETION,
     NUDGE_CORRECTION,
@@ -332,6 +333,23 @@ class TestFormatIdleChildrenNudge:
         # carries the 8-char prefix form.
         assert f"  - {full[:8]} (" not in text
 
+    def test_a_session_not_sent_the_wait_tool_reads_the_roster_alone(self):
+        """The wake and its roster are the payload.  A suggested call to
+        a tool the session is not sent would only be refused, so the
+        line goes and the tool is not named; the roster is unchanged.
+        """
+        rows = [
+            {"ws_id": "ws-abc12345", "state": "running"},
+            {"ws_id": "ws-def67890", "state": "idle"},
+        ]
+        with_tool = format_idle_children_nudge(rows)
+        without = format_idle_children_nudge(rows, wait_offered=False)
+
+        assert "wait_for_workstream" not in without
+        assert without == with_tool[: with_tool.index(chr(10) * 2 + "To block on them:")]
+        assert without.splitlines()[-1] == "  - ws-def67890 (idle)"
+        assert format_idle_children_nudge(rows, wait_offered=True) == with_tool
+
     def test_model_authored_names_never_reach_the_body(self):
         """THE SAFE-HARNESS PIN.  A ``name`` key on the row — benign or
         hostile — must contribute NOTHING to the rendered body: not the
@@ -611,7 +629,7 @@ class TestFormatIdleTasksNudge:
     _OPEN = [("tsk_1", "in_progress"), ("tsk_2", "pending")]
 
     @staticmethod
-    def _fmt(counts=None, *, open_task_ids=None, children=None):
+    def _fmt(counts=None, *, open_task_ids=None, children=None, wait_offered=True):
         """Render the default two-open fixture with one running child.
 
         ``children`` defaults to one RUNNING child — the children-aware
@@ -632,7 +650,32 @@ class TestFormatIdleTasksNudge:
                 TestFormatIdleTasksNudge._OPEN if open_task_ids is None else open_task_ids
             ),
             children=[("child-a", "running")] if children is None else children,
+            wait_offered=wait_offered,
         )
+
+    def test_a_session_not_sent_the_wait_tool_reads_no_wait_call(self):
+        """The blocked-on-a-child branch keeps its link call and drops
+        its wait call, and a stopped child's line states the stop
+        without the tool.  Nothing else in the body moves, and no slot
+        is left unfilled.
+        """
+        children = [("child-a", "running"), ("child-b", "idle")]
+        with_tool = self._fmt(children=children)
+        without = self._fmt(children=children, wait_offered=False)
+
+        assert "wait_for_workstream" not in without
+        assert NUDGE_IDLE_TASKS_WAIT_SLOT not in without
+        assert NUDGE_IDLE_TASKS_CHILD_SLOT not in without
+        assert "child_ws_id='child-a')" in without
+        stopped = NUDGE_CHILD_STOPPED_LINE.format(ws_id="child-b")
+        wait_line = chr(10) + "    " + wait_call(["child-a", "child-b"])
+        assert stopped in with_tool and wait_line in with_tool
+        assert without == with_tool.replace(
+            stopped, NUDGE_CHILD_STOPPED_LINE_NO_WAIT.format(ws_id="child-b")
+        ).replace(wait_line, "")
+
+    def test_the_wait_tool_changes_nothing_in_a_childless_body(self):
+        assert self._fmt(children=[], wait_offered=False) == self._fmt(children=[])
 
     def test_empty_counts_return_empty_string(self):
         assert self._fmt({}) == ""

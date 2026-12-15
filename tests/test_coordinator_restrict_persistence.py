@@ -21,6 +21,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from tests._coord_test_helpers import _fake_registry
+from tests._session_helpers import tool_offer
 from tests.test_coordinator_events_resume import (
     _PREFIX,
     _WRITER,
@@ -117,7 +118,10 @@ def console(storage: Any, sse_executor: ThreadPoolExecutor) -> Iterator[Any]:
 
 def _refuses(session: Any, tool: str) -> bool:
     """Whether the session's tool dispatch refuses ``tool`` as revoked."""
-    item = session._prepare_tool({"id": "call-1", "function": {"name": tool, "arguments": "{}"}})
+    # The call answers a request that offered the tool, so the answer turns on revocation alone.
+    item = session._prepare_tool_for_principal(
+        {"id": "call-1", "function": {"name": tool, "arguments": "{}"}}, "", offer=tool_offer(tool)
+    )
     return "has been revoked" in str(item.get("error") or "")
 
 

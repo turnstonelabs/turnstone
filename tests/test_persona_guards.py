@@ -14,7 +14,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import make_result
+from tests._session_helpers import make_result, prepare_call, session_offer
+from tests._tool_sets import (
+    EXECUTIVE_TOOLS,
+    RESEARCHER_TOOLS,
+    SPAWN_AND_INSPECT_TOOLS,
+    named_tools,
+)
 from turnstone.core.personas import PersonaSnapshot, snapshot_from_persona
 from turnstone.core.session import ChatSession
 from turnstone.core.storage import get_storage
@@ -84,7 +90,7 @@ class TestRankGuard:
             "function": {"name": "bash", "arguments": json.dumps({"command": "echo hi"})},
         }
         # The real _prepare_bash dispatch derives the approval flag.
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert prepared["needs_approval"] is True
         session.ui.approve_tools.return_value = (True, None)
         with (
@@ -93,7 +99,8 @@ class TestRankGuard:
             patch.object(session, "_emit_state"),
             patch.object(session, "_check_cancelled"),
         ):
-            session._execute_tools([tc])
+            # The offer a request from this persona's session makes: its allowlist shows bash.
+            session._execute_tools([tc], offer=session_offer(session))
         session.ui.approve_tools.assert_called_once()
         # The item the gate actually saw carried the derived flag.
         gated = session.ui.approve_tools.call_args.args[0]
@@ -887,6 +894,102 @@ class TestPolicyComposition:
         assert "BASH-GATED-POLICY" not in composed  # its tool is hidden
 
 
+class TestToolPatternsFollowTheSet:
+    """A persona's tool set decides which tool patterns its prompt shows.
+
+    The patterns show how a session's tools are used. One that names a tool the persona hides
+    would steer the model into a call that dispatch refuses, so a narrowed set reads only the
+    patterns that name tools its requests send. ``RESEARCHER`` and ``EXECUTIVE`` are the sets
+    of the seeded personas that narrow one; ``SPAWN_AND_INSPECT`` is a narrower coordinator
+    set, of the kind an operator might keep (``tests/_tool_sets.py``).
+    """
+
+    RESEARCHER = RESEARCHER_TOOLS
+    EXECUTIVE = EXECUTIVE_TOOLS
+    SPAWN_AND_INSPECT = SPAWN_AND_INSPECT_TOOLS
+
+    @staticmethod
+    def _patterns(session: ChatSession) -> tuple[set[str], set[str]]:
+        """The tools the session's pattern block names, and the tools its request sends."""
+        prompt = session.system_messages[0]["content"]
+        _before, heading, after = prompt.partition("TOOL PATTERNS:")
+        block: list[str] = []
+        if heading:
+            # Every pattern opens with a line that points at its tool; what follows the
+            # block does not.
+            for chunk in after.strip("\n").split("\n\n"):
+                if "\N{RIGHTWARDS ARROW}" not in chunk.strip("\n").partition("\n")[0]:
+                    break
+                block.append(chunk)
+        sent = session._get_active_tools(session._get_capabilities()) or []
+        named = named_tools("\n".join(block))
+        return named, {tool["function"]["name"] for tool in sent}
+
+    def test_an_interactive_set_reads_only_patterns_for_tools_it_is_sent(
+        self, tmp_db, mock_openai_client
+    ) -> None:
+        session = _session(
+            mock_openai_client, persona_snapshot=_snap(tools=self.RESEARCHER, mcp=False)
+        )
+
+        named, sent = self._patterns(session)
+
+        assert {"search", "bash", "web_fetch"} <= named <= sent
+        # The set hides these, and the unnarrowed block names every one of them.
+        assert not named & {"edit_file", "write_file", "open_preview"}
+
+    def test_a_coordinator_set_reads_only_patterns_for_tools_it_is_sent(
+        self, tmp_db, mock_openai_client
+    ) -> None:
+        session = _session(
+            mock_openai_client,
+            kind="coordinator",
+            coord_client=MagicMock(),
+            user_id="guard-user",
+            persona_snapshot=_snap(tools=self.SPAWN_AND_INSPECT, mcp=False),
+        )
+
+        named, sent = self._patterns(session)
+
+        assert {"spawn_workstream", "wait_for_workstream", "list_workstreams"} <= named <= sent
+        assert not named & {"tasks", "skills", "notify", "close_all_children", "delete_workstream"}
+
+    def test_the_seeded_executive_set_reads_the_patterns_for_all_its_tools(
+        self, tmp_db, mock_openai_client
+    ) -> None:
+        session = _session(
+            mock_openai_client,
+            kind="coordinator",
+            coord_client=MagicMock(),
+            user_id="guard-user",
+            persona_snapshot=_snap(tools=self.EXECUTIVE, mcp=False),
+        )
+
+        named, sent = self._patterns(session)
+
+        assert (
+            {"tasks", "skills", "notify", "close_all_children", "delete_workstream"}
+            <= named
+            <= sent
+        )
+
+    @pytest.mark.parametrize("kind", ["interactive", "coordinator"])
+    def test_an_unnarrowed_session_reads_patterns_for_tools_it_is_sent(
+        self, tmp_db, mock_openai_client, kind: str
+    ) -> None:
+        """The control: with no persona set the block is there, and still names nothing the
+        request does not send (``web_search`` has nothing to run it here)."""
+        extra: dict[str, Any] = {}
+        if kind == "coordinator":
+            extra = {"coord_client": MagicMock(), "user_id": "guard-user"}
+        session = _session(mock_openai_client, kind=kind, **extra)
+
+        named, sent = self._patterns(session)
+
+        assert len(named) > 5
+        assert named <= sent
+
+
 # ---------------------------------------------------------------------------
 # Guard 11 — CLI --persona resolution: seed persona loads; unknown name
 # errors clearly at startup; --resume adopts the target's stamp.
@@ -1224,7 +1327,11 @@ class TestForkAdoptsStamp:
         ws = mgr.get(destination_id)
         assert ws is not None and ws.session is not None
         assert ws.persona == "scribe"
-        assert ws.session._persona_tools == frozenset({"bash", "read_file"})
+        # The stored stamp names ``bash`` alone, as one written before the rule would: loaded,
+        # it holds the two tools that come with ``bash``, and still matches the session's.
+        assert ws.session._persona_tools == frozenset(
+            {"bash", "bash_output", "kill_shell", "read_file"}
+        )
 
     def test_canonical_source_id_is_not_reresolved_through_alias_shadow(self, _fork_app) -> None:
         """Validator canonicalization remains authoritative for config reads.

@@ -1478,6 +1478,28 @@ export function reRenderAllMermaid() {
   _renderMermaidSequence(arr, 0);
 }
 
+function _applyTextDirection(el) {
+  // Set direction on each item. An auto-direction ul/ol can rescan the
+  // entire list as each child gets its own direction during streaming.
+  var prose = "p, h1, h2, h3, h4, h5, h6, li, dt, dd";
+  el.querySelectorAll(prose + ", summary, th, td").forEach(function (block) {
+    if (!block.closest("pre")) block.dir = "auto";
+  });
+  // A quote's dir=auto would skip children with their own direction.
+  // Keep the default border side on engines without the :dir selector.
+  if (
+    typeof CSS === "undefined" ||
+    typeof CSS.supports !== "function" ||
+    !CSS.supports("selector(:dir(rtl))")
+  ) {
+    return;
+  }
+  el.querySelectorAll("blockquote").forEach(function (quote) {
+    var first = quote.querySelector(prose);
+    if (first) quote.dir = first.matches(":dir(rtl)") ? "rtl" : "ltr";
+  });
+}
+
 // ---------------------------------------------------------------------------
 //  Streaming helpers — shared between the server-node UI and coordinator.
 //  Re-render the full buffer on each streamed token, but coalesce through
@@ -1519,6 +1541,13 @@ function _streamingRenderApply(el, buffer) {
     return;
   }
   el._lastRenderedBuffer = buffer;
+  // Determine direction before cached diagrams insert their own labels.
+  // A decoration failure must leave the Markdown and highlighting intact.
+  try {
+    _applyTextDirection(el);
+  } catch (e) {
+    console.warn("renderer: text direction failed", e);
+  }
   // Progressive hljs + mermaid render — see comment above. Both are
   // no-ops when the element has no matching code blocks, and their
   // source-keyed caches avoid re-tokenizing / re-rendering for

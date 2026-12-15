@@ -191,6 +191,7 @@ from turnstone.core.model_turn import (
     ModelTurnResult,
     RefusingModelClient,
     ResolvedModelBinding,
+    ToolOffer,
     UsageInfo,
     WirePreparationError,
     caps_scan_inline_reasoning,
@@ -293,6 +294,7 @@ from turnstone.core.tools import (
     TASK_AUTO_TOOLS,
     TOOLS,
     apply_cwd_context,
+    drop_text_for_absent_tools,
     merge_mcp_tools,
     nested_deeper_than,
     salvage_tool_arguments,
@@ -1894,13 +1896,6 @@ _active_tool_origin_generation: contextvars.ContextVar[int] = contextvars.Contex
 _active_tool_prepare_principal: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "turnstone_active_tool_prepare_principal", default=None
 )
-# Tools the request being dispatched offered, when they are not the session's own (a task
-# agent's list).  None means the session's offer, which the refusal of a tool dispatch cannot
-# run derives itself.
-_active_tool_prepare_offer: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
-    "turnstone_active_tool_prepare_offer", default=None
-)
-
 # Generation whose bounded live commit is currently staging durable closures
 # on this thread.  State UIs use the captured value to refuse a delayed tail
 # after direct ``ChatSession.close`` or a force successor.  Context-local keeps
@@ -3946,6 +3941,9 @@ class ChatSession:
         self._render_agent_tool_descriptions()
         # Web search backend (pluggable: auto/searxng/mcp:server:tool)
         self._web_search_backend = web_search_backend
+        # Whether a search backend is configured for this session, decided when its prompt is
+        # first composed after it is created or rehydrated (``_web_search_available``).
+        self._search_backend_decided: bool | None = None
         # Dynamic tool search: defer MCP tools when tool count is high
         self._tool_search_setting = tool_search
         self._tool_search_threshold = tool_search_threshold
@@ -4277,6 +4275,17 @@ class ChatSession:
         """
         from turnstone.core.web_search import resolve_web_search_client
 
+        backend, searxng_url, searxng_engines = self._search_backend_settings()
+        return resolve_web_search_client(
+            backend=backend,
+            searxng_url=searxng_url,
+            searxng_engines=searxng_engines,
+            mcp_client=self._mcp_client,
+            timeout=self.tool_timeout,
+        )
+
+    def _search_backend_settings(self) -> tuple[str, str | None, str]:
+        """The backend name, SearxNG URL and SearxNG engines as settings resolve them now."""
         cs = getattr(self, "_config_store", None)
         stored = cs.stored_keys() if cs is not None else frozenset()
 
@@ -4291,14 +4300,38 @@ class ChatSession:
 
         searxng_url = _setting("tools.searxng_url", get_searxng_url()) or None
         searxng_engines = _setting("tools.searxng_engines", get_searxng_engines())
+        return self._get_web_search_backend(), searxng_url, searxng_engines
 
-        return resolve_web_search_client(
-            backend=self._get_web_search_backend(),
-            searxng_url=searxng_url,
-            searxng_engines=searxng_engines,
-            mcp_client=self._mcp_client,
-            timeout=self.tool_timeout,
-        )
+    def _search_backend_configured(self) -> bool:
+        """Whether settings name a search backend now: a SearxNG URL, or an MCP search tool.
+
+        An MCP backend counts while its server is still connecting, so a session created during
+        startup is not left without the search its operator configured. It has to name a server
+        this node is configured with.
+        """
+        from turnstone.core.web_search import web_search_backend_configured
+
+        backend, searxng_url, _engines = self._search_backend_settings()
+        return web_search_backend_configured(backend, searxng_url, self._mcp_client)
+
+    def _web_search_available(self, caps: ModelCapabilities) -> bool:
+        """Whether a lane with *caps* is offered ``web_search``.
+
+        It is when the lane's provider runs the search itself, which is a fact of the model, or
+        when a search backend is configured for this session. Whether one is configured is
+        decided once, when the session's prompt is first composed after the session is created
+        or rehydrated, and held until the next rehydration. The prompt's web search pattern and
+        policy and every request's tool list, the session's and a task agent's, read that one
+        answer, so they agree, and neither the prompt nor the tool list changes mid-conversation
+        when a backend is added or removed. A backend added later reaches the workstream when it
+        is next rehydrated; a search on one that has gone is answered by the tool's own error.
+
+        A session whose tool set holds no ``web_search`` decides nothing and reads the settings.
+        """
+        if caps.supports_web_search:
+            return True
+        decided = self._search_backend_decided
+        return self._search_backend_configured() if decided is None else decided
 
     def _resolve_rerank_lane(self) -> RerankLane | None:
         """Return a fresh rerank lane, or None when reranking is unconfigured.
@@ -7417,7 +7450,9 @@ class ChatSession:
         self._reset_shared_state()
         self._memory_index_snapshot = None
         # The history, config and persona loaded here replace what the
-        # composed prefix was built from.
+        # composed prefix was built from, and a rehydrated session decides
+        # again whether a search backend is configured.
+        self._search_backend_decided = None
         self._invalidate_system_prefix()
         self._read_files.clear()
         self._last_usage = None
@@ -8164,16 +8199,32 @@ class ChatSession:
         )
         planned_shared = self._shared_workstream or any(s != owner for s in planned_senders)
         # -- Developer message --
-        # Compose system message from modular components.  The name set
-        # runs through the persona visibility filter (levers 2+4) so the
-        # TOOLS block self-suppresses on an empty envelope, tool-gated
-        # policies drop with their tool, and the memory-tool advisory
-        # below disappears when the persona hides ``memory``.
+        # Compose system message from modular components.  The name set is the session's
+        # catalog, run through the persona visibility filter (levers 2+4), less ``web_search``
+        # when nothing can run it (the answer that also keeps the tool out of a request's tool
+        # list).  The TOOLS block shows a pattern only while every tool it names is in the set
+        # and self-suppresses on an empty envelope, tool-gated policies drop with their tool,
+        # and the memory-tool advisory below disappears when the persona hides ``memory``.
+        # A request's tool list is narrower in two ways this set does not follow: the two MCP
+        # tools ``read_resource`` and ``use_prompt`` are sent only while a server offers
+        # resources or prompts, and tool search holds MCP tools back until they are loaded.
+        #
+        # Capability-gated parts read the same resolved lane snapshot the eventual plant call
+        # uses.  Tests that need another posture install a different lane; mutating a provider
+        # behind a frozen binding is not a supported lifecycle transition.
+        caps = self._get_capabilities()
         tool_names = frozenset(
             name
             for t in self._tools
             if "function" in t and self._persona_tool_visible(name := t["function"]["name"])
         )
+        if "web_search" in tool_names:
+            # Decided here, once per creation or rehydration, and only for a session that
+            # holds the tool: requests read the same answer until the next rehydration.
+            if self._search_backend_decided is None:
+                self._search_backend_decided = self._search_backend_configured()
+            if not self._web_search_available(caps):
+                tool_names -= {"web_search"}
         # Load DB prompt policies if storage is available
         db_policies: list[dict[str, Any]] = []
         try:
@@ -8216,11 +8267,6 @@ class ChatSession:
             base_override=self._persona_prompt or None,
         )
         dev_parts = [composed]
-        # Capability-gated additions read the same resolved lane snapshot the
-        # eventual plant call uses.  Tests that need another posture install a
-        # different lane; mutating a provider behind a frozen binding is not a
-        # supported lifecycle transition.
-        caps = self._get_capabilities()
         # Operator-instruction trust anchor — declared only on the fold path.
         # Another lane whose posture needs it gets it on the transient prefix
         # in ``_system_messages_for_lane`` without mutating this cached primary
@@ -10130,13 +10176,15 @@ class ChatSession:
 
         Web search gating: ``web_search`` is removed when the model has
         no native search support and no search backend is available
-        (SearxNG or MCP — see ``_resolve_search_client``).
+        (SearxNG or MCP — see ``_web_search_available``).
 
         MCP tool gating: ``read_resource`` is removed when no MCP servers
         expose resources; ``use_prompt`` is removed when none expose prompts.
 
-        Persona gating (levers 2+4) runs LAST so the wire never advertises
-        a tool the visibility set hides — whatever branch produced the list.
+        Persona gating (levers 2+4) runs after every other gate so the wire never
+        advertises a tool the visibility set hides — whatever branch produced the list.
+        Last of all, description text that names a tool the finished list does not hold
+        is removed (``only_with_tool``, ``drop_text_for_absent_tools``).
         With a persona visibility set, tool search always runs in
         client-side mode (see ``_get_deferred_names``): native
         defer_loading would strip deferred tools here before the provider
@@ -10170,8 +10218,8 @@ class ChatSession:
                     ]
                 tools = tools + [tool_search.get_search_tool_definition()]
 
-        # Gate web_search: only include when a backend exists
-        if not caps.supports_web_search and not self._resolve_search_client():
+        # Gate web_search: only include when the provider or a backend can run it
+        if not self._web_search_available(caps):
             tools = _without_tool(tools, "web_search")
 
         # Gate MCP tools: only include when relevant MCP servers are
@@ -10187,7 +10235,9 @@ class ChatSession:
         ):
             tools = _without_tool(tools, "use_prompt")
 
-        return self._apply_persona_visibility(tools)
+        # Last of all, once the list is final: text a description marks ``only_with_tool``
+        # is removed where a gate above took that tool out.
+        return drop_text_for_absent_tools(self._apply_persona_visibility(tools))
 
     def _natively_loaded_tool_names(self) -> frozenset[str]:
         """Tools that a provider-native tool search in the replayed history loaded.
@@ -10226,6 +10276,19 @@ class ChatSession:
             return None  # Client-side mode — no deferred names for provider
         deferred = tool_search.get_deferred_tools()
         return frozenset(name for t in deferred if (name := t.get("function", {}).get("name", "")))
+
+    def _request_tools(
+        self, caps: ModelCapabilities
+    ) -> tuple[list[dict[str, Any]] | None, frozenset[str] | None]:
+        """The tool list a request sends now, and the names in it deferred to the provider's search.
+
+        The one read behind a request's tools. The request site hands the pair to ``model_turn``,
+        which sends it and records it as the offer that the reply's tool calls are held to
+        (``ModelTurnResult.offer``). Dispatch never calls this: it holds a call to the offer of
+        the request the model answered, which a retry or a catalog change can make differ from
+        what a request would send now.
+        """
+        return self._get_active_tools(caps), self._get_deferred_names(caps)
 
     # Retryability is lane-owned and projected through ``lane_error_is_retryable``.
     _MAX_RETRIES = 3
@@ -10388,14 +10451,17 @@ class ChatSession:
             consumer.begin_attempt(ref, tracker, lane)
             try:
                 self._ensure_mcp_projection_current()
-                active_tools = self._get_active_tools(caps)
+                # Rebuilt for every attempt. ``model_turn`` records this pair as the offer of
+                # the request it sends, so the reply's tool calls are held to this attempt's
+                # list and to no other.
+                active_tools, deferred_names = self._request_tools(caps)
                 has_pdf_attachments = self._has_pdf_attachment_references()
                 return model_turn(
                     lane,
                     self.messages,
                     tools=active_tools,
                     max_tokens=self.max_tokens,
-                    deferred_names=self._get_deferred_names(caps),
+                    deferred_names=deferred_names,
                     prepare_wire=prepare_wire,
                     admit_request=functools.partial(
                         self._admit_memory_index_request,
@@ -12787,21 +12853,31 @@ class ChatSession:
         tc: dict[str, Any],
         principal_id: str,
         *,
+        offer: ToolOffer,
         safe: bool = False,
-        offered: frozenset[str] | None = None,
     ) -> dict[str, Any]:
-        """Prepare any tool under one immutable turn principal.
+        """Prepare one tool call a model made, under one immutable turn principal.
 
-        *offered* names the tools the calling request offered when they are not the session's
-        own, as for a task agent, so that a refusal lists the caller's tools.
+        *offer* is the offer of the request the model was answering, which rides the result that
+        carried the call (``ModelTurnResult.offer``). :meth:`_prepare_tool` refuses a call that
+        names a tool outside it. This is the way into dispatch: every loop that executes a
+        model's tool calls enters here (the main loop and the eval loop through
+        :meth:`_execute_tools`, a task agent directly). The offer is handed down as a required
+        argument, so no method below can be called without one. Anything but an offer is
+        refused here, ahead of the batch's exception shield, so that a caller's mistake is not
+        turned into one call's error result.
         """
+        if not isinstance(offer, ToolOffer):
+            raise TypeError("a tool call is prepared against the offer of the request it answers")
         principal = principal_id.strip()
         token = _active_tool_prepare_principal.set(principal)
-        offer_token = _active_tool_prepare_offer.set(offered)
         try:
-            item = self._safe_prepare_tool(tc) if safe else self._prepare_tool(tc)
+            item = (
+                self._safe_prepare_tool(tc, offer=offer)
+                if safe
+                else self._prepare_tool(tc, offer=offer)
+            )
         finally:
-            _active_tool_prepare_offer.reset(offer_token)
             _active_tool_prepare_principal.reset(token)
         # The safe path can synthesize an error item after a preparer raises;
         # every issued tool still carries the same execution authority field.
@@ -13590,9 +13666,11 @@ class ChatSession:
                             def _publish_compaction_resume(
                                 durable: list[Callable[[], None]],
                             ) -> None:
+                                # The recall pointer goes only to a session that is offered
+                                # recall: dispatch refuses a call to a tool no request offered.
                                 self._append_user_turn(
                                     NUDGE_COMPACTION_RESUME
-                                    if self._persona_tool_visible("recall")
+                                    if self._tool_is_available("recall")
                                     else NUDGE_COMPACTION_RESUME_NO_RECALL,
                                     (),
                                     source="compaction_resume",
@@ -13682,6 +13760,7 @@ class ChatSession:
                     raise GenerationCancelled()
                 results, user_feedback = self._execute_tools(
                     tool_calls,
+                    offer=result.offer,
                     principal_id=turn_principal_id,
                     my_generation=my_generation,
                 )
@@ -16190,6 +16269,8 @@ class ChatSession:
     )
     _HANDLES_TASKS_MORE = "  … and {n} more — call `tasks(action='list')` for the full list.\n"
     _HANDLES_CHILDREN_MORE = "  … and {n} more — call `list_workstreams` for the full list.\n"
+    # The same line for a session that is not sent the tool the hint names: the count alone.
+    _HANDLES_MORE_NO_TOOL = "  … and {n} more.\n"
 
     def _coordinator_handle_rows(self) -> tuple[list[str], list[str]]:
         """Render this coordinator's handles as ``(task_lines, child_lines)``.
@@ -16341,10 +16422,17 @@ class ChatSession:
             f"\nTasks ({len(task_lines)}):\n",
             task_lines,
             spare - reserved,
-            self._HANDLES_TASKS_MORE,
+            self._HANDLES_TASKS_MORE
+            if self._tool_is_available("tasks")
+            else self._HANDLES_MORE_NO_TOOL,
         )
         children = self._fit_handle_rows(
-            child_heading, child_lines, spare - len(tasks), self._HANDLES_CHILDREN_MORE
+            child_heading,
+            child_lines,
+            spare - len(tasks),
+            self._HANDLES_CHILDREN_MORE
+            if self._tool_is_available("list_workstreams")
+            else self._HANDLES_MORE_NO_TOOL,
         )
         if not tasks and not children:
             return ""
@@ -16903,15 +16991,14 @@ class ChatSession:
                 f"Continue assisting from where we left off."
             )
 
-        # A truncated carry is a cache miss, not a loss: storage keeps the
-        # full transcript, so tell the model where the rest lives instead of
-        # leaving a bare cut.  The recall-tool pointer is emitted only when
-        # the persona's envelope actually shows the recall tool — an
-        # empty-toolset persona must not be pointed at a tool it can't call
-        # (mirrors the memory-advisory gating; compaction itself is never
-        # persona-gated).
+        # A truncated carry is a cache miss, not a loss: storage keeps the full transcript, so tell
+        # the model where the rest lives instead of leaving a bare cut.  The recall-tool pointer is
+        # emitted only when the session holds the recall tool and its persona shows it: a session
+        # whose tool list has no recall, or whose persona hides it, must not be pointed at a tool
+        # that dispatch would refuse (mirrors the memory-advisory gating; compaction itself is
+        # never persona-gated).
         if carry_truncated:
-            if self._persona_tool_visible("recall"):
+            if self._tool_is_available("recall"):
                 summary += (
                     "\n\nTruncated content above is not lost: the full text remains "
                     "in conversation history and the recall tool can retrieve it."
@@ -17615,11 +17702,11 @@ class ChatSession:
                     fa["description"] = honest_truncate(it.get("description") or "", arg_budget)
                     fa["content"] = honest_truncate(it.get("content") or "", arg_budget)
                     fa["projected_risk"] = it.get("projected_risk", "")
-                    # allowed_tools + auto_approve are THE self-escalation risk
-                    # signal for a model-authored skill (auto_approve + a tool
-                    # allowlist means those tools auto-fire when the skill later
-                    # loads).  The approval card already warns on it; the judge
-                    # was blind to it.
+                    # allowed_tools + auto_approve are THE self-escalation risk signal for a
+                    # model-authored skill (a workstream created with the skill approves the
+                    # listed tools without asking, and with auto_approve every tool call).
+                    # The approval card shows both fields and says what each grants; the
+                    # judge was blind to them.
                     sf = it.get("session_fields")
                     if isinstance(sf, dict):
                         if sf.get("allowed_tools") and sf.get("allowed_tools") != "[]":
@@ -17642,6 +17729,19 @@ class ChatSession:
                             fa["auto_approve"] = bool(upd.get("auto_approve"))
                         if upd.get("notify_on_complete") and upd.get("notify_on_complete") != "[]":
                             fa["notify_on_complete"] = upd.get("notify_on_complete")
+                    # The grants of the skill the update leaves behind, named by it or not: an
+                    # update that only rewrites the text of a skill that grants approvals
+                    # changes what those approvals run under, and the card says so.  Under a
+                    # key of their own: ``auto_approve`` and ``allowed_tools`` above are what
+                    # the call asked for, and the judge must not read a grant the skill
+                    # already had as one this call makes.
+                    after_update: dict[str, Any] = {}
+                    if it.get("final_auto_approve"):
+                        after_update["auto_approve"] = True
+                    if it.get("final_allowed_tools"):
+                        after_update["allowed_tools"] = it.get("final_allowed_tools")
+                    if after_update:
+                        fa["skill_after_update"] = after_update
                     fa["projected_risk"] = it.get("projected_risk", "")
                     fa["current_risk"] = it.get("current_risk", "")
                 elif action_val in ("enable", "disable"):
@@ -17654,6 +17754,8 @@ class ChatSession:
                         fa["risk_level"] = it.get("risk_level")
                     if it.get("auto_approve"):
                         fa["auto_approve"] = True
+                    if it.get("allowed_tools"):
+                        fa["allowed_tools"] = it.get("allowed_tools")
                     if it.get("notify_on_complete"):
                         fa["notify_on_complete"] = it.get("notify_on_complete")
                 it["func_args"] = fa
@@ -19301,10 +19403,15 @@ class ChatSession:
         self,
         tool_calls: list[dict[str, Any]],
         *,
+        offer: ToolOffer,
         principal_id: str | None = None,
         my_generation: int = 0,
     ) -> tuple[list[tuple[str, str | list[dict[str, Any]]]], str | None]:
         """Execute tool calls with batch preview and approval.
+
+        *offer* is the offer of the request these calls answer (``ModelTurnResult.offer``). A
+        call naming a tool outside it is refused in preparation, so it raises no approval and
+        runs nothing, and its refusal is its result.
 
         Returns (results, user_feedback) where user_feedback is an optional
         message the user typed alongside their approval (e.g. "y, use full path").
@@ -19370,7 +19477,7 @@ class ChatSession:
         ).strip()
         try:
             items = [
-                self._prepare_tool_for_principal(tc, execution_principal, safe=True)
+                self._prepare_tool_for_principal(tc, execution_principal, offer=offer, safe=True)
                 for tc in tool_calls
             ]
             self._check_cancelled(my_generation)
@@ -19746,7 +19853,7 @@ class ChatSession:
 
         return results, user_feedback
 
-    def _safe_prepare_tool(self, tc: dict[str, Any]) -> dict[str, Any]:
+    def _safe_prepare_tool(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
         """Wrap :meth:`_prepare_tool` so a single failing preparer is
         an error item, not a propagating exception.
 
@@ -19770,7 +19877,7 @@ class ChatSession:
         from turnstone.core.memory import sanitize_error_text
 
         try:
-            return self._prepare_tool(tc)
+            return self._prepare_tool(tc, offer=offer)
         except (KeyboardInterrupt, GenerationCancelled):
             raise
         except Exception as exc:
@@ -19810,55 +19917,260 @@ class ChatSession:
                 ),
             }
 
-    def _prepare_tool(self, tc: dict[str, Any]) -> dict[str, Any]:
-        """Prepare one tool call and stamp its immutable acting principal."""
-        item = self._prepare_tool_item(tc)
+    def _prepare_tool(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
+        """Prepare one tool call and stamp its immutable acting principal.
+
+        A call runs only when it names a tool that *offer* holds: the offer of the request the
+        call answers, handed in by :meth:`_prepare_tool_for_principal`. The membership test
+        below is the whole decision: a call to a tool that the request did not offer is
+        refused, whatever the session's kind, persona or backends would allow now.
+
+        A tool an operator revoked keeps its own refusal where the request offered it, or its
+        tool search could load it: the model reads "revoked" rather than a preparer's
+        validation message or a hint to load the tool. A revoked name the request never
+        offered is refused as any other name it did not offer. Both checks sit above
+        :meth:`_prepare_tool_item`, the half a subclass may replace.
+
+        The session's own tool list is never consulted here.
+        """
+        call_id = tc["id"]
+        func_name = tc["function"]["name"].strip()
+        if func_name in self._revoked_tools and (
+            func_name in offer or self._tool_search_can_load(func_name, offer)
+        ):
+            item = self._revoked_tool_item(call_id, func_name)
+        elif func_name in offer:
+            item = self._prepare_tool_item(tc, offer=offer)
+        else:
+            item = self._unoffered_tool_item(call_id, func_name, offer)
         item["_principal_id"] = self._tool_prepare_principal_id()
         return item
 
-    def _unavailable_tool_error(self, func_name: str) -> str:
-        """What the model is told when it calls a tool that dispatch cannot run.
+    def _revoked_tool_item(self, call_id: str, func_name: str) -> dict[str, Any]:
+        """The refusal of a call to a tool an operator revoked on this session."""
+        return self._refused_tool_item(
+            call_id,
+            func_name,
+            "revoked",
+            f"Tool '{func_name}' has been revoked on this coordinator session by an operator.  "
+            "The session is still live but this tool is no longer available — continue with "
+            "the tools you have.",
+        )
 
-        The name may be one the model saw earlier in the session: the catalog changes between
-        requests (an MCP server drops a tool or goes away, or another user sends on a shared
-        workstream, and the catalog follows the sender), and a replayed tool search can still
-        show a tool the request no longer offers. Another user is named as a cause only once the
-        workstream is shared, since the model passes the causes on. The other tools listed are a
-        task agent's own, or the ones the session's next request offers outright; deferred tools
-        are left to tool search.
+    def _unoffered_tool_item(
+        self, call_id: str, func_name: str, offer: ToolOffer
+    ) -> dict[str, Any]:
+        """The refusal of a call that names a tool its request did not offer.
+
+        Nothing is prepared, so the call can neither ask for approval nor run.
+
+        The model is told what it is told for a name no tool has: the tool is not available. A
+        tool the session's kind does not hold, one a persona's set leaves out and one with
+        nothing to run it all read alike, so a refusal never tells a model that a tool it was
+        not offered exists. The one exception is a tool that this request's own tool search can
+        load: there the model is told to load it first.
+
+        The operator is told what happened. A real tool called outside its offer raises an
+        error and a ``tool_dispatch.not_offered`` warning, and a name no tool has raises the
+        error it always has. A tool that only needs loading is logged and raises a notice, not
+        an error, saying that the model was told to load it first: the model reached for a tool
+        it may have, one step early. These lookups word the refusal and decide nothing.
         """
-        offered = _active_tool_prepare_offer.get()
-        deferred: frozenset[str] = frozenset()
-        if offered is None:
-            caps = self._get_capabilities()
-            deferred = self._get_deferred_names(caps) or frozenset()
-            offered = frozenset(
-                name
-                for tool in self._get_active_tools(caps) or []
-                if (name := tool.get("function", {}).get("name")) and name not in deferred
+        if self._tool_search_can_load(func_name, offer):
+            log.info("tool_dispatch.not_loaded", tool=func_name, ws_id=self._ws_id)
+            self.ui.on_info(
+                f"Model called a tool before loading it: {func_name!r}. "
+                "It was told to load it with tool_search first."
             )
-        # A revoked tool stays on the wire but dispatch refuses it, so it is no alternative.
-        offered = offered - self._revoked_tools
-        others = sorted(offered - {func_name})
+            return self._refused_tool_item(
+                call_id, func_name, "not loaded", self._unloaded_tool_error(func_name)
+            )
+        if func_name not in self._tool_preparers() and not self._is_mcp_tool_for_principal(
+            func_name
+        ):
+            return self._unavailable_tool_item(call_id, func_name, offer)
+        log.warning("tool_dispatch.not_offered", tool=func_name, ws_id=self._ws_id)
+        self.ui.on_error(f"Model called a tool that was not offered: {func_name!r}")
+        return self._refused_tool_item(
+            call_id, func_name, "not offered", self._unavailable_tool_error(func_name, offer)
+        )
+
+    def _unavailable_tool_item(
+        self, call_id: str, func_name: str, offer: ToolOffer
+    ) -> dict[str, Any]:
+        """The refusal of a call that names a tool dispatch has no handler for."""
+        self.ui.on_error(f"Model called a tool that is not available now: {func_name!r}")
+        return self._refused_tool_item(
+            call_id, func_name, "not available", self._unavailable_tool_error(func_name, offer)
+        )
+
+    @staticmethod
+    def _refused_tool_item(call_id: str, func_name: str, reason: str, error: str) -> dict[str, Any]:
+        """A prepared item whose result is a refusal: it has no ``execute`` and asks no approval.
+
+        *reason* heads the item where the operator sees it; *error* is what the model reads.
+        """
+        return {
+            "call_id": call_id,
+            "func_name": func_name,
+            "header": f"\u2717 {func_name}: {reason}",
+            "preview": "",
+            "needs_approval": False,
+            "error": ControllerText(error),
+        }
+
+    def _is_mcp_tool_for_principal(self, func_name: str) -> bool:
+        """Whether *func_name* is an MCP tool of the principal this preparation is pinned to.
+
+        The lookup takes the effective ``user_id`` (the acting user on a shared workstream) so
+        that per-user pool tools are reachable: without it the lookup is static-only and pool
+        dispatch is structurally unreachable from ``ChatSession._prepare_tool`` (RFC §3,
+        invariant 8).
+        """
+        prepare_user_id = self._tool_prepare_principal_id() or None
+        return bool(
+            self._mcp_client and self._mcp_client.is_mcp_tool(func_name, user_id=prepare_user_id)
+        )
+
+    def _tool_search_can_load(self, func_name: str, offer: ToolOffer) -> bool:
+        """Whether the tool search of the request that made *offer* can load *func_name*.
+
+        The request has to have shown the search tool, and the session's search has to hold the
+        tool, not yet loaded. Where the provider runs the search, the tools it can load were
+        sent with the request and are in the offer already, so none of them arrives here. This
+        words a refusal and decides nothing.
+        """
+        if "tool_search" not in offer.shown - self._revoked_tools:
+            return False
+        # Read once: an MCP catalog refresh on another thread can replace or drop the manager.
+        tool_search = self._tool_search
+        return bool(
+            tool_search
+            and any(
+                tool.get("function", {}).get("name") == func_name
+                for tool in tool_search.get_deferred_tools()
+            )
+        )
+
+    def _tool_search_has_more(self, offer: ToolOffer, shown: frozenset[str]) -> bool:
+        """Whether tool search could still load a tool for the request that made *offer*.
+
+        Where the provider runs the search, the request deferred tools to it. Where the session
+        runs it, the request showed the search tool, and whether anything is left to find is the
+        search manager's to say: a persona's soft set with the MCP lever off shows the search
+        tool over an empty catalog. This words a refusal and decides nothing.
+        """
+        if offer.deferred:
+            return True
+        if "tool_search" not in shown:
+            return False
+        # Read once: an MCP catalog refresh on another thread can replace or drop the manager.
+        tool_search = self._tool_search
+        return bool(tool_search and tool_search.get_deferred_tools())
+
+    @staticmethod
+    def _unloaded_tool_error(func_name: str) -> str:
+        """What the model is told when it calls a tool that its tool search has not loaded yet."""
+        return (
+            f"Tool {func_name!r} is not loaded yet. Load it with tool_search first: search for "
+            "it, then call it once the search has returned it."
+        )
+
+    def _unavailable_tool_error(self, func_name: str, offer: ToolOffer) -> str:
+        """What the model is told when it calls a tool that its request did not offer.
+
+        The same words serve a name no tool has and a real tool the request left out, so the
+        refusal gives nothing away about which tools exist. The name may be one the model saw
+        earlier in the session: the catalog changes between requests (an MCP server drops a tool
+        or goes away, or another user sends on a shared workstream, and the catalog follows the
+        sender), and a replayed tool search can still show a tool the request no longer offers.
+        Another user is named as a cause only once the workstream is shared, since the model
+        passes the causes on.
+
+        The other tools listed are the ones *offer* shows outright, whether the session's or a
+        task agent's. A revoked tool stays offered but dispatch refuses it, so it is no
+        alternative, and a deferred one is left to tool search. Tool search is mentioned only
+        when it has something left to load: a pointer at a search that will find nothing costs
+        the model a turn and tells it nothing.
+        """
         causes = ["It may have been removed since it was offered"]
         if self._shared_workstream:
             causes.append("be available only to another user of this workstream")
-        # An exact match for an offered name, as a task agent's always is, is no misspelling.
-        if func_name not in offered:
+        # An exact match for an offered name (an offered tool whose handler went away) is no
+        # misspelling.
+        if func_name not in offer:
             causes.append("its name may be misspelled")
+        shown = offer.shown - self._revoked_tools
+        others = sorted(shown - {func_name})
         parts = [f"Tool {func_name!r} is not available now. {', or '.join(causes)}."]
         if others:
             parts.append(f"Other tools offered now: {', '.join(others)}.")
         else:
             parts.append("No other tools are offered now.")
-        if deferred or "tool_search" in offered:
+        if self._tool_search_has_more(offer, shown):
             parts.append("More tools may be found with tool search.")
         if others:
             parts.append("To call one, use its name exactly as listed.")
         return " ".join(parts)
 
-    def _prepare_tool_item(self, tc: dict[str, Any]) -> dict[str, Any]:
-        """Parse a tool call and prepare preview info for display."""
+    def _tool_preparers(self) -> dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]]:
+        """Every builtin tool's preparer by name: the one dispatch table, for every session kind.
+
+        The table says how a call is prepared, never whether it may run. :meth:`_prepare_tool`
+        has already refused any name the request did not offer, so a session reaches only the
+        entries its own requests offer, and a tool added here needs no check of its own.
+        """
+        return {
+            "bash": self._prepare_bash,
+            "bash_output": self._prepare_bash_output,
+            "kill_shell": self._prepare_kill_shell,
+            "read_file": self._prepare_read_file,
+            "search": self._prepare_search,
+            "diff_file": self._prepare_diff,
+            "write_file": self._prepare_write_file,
+            "edit_file": self._prepare_edit_file,
+            "web_fetch": self._prepare_web_fetch,
+            "web_search": self._prepare_web_search,
+            "open_preview": self._prepare_open_preview,
+            "tool_search": self._prepare_tool_search,
+            "task_agent": self._prepare_task,
+            "memory": self._prepare_memory,
+            "recall": self._prepare_recall,
+            "notify": self._prepare_notify,
+            "watch": self._prepare_watch,
+            "read_resource": self._prepare_read_resource,
+            "use_prompt": self._prepare_use_prompt,
+            # ``skills`` is the unified read+write+activate tool replacing
+            # the legacy ``skill`` + ``list_skills`` pair.  Lives in the
+            # interactive block (not coordinator-only) because it serves
+            # both kinds: per-action gating inside _prepare_skills routes
+            # coord vs interactive where the actions differ.
+            "skills": self._prepare_skills,
+            # Coordinator tools. Coordinator-kind sessions offer them (COORDINATOR_TOOLS), and
+            # ``_prepare_tool`` refuses a call to one that its request did not offer. A new
+            # tool whose result is an orchestration HANDLE (ws_id, task scratchpad, wait
+            # resolution) must also join ``_STRUCTURAL_FLOOR_TOOLS`` or it loses its
+            # zero-budget truncation floor and re-opens the #883 wedge.
+            "spawn_workstream": self._prepare_spawn_workstream,
+            "spawn_batch": self._prepare_spawn_batch,
+            "close_all_children": self._prepare_close_all_children,
+            "inspect_workstream": self._prepare_inspect_workstream,
+            "send_to_workstream": self._prepare_send_to_workstream,
+            "close_workstream": self._prepare_close_workstream,
+            "cancel_workstream": self._prepare_cancel_workstream,
+            "delete_workstream": self._prepare_delete_workstream,
+            "list_workstreams": self._prepare_list_workstreams,
+            "list_nodes": self._prepare_list_nodes,
+            "tasks": self._prepare_tasks,
+            "wait_for_workstream": self._prepare_wait_for_workstream,
+        }
+
+    def _prepare_tool_item(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
+        """Parse a tool call and prepare preview info for display.
+
+        Entered through :meth:`_prepare_tool`, which has held the call to *offer*, the offer of
+        the request it answers.
+        """
         call_id = tc["id"]
         func_name = tc["function"]["name"].strip()
         raw_args = tc["function"]["arguments"]
@@ -19917,90 +20229,13 @@ class ChatSession:
                     ),
                 }
 
-        # Short-circuit revoked tools before preparer dispatch so the
-        # model sees an unambiguous "revoked" error rather than a
-        # preparer-level validation message.
-        if func_name in self._revoked_tools:
-            return {
-                "call_id": call_id,
-                "func_name": func_name,
-                "header": f"\u2717 {func_name}: revoked",
-                "preview": "",
-                "needs_approval": False,
-                "error": (
-                    f"Tool '{func_name}' has been revoked on this "
-                    "coordinator session by an operator.  The session "
-                    "is still live but this tool is no longer "
-                    "available — continue with the tools you have."
-                ),
-            }
-
-        preparers = {
-            "bash": self._prepare_bash,
-            "bash_output": self._prepare_bash_output,
-            "kill_shell": self._prepare_kill_shell,
-            "read_file": self._prepare_read_file,
-            "search": self._prepare_search,
-            "diff_file": self._prepare_diff,
-            "write_file": self._prepare_write_file,
-            "edit_file": self._prepare_edit_file,
-            "web_fetch": self._prepare_web_fetch,
-            "web_search": self._prepare_web_search,
-            "open_preview": self._prepare_open_preview,
-            "tool_search": self._prepare_tool_search,
-            "task_agent": self._prepare_task,
-            "memory": self._prepare_memory,
-            "recall": self._prepare_recall,
-            "notify": self._prepare_notify,
-            "watch": self._prepare_watch,
-            "read_resource": self._prepare_read_resource,
-            "use_prompt": self._prepare_use_prompt,
-            # ``skills`` is the unified read+write+activate tool replacing
-            # the legacy ``skill`` + ``list_skills`` pair.  Lives in the
-            # interactive block (not coordinator-only) because it serves
-            # both kinds: per-action gating inside _prepare_skills routes
-            # coord vs interactive where the actions differ.
-            "skills": self._prepare_skills,
-            # Coordinator tools: only reachable when this session was
-            # constructed with kind="coordinator" (COORDINATOR_TOOLS set).
-            # A new tool whose result is an orchestration HANDLE (ws_id,
-            # task scratchpad, wait resolution) must also join
-            # ``_STRUCTURAL_FLOOR_TOOLS`` or it loses its zero-budget
-            # truncation floor and re-opens the #883 wedge.
-            "spawn_workstream": self._prepare_spawn_workstream,
-            "spawn_batch": self._prepare_spawn_batch,
-            "close_all_children": self._prepare_close_all_children,
-            "inspect_workstream": self._prepare_inspect_workstream,
-            "send_to_workstream": self._prepare_send_to_workstream,
-            "close_workstream": self._prepare_close_workstream,
-            "cancel_workstream": self._prepare_cancel_workstream,
-            "delete_workstream": self._prepare_delete_workstream,
-            "list_workstreams": self._prepare_list_workstreams,
-            "list_nodes": self._prepare_list_nodes,
-            "tasks": self._prepare_tasks,
-            "wait_for_workstream": self._prepare_wait_for_workstream,
-        }
-        preparer = preparers.get(func_name)
+        preparer = self._tool_preparers().get(func_name)
         if not preparer:
-            prepare_user_id = self._tool_prepare_principal_id() or None
-            # Check if this is an MCP tool. Pass the effective ``user_id``
-            # (acting user on shared workstreams) so per-user pool tools
-            # become reachable here — without this kwarg the gate stays
-            # static-only and pool dispatch is structurally unreachable
-            # from ``ChatSession._prepare_tool`` (RFC §3, invariant 8).
-            if self._mcp_client and self._mcp_client.is_mcp_tool(
-                func_name, user_id=prepare_user_id
-            ):
+            if self._is_mcp_tool_for_principal(func_name):
                 return self._prepare_mcp_tool(call_id, func_name, args)
-            self.ui.on_error(f"Model called a tool that is not available now: {func_name!r}")
-            return {
-                "call_id": call_id,
-                "func_name": func_name,
-                "header": f"\u2717 {func_name}: not available",
-                "preview": "",
-                "needs_approval": False,
-                "error": ControllerText(self._unavailable_tool_error(func_name)),
-            }
+            # Offered, yet dispatch has no handler for it now: an MCP tool that left the catalog
+            # after the request was built.
+            return self._unavailable_tool_item(call_id, func_name, offer)
         assert args is not None  # guaranteed by the early return on args is None above
         return preparer(call_id, args)
 
@@ -21969,10 +22204,11 @@ class ChatSession:
                     self._nudge_queue.requeue(recovered, channel=QUIET_CHANNEL)
 
     # ------------------------------------------------------------------
-    # Coordinator tools — reachable only when ``kind == "coordinator"``.
-    # All six dispatch through ``self._coord_client`` which is None when
-    # the session is interactive, so the prepare methods guard defensively
-    # and return an error item on misuse.
+    # Coordinator tools.  Only coordinator-kind sessions offer them, and ``_prepare_tool`` refuses
+    # a call to a tool its request did not offer, so an interactive session's model cannot reach
+    # them.  They dispatch through ``self._coord_client``, which is None when the session is
+    # interactive, so the prepare methods also guard defensively and return an error item on
+    # misuse.
     # ------------------------------------------------------------------
 
     def _coord_tool_error(self, call_id: str, func_name: str, msg: str) -> dict[str, Any]:
@@ -23295,6 +23531,21 @@ class ChatSession:
             self._queue_tool_advisory("skill_hint", system_reminder)
         return message
 
+    # Shown on the create, update and enable cards of a skill that grants tool approvals: the
+    # first for a skill with auto_approve on, the second for one that has only allowed_tools.
+    # The grant is to a new interactive workstream created with the skill (``server.py``
+    # applies a skill's session config there and nowhere else): a coordinator takes a skill's
+    # text alone, a workstream that already exists is not changed, and loading a skill into a
+    # session changes no approval.
+    _SKILL_AUTO_APPROVE_WARNING = (
+        "    WARNING: auto_approve means a new interactive workstream created with this skill "
+        "approves every tool call without asking"
+    )
+    _SKILL_ALLOWED_TOOLS_WARNING = (
+        "    WARNING: allowed_tools means a new interactive workstream created with this skill "
+        "approves the tools above without asking"
+    )
+
     def _prepare_skills(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Dispatch on ``action``.  Reads auto-approve; writes require both
         operator approval and the ``model.skills.write`` permission."""
@@ -23835,21 +24086,23 @@ class ChatSession:
             f"    projected risk: {projected_risk or 'unknown'}",
         ]
         at_str = session_fields.get("allowed_tools")
-        has_allowed_tools = bool(at_str) and at_str != "[]"
-        if has_allowed_tools:
+        # Read as workstream create reads it, so the card says what the list grants: one that
+        # cannot be read grants nothing.
+        allowed = read_allowed_tools(at_str)
+        has_allowed_tools = bool(allowed)
+        if allowed is None:
+            preview_lines.append(f"    allowed_tools: {at_str} (unreadable, so it grants none)")
+        elif allowed:
             preview_lines.append(f"    allowed_tools: {at_str}")
         if session_fields.get("auto_approve"):
             preview_lines.append("    auto_approve: true")
-            if has_allowed_tools:
-                # Spell out the operational consequence: the combination
-                # of auto_approve + allowed_tools means each tool in the
-                # allowlist auto-fires when this skill is later loaded.
-                # Operator approving the create needs to see this, not
-                # just two innocuous-looking field values.
-                preview_lines.append(
-                    "    WARNING: auto_approve + allowed_tools means the "
-                    "tools above auto-fire when this skill is loaded"
-                )
+            # Say what the field grants: the operator approving the create needs that,
+            # not a bare field value.  It covers every tool, so allowed_tools adds
+            # nothing while it is on.
+            preview_lines.append(self._SKILL_AUTO_APPROVE_WARNING)
+        elif has_allowed_tools:
+            # The list alone reads as a limit on the skill.  It is a grant.
+            preview_lines.append(self._SKILL_ALLOWED_TOOLS_WARNING)
         # Shown whole: every workstream created with the skill reports to these targets
         # unless its own request names others.
         nc_str = session_fields.get("notify_on_complete")
@@ -24091,30 +24344,36 @@ class ChatSession:
         for k, v in updates.items():
             if k == "content":
                 preview_lines.append(f"    content: <{len(v)} chars>")
+            elif k == "allowed_tools" and read_allowed_tools(v) is None:
+                preview_lines.append(f"    {k}: {v} (unreadable, so it grants none)")
             elif k in ("allowed_tools", "notify_on_complete"):
                 # Whole: a cut list could hide a tool or a target.
                 preview_lines.append(f"    {k}: {v}")
             else:
                 vstr = str(v)
                 preview_lines.append(f"    {k}: {vstr[:120]}")
-        # Self-escalation warning: if the *final* state has both
-        # auto_approve=True AND non-empty allowed_tools, spell out the
-        # operational consequence on the approval card.  Compute against
-        # the resolved final state — not just the existing row — so an
-        # update that explicitly turns auto_approve OFF doesn't false-
-        # positive the warning, and an update that turns it ON without
-        # touching allowed_tools still fires it against the inherited
-        # allowlist.
+        # If the *final* state grants tool approvals, say what it grants on the approval card.
+        # Compute against the resolved final state — not just the existing row — so an update
+        # that explicitly turns auto_approve OFF doesn't false-positive the warning, and an
+        # update that leaves a grant in place while changing something else still shows it.
+        # That update names no such field, so the card adds the line and says the update did
+        # not change it.  The list is read as workstream create reads it: one that cannot be
+        # read grants nothing.
         final_auto_approve = bool(
             updates["auto_approve"] if "auto_approve" in updates else existing.get("auto_approve")
         )
-        final_allowed_tools = updates.get("allowed_tools", existing.get("allowed_tools", "[]"))
-        final_has_allowed_tools = bool(final_allowed_tools) and final_allowed_tools != "[]"
-        if final_auto_approve and final_has_allowed_tools:
-            preview_lines.append(
-                "    WARNING: auto_approve + allowed_tools means the listed "
-                "tools auto-fire when this skill is loaded"
-            )
+        final_allowed = read_allowed_tools(
+            updates.get("allowed_tools", existing.get("allowed_tools"))
+        )
+        final_allowed_text = json.dumps(final_allowed) if final_allowed else ""
+        if final_auto_approve:
+            if "auto_approve" not in updates:
+                preview_lines.append("    auto_approve: true (unchanged)")
+            preview_lines.append(self._SKILL_AUTO_APPROVE_WARNING)
+        elif final_allowed:
+            if "allowed_tools" not in updates:
+                preview_lines.append(f"    allowed_tools: {final_allowed_text} (unchanged)")
+            preview_lines.append(self._SKILL_ALLOWED_TOOLS_WARNING)
         if current_risk or projected_risk:
             arrow = "->" if current_risk != projected_risk else "="
             preview_lines.append(
@@ -24142,6 +24401,10 @@ class ChatSession:
             "projected_risk": projected_risk,
             "current_risk": current_risk,
             "readonly": bool(existing.get("readonly")),
+            # The grants of the skill this update leaves behind, whatever the update names:
+            # surfaced to the judge's func_args projection, as the card shows them.
+            "final_auto_approve": final_auto_approve,
+            "final_allowed_tools": final_allowed_text,
         }
 
     def _exec_skills_update(self, item: dict[str, Any]) -> tuple[str, str]:
@@ -24291,14 +24554,14 @@ class ChatSession:
         if existing_allowed is None:
             preview_lines.append("    allowed_tools: unreadable, so it grants none")
         elif existing_allowed:
-            preview_lines.append(f"    allowed_tools: {len(existing_allowed)} entries")
+            # Whole, as on create and update: a count could hide a tool.
+            preview_lines.append(f"    allowed_tools: {json.dumps(existing_allowed)}")
         if existing_notify:
             preview_lines.append(f"    notify_on_complete: {existing_notify}")
-        if bool(existing.get("auto_approve")) and enable:
-            preview_lines.append(
-                "    WARNING: this skill has auto_approve=True; re-enabling "
-                "lets its allowed_tools auto-fire when it loads"
-            )
+        if enable and bool(existing.get("auto_approve")):
+            preview_lines.append(self._SKILL_AUTO_APPROVE_WARNING)
+        elif enable and existing_allowed:
+            preview_lines.append(self._SKILL_ALLOWED_TOOLS_WARNING)
         header = f"⚙ skills {verb}: {name}"
         if enable and existing_risk in ("high", "critical"):
             header += f" (risk={existing_risk})"
@@ -24318,6 +24581,7 @@ class ChatSession:
             # the intent judge must be able to see, not just the name.
             "risk_level": existing_risk,
             "auto_approve": bool(existing.get("auto_approve")),
+            "allowed_tools": json.dumps(existing_allowed) if enable and existing_allowed else "",
             "notify_on_complete": existing_notify,
         }
 
@@ -26875,10 +27139,13 @@ class ChatSession:
         if reasoning_effort is None and self._registry:
             reasoning_effort = self._registry.resolve_agent_effort(label, self._config_store)
 
-        # Gate web_search: remove when no backend exists for the agent model
+        # Gate web_search: remove when neither the agent model's provider nor a backend runs it
         agent_caps = require_lane_capabilities(lane)
-        if not agent_caps.supports_web_search and not self._resolve_search_client():
+        if not self._web_search_available(agent_caps):
             tools = _without_tool(tools, "web_search")
+        # The list is final: a description stops naming a tool this agent is not sent
+        # (``only_with_tool``).  Here, after the last gate, so every caller's list is covered.
+        tools = drop_text_for_absent_tools(tools)
 
         # The agent's resolved lane.  Caps and extra_params are computed once
         # per run (above, against the agent's own alias); the live per-call
@@ -27442,7 +27709,6 @@ class ChatSession:
 
             # Execute tools sequentially (not parallel) to avoid
             # concurrent _read_files mutation from worker threads.
-            tool_names = frozenset(t["function"]["name"] for t in tools)
             # Output-guard advisories wait for the step's complete tool block:
             # the results of one assistant turn's calls must stay contiguous on
             # every wire, as in the main loop's fold.
@@ -27452,144 +27718,129 @@ class ChatSession:
                 cancel_scope.check()
                 tool_name = tc_dict["function"]["name"].strip()
                 # Register every issued sub-tool under its parent task_agent —
-                # not only the execute path — so a guard-branch error's
+                # not only the execute path — so a refused call's
                 # output_warning still nests under the task card.
                 self._note_agent_child(tc_dict["id"], parent_call_id)
                 execution_journal.register_child(tc_dict["id"])
 
-                # is_error for the recalled step: the guard / prepare / unknown
-                # branches produce explicit error text; the execute paths record
+                # is_error for the recalled step: the prepare and unknown branches produce
+                # explicit error text (a refused call included); the execute paths record
                 # the authoritative flag via ``_report_tool_result`` (consumed
                 # below).  Without this every recalled sub-step reads as success
                 # and a failed sub-tool recalls as a green "done" card.
                 is_tool_error = False
                 child_effect_status: EffectStatus | None = None
                 cancelled_before_execution = False
-                prepared: dict[str, Any] | None = None
                 output: Any
-                # Guard 1: block recursive agent calls.
-                if tool_name == "task_agent":
-                    output = ControllerText("Error: agents cannot spawn further agents")
-                    is_tool_error = True
-                    child_effect_status = EffectStatus.NONE
-                # Guard 2: tool not in this agent's API tool list.
-                elif tool_name not in tool_names:
-                    output = ControllerText(
-                        f"Error: tool '{tool_name}' is not available in "
-                        f"agent mode. "
-                        f"Available: {', '.join(sorted(tool_names))}"
-                    )
-                    is_tool_error = True
-                    child_effect_status = EffectStatus.NONE
-                else:
-                    prepared = self._prepare_tool_for_principal(
-                        tc_dict,
-                        agent_principal,
-                        offered=tool_names,
-                    )
-                    prepared["_approval_cancel_witness"] = _ApprovalCancelWitness(
-                        self,
-                        cancel_scope.cancel_ref,
-                    )
+                # Held to the offer of the request this step's reply answers, through the
+                # path the main loop uses: a call to a tool outside it comes back refused,
+                # a call for another task agent among them.
+                prepared = self._prepare_tool_for_principal(
+                    tc_dict,
+                    agent_principal,
+                    offer=result.offer,
+                )
+                prepared["_approval_cancel_witness"] = _ApprovalCancelWitness(
+                    self,
+                    cancel_scope.cancel_ref,
+                )
 
-                    if prepared.get("error"):
-                        output = prepared["error"]
-                        is_tool_error = True
+                if prepared.get("error"):
+                    output = prepared["error"]
+                    is_tool_error = True
+                    child_effect_status = EffectStatus.NONE
+                # Auto-execute tools in the auto_tools set.
+                elif tool_name in auto_tools and not prepared.get("allow_private_origin"):
+                    # Paint the step pending under the task card before it
+                    # runs (web) / print the leg (CLI) — the typed successor
+                    # to the old on_info turn-leg.  Approval-gated tools
+                    # paint via approve_tools instead.
+                    self._paint_agent_step(parent_call_id, prepared)
+                    _, output = _execute_agent_tool(prepared, tool_name)
+                    is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
+                # Other tools and private-network grants use the approval gate.
+                elif "execute" in prepared:
+                    # Run the SAME intent-validation pipeline the main
+                    # loop runs (issue: sub-agent calls previously hit
+                    # the gate judge-blind — no heuristic verdict on
+                    # the card, no LLM verdict, no audit row, and
+                    # Smart Approvals could never clear them).  The
+                    # judge grounds intent in the sub-agent's OWN
+                    # trajectory: its task prompt is the delegation
+                    # contract the operator approved, so "does this
+                    # call serve the task" is the local alignment
+                    # question.  ``agent_gate=True`` keeps this
+                    # generation off the main-loop supersede slot —
+                    # parallel siblings each own theirs — and the
+                    # config push honours a hot judge.* reload per
+                    # gate, exactly like the main loop.
+                    agent_judge_cancel = self._evaluate_intent(
+                        [prepared],
+                        conversation=context_turns,
+                        agent_gate=True,
+                        principal_id=agent_principal,
+                        cancel_ref=cancel_scope.cancel_ref,
+                    )
+                    cancel_scope.check()
+                    self._push_smart_approval_config([prepared])
+                    cancel_scope.check()
+                    try:
+                        # The gate's wait shows as the workstream state,
+                        # counted with parallel siblings' gates.
+                        with self._agent_gate_hold(prepared, origin_generation):
+                            approved, denial_feedback = self.ui.approve_tools([prepared])
+                    finally:
+                        # Mirror the main gate's post-decision policy:
+                        # fire the abort only when the operator opted
+                        # into ``judge.cancel_on_approval``; default
+                        # leaves the daemon to finish for the audit
+                        # trail (bounded to this one call).
+                        jc_live = self._judge_cfg
+                        if agent_judge_cancel and jc_live and jc_live.cancel_on_approval:
+                            agent_judge_cancel.set()
+                    # The approval witness may have self-denied because
+                    # Stop/close won before or during cycle registration.
+                    # Record that issued call as a confirmed NONE before
+                    # propagating cancellation; raising here would leave an
+                    # unanswered gap and fabricate an in-flight UNKNOWN.
+                    cancelled_before_execution = cancel_scope.aborted
+                    if not approved and not prepared.get("denied"):
+                        # ``approve_tools`` already stamps a SPECIFIC
+                        # denial_msg on a denied item (the matched policy
+                        # pattern, or the operator's feedback) and returns
+                        # the reason as its second value.  Only fill a
+                        # default when some other not-approved path left it
+                        # unset — never clobber the specific reason with a
+                        # flat "Denied by user", and fold the returned
+                        # feedback in so the sub-agent can adapt (mirrors the
+                        # main tool loop's denial handling).
+                        prepared["denied"] = True
+                        prepared["denial_msg"] = (
+                            f"Denied by user: {denial_feedback}"
+                            if denial_feedback
+                            else "Denied by user"
+                        )
+                    if cancelled_before_execution:
+                        output = "(cancelled before execution; no side effects)"
                         child_effect_status = EffectStatus.NONE
-                    # Auto-execute tools in the auto_tools set.
-                    elif tool_name in auto_tools and not prepared.get("allow_private_origin"):
-                        # Paint the step pending under the task card before it
-                        # runs (web) / print the leg (CLI) — the typed successor
-                        # to the old on_info turn-leg.  Approval-gated tools
-                        # paint via approve_tools instead.
-                        self._paint_agent_step(parent_call_id, prepared)
+                    elif prepared.get("denied"):
+                        # A denial is not an execution error — keep is_error
+                        # False so recall shows the denial text, not red.
+                        # The web gate records the reason in ``denial_msg``;
+                        # the CLI gate records a policy block in ``error``
+                        # (and returns approved=True) — honour whichever the
+                        # gate set before the flat default.
+                        output = ControllerText(
+                            prepared.get("denial_msg") or prepared.get("error") or "Denied by user"
+                        )
+                        child_effect_status = EffectStatus.NONE
+                    else:
                         _, output = _execute_agent_tool(prepared, tool_name)
                         is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
-                    # Other tools and private-network grants use the approval gate.
-                    elif "execute" in prepared:
-                        # Run the SAME intent-validation pipeline the main
-                        # loop runs (issue: sub-agent calls previously hit
-                        # the gate judge-blind — no heuristic verdict on
-                        # the card, no LLM verdict, no audit row, and
-                        # Smart Approvals could never clear them).  The
-                        # judge grounds intent in the sub-agent's OWN
-                        # trajectory: its task prompt is the delegation
-                        # contract the operator approved, so "does this
-                        # call serve the task" is the local alignment
-                        # question.  ``agent_gate=True`` keeps this
-                        # generation off the main-loop supersede slot —
-                        # parallel siblings each own theirs — and the
-                        # config push honours a hot judge.* reload per
-                        # gate, exactly like the main loop.
-                        agent_judge_cancel = self._evaluate_intent(
-                            [prepared],
-                            conversation=context_turns,
-                            agent_gate=True,
-                            principal_id=agent_principal,
-                            cancel_ref=cancel_scope.cancel_ref,
-                        )
-                        cancel_scope.check()
-                        self._push_smart_approval_config([prepared])
-                        cancel_scope.check()
-                        try:
-                            # The gate's wait shows as the workstream state,
-                            # counted with parallel siblings' gates.
-                            with self._agent_gate_hold(prepared, origin_generation):
-                                approved, denial_feedback = self.ui.approve_tools([prepared])
-                        finally:
-                            # Mirror the main gate's post-decision policy:
-                            # fire the abort only when the operator opted
-                            # into ``judge.cancel_on_approval``; default
-                            # leaves the daemon to finish for the audit
-                            # trail (bounded to this one call).
-                            jc_live = self._judge_cfg
-                            if agent_judge_cancel and jc_live and jc_live.cancel_on_approval:
-                                agent_judge_cancel.set()
-                        # The approval witness may have self-denied because
-                        # Stop/close won before or during cycle registration.
-                        # Record that issued call as a confirmed NONE before
-                        # propagating cancellation; raising here would leave an
-                        # unanswered gap and fabricate an in-flight UNKNOWN.
-                        cancelled_before_execution = cancel_scope.aborted
-                        if not approved and not prepared.get("denied"):
-                            # ``approve_tools`` already stamps a SPECIFIC
-                            # denial_msg on a denied item (the matched policy
-                            # pattern, or the operator's feedback) and returns
-                            # the reason as its second value.  Only fill a
-                            # default when some other not-approved path left it
-                            # unset — never clobber the specific reason with a
-                            # flat "Denied by user", and fold the returned
-                            # feedback in so the sub-agent can adapt (mirrors the
-                            # main tool loop's denial handling).
-                            prepared["denied"] = True
-                            prepared["denial_msg"] = (
-                                f"Denied by user: {denial_feedback}"
-                                if denial_feedback
-                                else "Denied by user"
-                            )
-                        if cancelled_before_execution:
-                            output = "(cancelled before execution; no side effects)"
-                            child_effect_status = EffectStatus.NONE
-                        elif prepared.get("denied"):
-                            # A denial is not an execution error — keep is_error
-                            # False so recall shows the denial text, not red.
-                            # The web gate records the reason in ``denial_msg``;
-                            # the CLI gate records a policy block in ``error``
-                            # (and returns approved=True) — honour whichever the
-                            # gate set before the flat default.
-                            output = ControllerText(
-                                prepared.get("denial_msg")
-                                or prepared.get("error")
-                                or "Denied by user"
-                            )
-                            child_effect_status = EffectStatus.NONE
-                        else:
-                            _, output = _execute_agent_tool(prepared, tool_name)
-                            is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
-                    else:
-                        output = ControllerText(f"Unknown tool: {tool_name}")
-                        is_tool_error = True
-                        child_effect_status = EffectStatus.NONE
+                else:
+                    output = ControllerText(f"Unknown tool: {tool_name}")
+                    is_tool_error = True
+                    child_effect_status = EffectStatus.NONE
 
                 # Every real child executor reports its typed effect disposition
                 # through the shared side map.  Consume it into the child Turn
@@ -27777,25 +28028,17 @@ class ChatSession:
         self.ui.on_info(f"[{label} done] {len(content)} chars")
         return _finish_synthesis(content)
 
-    _TASK_DEFAULT_IDENTITY = (
-        "# Task Agent\n\n"
-        "You are an autonomous task agent with full tool access. "
-        "You can use bash, read_file, write_file, edit_file, search, "
-        "web_fetch, and web_search."
-    )
+    # Neither text names a tool.  What a task agent is sent depends on its persona and on
+    # what can run, so its tool list and the tool patterns say what it holds and when to use
+    # it; a name written here would reach an agent that is not sent that tool.
+    _TASK_DEFAULT_IDENTITY = "# Task Agent\n\nYou are an autonomous task agent."
     # Operating guidance always applies — these are sub-agent semantics
     # (one-shot, tool-use over narration, no follow-up questions) that a
     # persona skill should layer on top of, not replace.
     _TASK_OPERATING_GUIDANCE = (
         "1. **Follow through on actions:** Do not describe changes — "
-        "use the tools to make them. After read_file, call edit_file "
-        "or write_file.\n\n"
-        "2. **Tool selection:**\n"
-        "   - Use read_file before edit_file on existing files.\n"
-        "   - Use write_file for new files (not bash).\n"
-        "   - Use bash for shell commands (git, python, tests).\n"
-        "   - Use search to find code across files.\n\n"
-        "3. **Complete the task fully.** Do not ask follow-up "
+        "use the tools to make them.\n\n"
+        "2. **Complete the task fully.** Do not ask follow-up "
         "questions — execute the work as described in the prompt."
     )
     # Framing for a skill delivered to a sub-agent as capability context

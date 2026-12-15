@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 from unittest.mock import MagicMock, patch
 
-from tests._session_helpers import make_session
+from tests._session_helpers import make_session, prepare_call
 from turnstone.core.metacognition import NUDGE_COMPACTION_RESUME
 from turnstone.core.session import COMPACTION_SOURCE
 
@@ -146,14 +146,15 @@ class TestRecallExecScope:
         storage = MagicMock()
         storage.search_history.side_effect = fake_search_history
         storage.get_compaction_checkpoint.return_value = checkpoint
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             {
                 "id": "c1",
                 "function": {
                     "name": "recall",
                     "arguments": json.dumps({"query": "x"}),
                 },
-            }
+            },
         )
         with patch("turnstone.core.session.get_storage", return_value=storage):
             _, output = session._exec_recall(item)

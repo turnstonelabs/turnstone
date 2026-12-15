@@ -19,7 +19,7 @@ Fan out across independent inputs → spawn_batch:
 Check on a child → inspect_workstream:
    inspect_workstream(ws_id='a1b2c3d4')
 
-Wait for spawned children to finish → wait_for_workstream (PREFER over busy-polling inspect_workstream):
+Wait for spawned children to finish → wait_for_workstream (PREFER over busy-polling each child):
    wait_for_workstream(ws_ids=['a1b2c3d4'], timeout=120)
    wait_for_workstream(ws_ids=['a1b2c3d4', 'e5f6g7h8', 'i9j0k1l2'], mode='all', timeout=300)
 
@@ -48,5 +48,5 @@ Plan and track work → tasks (your scratchpad; children don't see it):
    tasks(action='update', task_id='tsk_4f9a1c7e2b30', status='needs_user', note='which auth backend is canonical?')
    tasks(action='remove', task_id='tsk_4f9a1c7e2b30')
 
-Post a status update to a human channel at a narrative beat → notify (after close_all_children, on batch failure, on phase done):
+Post a status update to a human channel at a narrative beat → notify (after closing out the children, on batch failure, on phase done):
    notify(username='admin', message='fan-out of 5 children complete — synthesis attached')

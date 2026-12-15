@@ -18,6 +18,7 @@ import mcp.types as mcp_types
 import pytest
 
 from tests._proc_helpers import poll_until
+from tests._session_helpers import prepare_call
 from tests.conftest import _drain_background, _run_on_loop, _seed_static_state
 from turnstone.core.mcp_client import (
     _MAX_RESOURCES_PER_SERVER,
@@ -754,7 +755,7 @@ class TestSessionIntegration:
                 "arguments": '{"query": "hello"}',
             },
         }
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert prepared["func_name"] == "mcp__test__search"
         assert prepared["needs_approval"] is True
         assert "mcp:test/search" in prepared["header"]
@@ -766,7 +767,7 @@ class TestSessionIntegration:
             "id": "call_456",
             "function": {"name": "nonexistent", "arguments": "{}"},
         }
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert "error" in prepared
         assert "'nonexistent' is not available now" in prepared["error"]
         # Error lists the offered tools so the model can self-correct...
@@ -784,7 +785,7 @@ class TestSessionIntegration:
             "id": "call_strip",
             "function": {"name": "  bash\n", "arguments": '{"command": "echo hi"}'},
         }
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert prepared["func_name"] == "bash"
         assert "error" not in prepared
 
@@ -796,7 +797,7 @@ class TestSessionIntegration:
             "id": "call_bad",
             "function": {"name": "bash", "arguments": "{command: echo hi}"},
         }
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert "error" in prepared
         assert "JSON parse error" in prepared["error"]
         assert "command" in prepared["error"]  # hint about expected key
@@ -811,8 +812,8 @@ class TestSessionIntegration:
         # json.loads raises a plain ValueError for an integer past 4,300 digits; it used to escape.
         session = self._make_session(mcp_client=None)
         raw = '{"command": "ls", "timeout": 1' + "0" * 4300 + "}"
-        prepared = session._prepare_tool(
-            {"id": "call_big", "function": {"name": "bash", "arguments": raw}}
+        prepared = prepare_call(
+            session, {"id": "call_big", "function": {"name": "bash", "arguments": raw}}
         )
         assert "JSON parse error" in prepared["error"]
         session.ui.on_error.assert_called_once()
@@ -826,7 +827,7 @@ class TestSessionIntegration:
         seed = '{"command": "echo hi"}'
         too_deep_to_parse(monkeypatch, seed)
         tc = {"id": "call_deep", "function": {"name": "bash", "arguments": seed}}
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert "JSON parse error" in prepared["error"]
         assert "Please retry" in prepared["error"]
         session.ui.on_error.assert_called_once()
@@ -839,8 +840,8 @@ class TestSessionIntegration:
         session = self._make_session(mcp_client=None)
         depth = MAX_TOOL_ARGUMENT_DEPTH  # the object itself is one more level
         raw = '{"command": ' + "[" * depth + "]" * depth + "}"
-        prepared = session._prepare_tool(
-            {"id": "call_deep", "function": {"name": "bash", "arguments": raw}}
+        prepared = prepare_call(
+            session, {"id": "call_deep", "function": {"name": "bash", "arguments": raw}}
         )
         assert f"nested more than {MAX_TOOL_ARGUMENT_DEPTH} levels deep" in prepared["error"]
         session.ui.on_error.assert_called_once()
@@ -852,8 +853,8 @@ class TestSessionIntegration:
         session = self._make_session(mcp_client=None)
         depth = MAX_TOOL_ARGUMENT_DEPTH
         raw = '{"command": "echo top", "timeout": ' + "[" * depth + "]" * depth + "}"
-        prepared = session._prepare_tool(
-            {"id": "call_deep", "function": {"name": "bash", "arguments": raw}}
+        prepared = prepare_call(
+            session, {"id": "call_deep", "function": {"name": "bash", "arguments": raw}}
         )
         assert f"nested more than {MAX_TOOL_ARGUMENT_DEPTH} levels deep" in prepared["error"]
 
@@ -863,8 +864,8 @@ class TestSessionIntegration:
         session = self._make_session(mcp_client=None)
         depth = MAX_TOOL_ARGUMENT_DEPTH - 1
         raw = '{"command": "echo hi", "x": ' + "[" * depth + "]" * depth + "}"
-        prepared = session._prepare_tool(
-            {"id": "call_cap", "function": {"name": "bash", "arguments": raw}}
+        prepared = prepare_call(
+            session, {"id": "call_cap", "function": {"name": "bash", "arguments": raw}}
         )
         assert "nested more than" not in prepared.get("error", "")
 
@@ -1019,7 +1020,7 @@ class TestSessionIntegration:
             "id": "call_unknown",
             "function": {"name": "no_such_tool", "arguments": "{}"},
         }
-        prepared = session._prepare_tool(tc)
+        prepared = prepare_call(session, tc)
         assert "error" in prepared
         # Both entries are listed, and the pool one exists only in user-7's
         # view: the list is this user's merged catalog.

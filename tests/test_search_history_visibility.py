@@ -31,7 +31,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import make_session
+from tests._session_helpers import make_session, prepare_call
 from turnstone.core.auth import WorkstreamProjectVisibility
 
 NEEDLE = "zebrafinch"
@@ -174,14 +174,15 @@ class TestRecallScopePlumbing:
 
     @staticmethod
     def _prepare(session):
-        return session._prepare_tool(
+        return prepare_call(
+            session,
             {
                 "id": "c1",
                 "function": {
                     "name": "recall",
                     "arguments": json.dumps({"query": "x"}),
                 },
-            }
+            },
         )
 
     def test_prepare_pins_owner_without_acting_user(self):
@@ -209,6 +210,29 @@ class TestRecallScopePlumbing:
         with patch("turnstone.core.session.get_storage", return_value=storage):
             session._exec_recall(item)
         assert calls == ["owner"]
+
+    def test_a_coordinator_is_sent_recall_and_searches_as_its_user(self, tmp_db):
+        """Compaction points a coordinator at ``recall`` for what its carry truncated, so a
+        coordinator's requests send the tool. A call runs through the real loop with nobody
+        approving, and searches as the coordinator's own user, never tenant-wide."""
+        from tests._session_helpers import arm_session
+        from tests.test_tool_offer_dispatch import _answer, _call, _reply, _results, _sent, _session
+        from turnstone.core.storage import get_storage
+        from turnstone.core.workstream import WorkstreamKind
+
+        calls: list[str | None] = []
+        session = _session(WorkstreamKind.COORDINATOR, approve=False)
+        provider = arm_session(session, _reply(_call("recall", {"query": "x"})), _answer())
+
+        with (
+            patch.object(get_storage(), "search_history", side_effect=self._recorder(calls)),
+            patch.object(session, "_evaluate_intent", return_value=None),
+        ):
+            session.send("what did we decide earlier?")
+
+        assert "recall" in _sent(provider, 0)
+        assert calls == ["offer-user"]
+        assert _results(session)["call-recall"] == "No conversation history found for 'x'."
 
     def test_exec_refuses_unpinned_item(self):
         """Fail loudly rather than fall back to a tenant-wide search."""

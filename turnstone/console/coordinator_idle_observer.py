@@ -12,7 +12,8 @@ Two nudge types, in two different **classes**:
 
 * ``idle_children`` — LIVENESS.  The coord went idle with active
   interactive children; the wake exists so their results are collected
-  instead of abandoned.  Suggests ``wait_for_workstream``.
+  instead of abandoned.  Suggests ``wait_for_workstream`` to a session
+  that is sent that tool.
 * ``idle_tasks`` — ADVICE.  The coord went idle holding open
   (``pending`` / ``in_progress``) entries on its own ``tasks`` list.
   Suggests reconciling the list, with the operator-escalation branch
@@ -665,11 +666,12 @@ class CoordinatorIdleObserver:
         ``compaction_pending``) already bypasses the gate by
         construction.  Do not "unify" this with the advice path's gate.
 
-        The body suggests ``wait_for_workstream`` but the wake fires
-        even for a persona that hides that tool: the wake itself is the
-        point, and the body is a ROSTER — the child list is useful to a
-        model that cannot call the suggested tool (inspect or message
-        them, or simply carry on knowing work is in flight).  This
+        The body suggests ``wait_for_workstream`` only to a session that
+        is sent it, but the wake fires even for a persona that hides
+        that tool: the wake itself is the point, and the body is a
+        ROSTER — the child list is useful to a model that cannot call
+        the tool (inspect or message them, or simply carry on knowing
+        work is in flight).  This
         asymmetry with the advice path (which IS visibility-gated) is
         deliberate: the advice body's PRIMARY ask is typed bookkeeping
         through ``tasks(...)`` — the ``needs_user`` escalation above
@@ -701,7 +703,11 @@ class CoordinatorIdleObserver:
         if not active:
             return None
 
-        text = format_idle_children_nudge(active)
+        # The roster always goes; the suggested wait call goes only to a session that is
+        # sent the tool.
+        text = format_idle_children_nudge(
+            active, wait_offered=session._tool_is_available("wait_for_workstream")
+        )
 
         # Structured ``_source_meta`` for the FE idle-children card — the
         # same child list ``format_idle_children_nudge`` rendered into
@@ -1052,6 +1058,7 @@ class CoordinatorIdleObserver:
             open_counts,
             open_task_ids=open_task_ids,
             children=children,
+            wait_offered=session._tool_is_available("wait_for_workstream"),
         )
 
         # Bind identity by closure (never the live ``ws``).  The

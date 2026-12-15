@@ -42,6 +42,7 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 | `kind_variants`  | dict | Per-kind description / parameter-schema overlays so each session kind sees only the surface it can use (see `memory.json`). |
 | `cwd_note`       | str  | Sentence appended to the description at session build time with `{working_dir}` substituted — declare on tools whose semantics depend on the process working directory (see `bash.json`, `apply_cwd_context`). |
 | `workspace_note` | str  | Companion sentence naming the operator-configured workspace directory, `{workspace_dir}` substituted; dropped when no workspace is configured. |
+| `only_with_tool` | dict | Text in the description that is said only beside another tool: maps that tool's name to the exact text. A request whose tool list does not hold the named tool is sent the description without that text (see `bash.json`, `drop_text_for_absent_tools`). A test holds every other mention of one tool by another to a reviewed list. |
 
 ---
 
@@ -70,8 +71,32 @@ trajectory (phase 4).
 
 ### Phase 1: Prepare
 
-`_prepare_tool(tc)` is called for each tool call returned by the model.
+`_prepare_tool(tc, offer=...)` is called for each tool call returned by the
+model.
 
+- Refuses a call that names a tool the request did not offer, and a call to
+  a tool an operator revoked. The offer is the tool list of the request the
+  model was answering, recorded by the call that sent it
+  (`ModelTurnResult.offer`) and handed to dispatch by every loop: the main
+  loop, a task agent, and the eval harness. Dispatch has no list of its own
+  to fall back on: the offer is a required argument all the way down. A
+  refused call is not parsed, raises no approval, and runs nothing; its
+  refusal is its result.
+  The model reads that refusal as it would for a name no tool has ("Tool 'x'
+  is not available now. ..."), whatever kept the tool out, so it learns
+  nothing about tools it was not offered. The operator is shown an error
+  naming the call. The one exception is a tool that the request's own tool
+  search can load: the model is told to load it first, and the operator is
+  shown a notice saying so instead of an error.
+  The rule holds for a built-in tool the session's kind does not send, one a
+  persona hides, one left out for lack of a backend, an MCP tool that tool
+  search has not loaded, and a task agent's call for another task agent. A
+  revoked tool reads "revoked" where the request offered it or its tool
+  search could load it; a revoked name the request never offered is refused
+  like any other name it did not offer. The list is recorded as it is handed
+  to the provider:
+  a tool the provider runs in its own form (a hosted web search in place of
+  `web_search`) stays in the offer under its own name.
 - Parses the JSON arguments (with fallback for malformed JSON).
 - If JSON parsing fails entirely, uses `PRIMARY_KEY_MAP` to map a bare string
   to the correct parameter.
@@ -225,7 +250,7 @@ Execute a bash command and return stdout + stderr.
 | Parameter | Type   | Required | Description |
 |-----------|--------|----------|-------------|
 | `command` | string | yes      | The bash command to execute. |
-| `timeout` | integer | no      | Timeout in seconds (1-600). Omit to use the global `tools.timeout` setting (typically 120s). |
+| `timeout` | integer | no      | Timeout in seconds (1-600; the default is usually 120, from the `tools.timeout` setting). |
 | `stop_on_error` | boolean | no | Enable `set -e` so the script exits on the first command failure. Default false. |
 | `run_in_background` | boolean | no | Start the command as a detached background shell and return its shell id (e.g. `bash_1`) at once. Read its new output with `bash_output`, stop it with `kill_shell`; `timeout` does not apply. Default false. |
 
@@ -319,7 +344,7 @@ Search file contents for a regex pattern.
 | `query`   | string | yes      | Regex pattern (extended regex). |
 | `path`    | string | no       | File or directory to search in (default: current directory). |
 
-- **What it does**: Recursively searches for the pattern using `grep -rn`. Returns matching lines with file paths and line numbers.
+- **What it does**: Recursively searches for the pattern with ripgrep, or `grep -rn` where ripgrep is not installed, skipping dependency and build directories. Returns matching lines with file paths and line numbers.
 - **Auto-approve**: Yes.
 - **Agent availability**: `task_agent`.
 
@@ -461,6 +486,7 @@ Search the web using a text query.
   - **Anthropic**: Replaced at the API boundary with Anthropic's `web_search_20250305` server-side tool. Claude decides when to search; the API executes it and returns results with citations inline. No backend needed.
   - **OpenAI search models** (`gpt-5-search-api`): Replaced with `web_search_options` parameter. The model always searches and returns `url_citation` annotations.
   - **Local/vLLM models**: Falls back to a self-hosted [SearxNG](https://searxng.org) instance. Set `searxng_url` in `config.toml` `[tools]` or `$TURNSTONE_SEARXNG_URL` (the docker-compose stack bundles a `searxng` service and points at it by default). Operators with a custom MCP search server can instead set `web_search_backend = "mcp:server:tool"`.
+- **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, for the session and for task agents alike, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
 - **Auto-approve**: Yes (auto-approved for all tool dispatch paths).
 - **Agent availability**: `task_agent`.
 
@@ -553,7 +579,7 @@ Delegate general-purpose tasks to autonomous sub-agents.
 
 | Parameter  | Type   | Required | Description |
 |------------|--------|----------|-------------|
-| `children` | array  | yes      | Up to 10 child specs. Each spec mirrors spawn_workstream args. An empty `initial_message` creates an idle child that waits for send_to_workstream. |
+| `children` | array  | yes      | Up to 10 child specs. Each takes spawn_workstream's arguments except `project`. An empty `initial_message` creates an idle child that waits for send_to_workstream. |
 
 - **What it does**: Create up to 10 child workstreams in one call. The children
   are created concurrently, so their creation order can differ from the input
@@ -611,7 +637,7 @@ Delegate general-purpose tasks to autonomous sub-agents.
 
 ### task_agent
 
-Delegate a general-purpose task to an autonomous sub-agent.
+Delegate a general-purpose task to an autonomous sub-agent and get its final answer back.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
 chat-template channel names on some local models.
@@ -619,8 +645,8 @@ chat-template channel names on some local models.
 | Parameter | Type   | Required | Description |
 |-----------|--------|----------|-------------|
 | `prompt`  | string | yes      | Complete task description for the sub-agent. |
-| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. Use `skills(action='find', query='...')` to discover available names. An empty value is acceptable and yields a competent general-purpose task helper. |
-| `persona` | string | no       | Persona name setting the sub-agent's identity (base system prompt), resolved against interactive-kind personas. Omit for the default autonomous task-agent identity. |
+| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. |
+| `persona` | string | no       | Persona name: sets the sub-agent's identity (base system prompt) and limits it to that persona's tools. Omit for the default autonomous task-agent identity. |
 | `model`   | string | no       | Model alias to run this task agent on. Omit to use the current session model. (No alternative aliases configured in this session. |
 
 - **What it does**: Spawns a sub-agent that inherits the production
@@ -689,6 +715,7 @@ Search conversation history for past messages and tool results.
 - **What it does**: Searches conversation history across sessions using FTS5 full-text search. Returns matching messages, tool calls, and tool results with timestamps and workstream context.
 - **Auto-approve**: Yes.
 - **Agent availability**: Not available to task agents.
+- **Session kinds**: Interactive and coordinator sessions. On both, results are limited to what the acting user may see: workstreams in another user's private project are left out.
 
 ---
 
@@ -956,6 +983,15 @@ CLI flags override the config file:
 
 4. **Multi-turn persistence**: Expanded tools are never removed. This avoids
    confusing the model when it references a tool it discovered in an earlier turn.
+
+5. **Calling a deferred tool**: With client-side search a deferred tool is in no
+   request until a search has expanded it, so a call to one is refused (see
+   [Phase 1](#phase-1-prepare)) and the refusal tells the model to load it with
+   tool search first.
+   The expanded set is kept in the session's memory: after the session is
+   rebuilt (a restart, or a workstream reopened from storage) the model searches
+   again before it calls a tool it found earlier. With provider-run search the
+   deferred tools are in every request, so this does not arise.
 
 ### Agent exemption
 

@@ -341,6 +341,13 @@ class TestRequiredScope:
     def test_proxy_ws_title_needs_write(self):
         assert required_scope("POST", "/node/n1/v1/api/workstreams/abc123/title") == "write"
 
+    def test_watch_cancel_needs_write(self):
+        assert required_scope("POST", "/v1/api/watches/abc123/cancel") == "write"
+
+    @pytest.mark.parametrize("prefix", ["/node/n1/v1/api", "/node/n1/api"])
+    def test_proxy_watch_cancel_needs_write(self, prefix):
+        assert required_scope("POST", f"{prefix}/watches/abc123/cancel") == "write"
+
     def test_ws_get_is_still_read(self):
         """GET on workstream sub-resource is not elevated."""
         assert required_scope("GET", "/api/workstreams/abc123/delete") == "read"

@@ -131,6 +131,10 @@ class _FakeSession:
     def _persona_tool_visible(self, name: str) -> bool:
         return name not in self.hidden_tools
 
+    def _tool_is_available(self, name: str) -> bool:
+        """Mirrors ``ChatSession._tool_is_available`` for a catalog that holds every tool."""
+        return self._persona_tool_visible(name)
+
     def _nudges_enabled(self, nudge_type: str) -> bool:
         """Mirrors ``ChatSession._nudges_enabled``: the ``memory.nudges``
         config switch AND, for a type that names a tool in
@@ -1320,6 +1324,30 @@ class TestNudgesDisabledSwitch:
         mgr.fire_state(ws.id, WorkstreamState.IDLE)
 
         assert [t for t, _ in ws.session._nudge_queue.pending("wake")] == ["idle_children"]
+
+    @pytest.mark.parametrize("hidden", [False, True], ids=["sent", "not-sent"])
+    def test_both_bodies_suggest_the_wait_only_to_a_session_sent_the_tool(
+        self, coord_setup, hidden
+    ):
+        """The roster and the task reminder still go to a session that
+        is not sent ``wait_for_workstream``; neither hands it a call to
+        that tool, which would only be refused."""
+        mgr, storage, ws = coord_setup
+        _add_active_child(storage, ws_id="child-a", state="running")
+        _set_tasks(storage, _task("tsk_a", "in_progress"))
+        ws.session.messages = _assistant_turns("ok")
+        if hidden:
+            ws.session.hidden_tools.add("wait_for_workstream")
+
+        observer = CoordinatorIdleObserver(mgr, storage)
+        observer.start()
+        mgr.fire_state(ws.id, WorkstreamState.IDLE)
+
+        bodies = dict(ws.session._nudge_queue.pending("wake"))
+        assert set(bodies) == {"idle_children", "idle_tasks"}
+        for body in bodies.values():
+            assert "child-a" in body
+            assert ("wait_for_workstream" in body) is not hidden
 
 
 class TestIdleTasksMetadata:

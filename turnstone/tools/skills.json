@@ -1,6 +1,6 @@
 {
   "name": "skills",
-  "description": "Manage the skill catalog and load skills into the current session. Replaces the legacy `skill` + `list_skills` tools. Each action has its own approval policy: read actions (`find`, `get`) auto-approve; write actions (`create`, `update`, `enable`, `disable`) require approval AND the `model.skills.write` permission on the session user — default-ungranted, operators opt themselves in via the Roles tab.\n\nActions:\n- `find`: list skills filtered by `category`, `tag`, `risk_level`, `kind`, `enabled_only`, `limit`, with optional `query` for BM25 ranking over the filtered set. By default returns skills of every kind; pass `kind='interactive'` or `kind='coordinator'` to narrow the browse (`any`-tagged rows are included alongside the chosen narrowing). Returns a hint when filters yield 0 rows showing what an unfiltered query would have matched.\n- `get`: fetch a single skill by `name`, returning the fields `find` returns plus `content`, `scan_report` and `readonly`. Use to inspect before `update`.\n- `load` (requires approval): activate a skill by `name` on the current session — replaces the current skill. Works on both interactive and coordinator sessions and across all kinds (`kind` is authored audience metadata, not an enforcement gate). For assigning a skill to a *child* workstream instead of the current session, use `spawn_workstream(skill=...)`. The model cannot load or assign a skill that grants tool approvals (`auto_approve` or `allowed_tools`) or whose text scans as `high` or `critical` risk: the operator loads it with `/skill`.\n- `create` (requires approval + `model.skills.write`): create a new skill with `name`, `content`, `description`, plus optional `category`, `tags`, `kind`, and session-config fields. Storage authoritatively re-computes `risk_level` from the scanner — caller cannot lie.\n- `update` (requires approval + `model.skills.write`): patch an existing skill identified by `name`. Any subset of writeable fields. Approval card shows the projected risk-tier shift if `content` or `allowed_tools` changes.\n- `enable` / `disable` (requires approval + `model.skills.write`): flip the `enabled` flag on a skill identified by `name`. Disabled skills stay in storage; `find` lists them (with `enabled: false`) unless `enabled_only=true`, and `load` / `spawn_workstream(skill=...)` reject them.\n\nSoft-delete only — there is no `delete` action in this tool. Hard-delete remains admin-UI exclusive to avoid model-proposed mistakes against in-use skills.",
+  "description": "Find skills in the catalog, load one into the current session and, with permission, write skills.\n\nActions:\n- `find`: return every skill, or with `category`, `tag`, `risk_level`, `kind` or `enabled_only` only those that match; `query` ranks them and `limit` caps how many. Rows carry no skill text.\n- `get`: fetch a single skill by `name`, with its `content`, `scan_report` and `readonly` flag.\n- `load` (requires approval): activate a skill by `name` on the current session — replaces the current skill. A disabled skill cannot be loaded, and one that grants tool approvals (`auto_approve` or `allowed_tools`) or whose text scans as `high` or `critical` risk is loaded only by the user, with `/skill`.\n- `create`, `update`, `enable`, `disable` (require approval + the `model.skills.write` permission, which no one holds until an operator grants it): write the catalog. `create` takes `name`, `content`, `description`; `update` changes the fields you pass. There is no `delete` action.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -19,15 +19,15 @@
       },
       "name": {
         "type": "string",
-        "description": "Skill name. Required for `get`, `load`, `create`, `update`, `enable`, `disable`."
+        "description": "Skill name. Required for every action except `find`."
       },
       "arguments": {
         "type": "string",
-        "description": "For `load`: optional invocation arguments for SKILL.md `$ARGUMENTS` / `$N` / `$<name>` substitution in the skill body. Free-form string parsed with shell-style quoting via `shlex.split` — quotes are stripped, so `\"hello world\" second` yields $0=hello world, $1=second (no surrounding quotes in the substituted value). Skills declaring `arguments: [issue, branch]` in their frontmatter expose `$issue` and `$branch` bound by position. Omit or pass an empty string when the skill has no `$ARGUMENTS`/`$N`/`$<name>` placeholders; `${TURNSTONE_SESSION_ID}` / `${TURNSTONE_EFFORT}` env-var substitution (with `${CLAUDE_*}` accepted as a back-compat alias) still runs regardless."
+        "description": "For `load`: optional arguments for the skill's `$ARGUMENTS` / `$N` / `$<name>` placeholders, as one string split the way a shell splits a command line: `\"hello world\" second` yields $0=hello world, $1=second."
       },
       "query": {
         "type": "string",
-        "description": "For `find`: optional BM25 query over name + description + tags + category. Omit to return rows by filters alone."
+        "description": "For `find`: text to rank skills by, over name + description + tags + category."
       },
       "category": {
         "type": "string",
@@ -35,29 +35,29 @@
       },
       "tag": {
         "type": "string",
-        "description": "For `find`: filter by a single tag. The tag must appear in the skill's `tags` array."
+        "description": "For `find`: only skills that carry this tag."
       },
       "tags": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "For `create`/`update`: list of tag strings. Stored as a JSON array."
+        "description": "For `create`/`update`: the skill's tags, as strings."
       },
       "risk_level": {
         "type": "string",
         "enum": ["safe", "low", "medium", "high", "critical"],
-        "description": "For `find` (filter): filter by scanner-assigned tier. Note: risk_level is NEVER caller-controlled on writes — the storage layer recomputes it from the scanner on every create/update. The field shown here is read-only output of the scanner."
+        "description": "For `find`: only skills at this risk tier. The tier is computed from a skill's text and allowed_tools and cannot be set."
       },
       "enabled_only": {
         "type": "boolean",
-        "description": "For `find`: when true, return only enabled skills. Default false (include disabled rows so callers can see what's available to enable)."
+        "description": "For `find`: when true, return only enabled skills. Default false."
       },
       "limit": {
         "type": "integer",
-        "description": "For `find`: max rows to return (1-500; default 100, or 50 with a `query`). A query ranks up to 500 filtered skills before the limit applies. Truncation is signaled in the response."
+        "description": "For `find`: max rows to return (1-500; default 100, or 50 with a `query`)."
       },
       "content": {
         "type": "string",
-        "description": "For `create` (required) / `update` (optional): the skill's prompt body. Max 32768 chars. Storage runs the scanner against this content to assign `risk_level`."
+        "description": "For `create` (required) / `update` (optional): the skill's prompt body. Max 32768 chars."
       },
       "description": {
         "type": "string",
@@ -66,16 +66,16 @@
       "kind": {
         "type": "string",
         "enum": ["interactive", "coordinator", "any"],
-        "description": "Authored audience metadata — passive marker for sorting/grouping, not an enforcement boundary. For `create`/`update`: which session surface this skill was authored for (`interactive`, `coordinator`, or `any`); defaults to `any` on create. For `find`: optional discoverability filter — pass `interactive` or `coordinator` to narrow the browse (rows tagged `any` are included alongside the chosen narrowing); omit to return all kinds."
+        "description": "Who the skill was written for: `interactive`, `coordinator`, or `any` (the default on `create`). A label only: any session can load any skill. For `find`: pass `interactive` or `coordinator` to return only that kind plus `any`."
       },
       "auto_approve": {
         "type": "boolean",
-        "description": "For `create`/`update`: when this skill is loaded into a session, mark its session as auto-approving tools in `allowed_tools` without operator prompt. Operator-visible on the approval card; use sparingly."
+        "description": "For `create`/`update`: when true, a new interactive workstream created with this skill approves every tool call without asking. Use sparingly."
       },
       "allowed_tools": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "For `create`/`update`: tools auto-approved when this skill is active. Empty / absent = no tools pre-approved (operator approves each call). Editing this field forces a scanner re-run that may shift `risk_level` — diff is shown on the approval card."
+        "description": "For `create`/`update`: tools a new interactive workstream created with this skill approves without asking. Empty / absent = none."
       },
       "notify_on_complete": {
         "type": "array",

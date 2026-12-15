@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -1014,16 +1015,33 @@ def test_dashboard_is_the_main_pane_body() -> None:
     """In the L-shell the dashboard is the Dashboard pane's body (#main) — the
     shell adopts #main — not a floating overlay.  It holds the launcher + the
     workstreams table and is not a modal."""
+    # Track the actual #main boundary as the launcher grows.
+    divs: list[str | None] = []
+    dashboard_ids: set[str] = set()
+    input_directions: dict[str, str | None] = {}
+
+    class Dashboard(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attributes = dict(attrs)
+            element_id = attributes.get("id")
+            if element_id and "main" in divs:
+                dashboard_ids.add(element_id)
+            if tag == "div":
+                divs.append(element_id)
+            if tag == "textarea" and element_id:
+                input_directions[element_id] = attributes.get("dir")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "div":
+                divs.pop()
+
     body = _INDEX_HTML.read_text(encoding="utf-8")
-    assert 'id="main"' in body, "the dashboard content lives in #main (the Dashboard pane body)."
-    start = body.index('id="main"')
-    # Window spans the launcher (composer + options) through the workstreams
-    # table — it grows as launcher options are added (e.g. the project picker),
-    # so the bound just needs to keep BOTH inside #main, not be tight.
-    chunk = body[start : start + 4500]
-    assert 'id="dashboard-input"' in chunk and 'id="dash-ws-table"' in chunk, (
+    Dashboard().feed(body)
+    assert {"dashboard-input", "dash-ws-table"} <= dashboard_ids, (
         "#main must hold the new-session launcher + the workstreams table."
     )
+    for field in ("dashboard-input", "new-ws-initial-message"):
+        assert input_directions[field] == "auto"
     assert 'class="dashboard-overlay"' not in body, "the fixed dashboard overlay is retired."
 
 
