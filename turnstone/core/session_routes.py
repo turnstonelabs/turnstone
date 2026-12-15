@@ -1738,6 +1738,24 @@ RetryAuditEmitter = Callable[
 ]
 
 
+def _dispatch_refused(mgr: SessionManager, ws_id: str, not_found_label: str) -> JSONResponse:
+    """Answer a refused worker dispatch: 409 while the workstream lives, else 404.
+
+    ``session_worker.send`` refuses for more reasons than a closed
+    workstream: a Stop that raced the claim capture, a soft close
+    preparing, structural tool debt pending after a force-cancel, or
+    a session swap. Those leave the workstream alive — answer 409
+    (transient, retryable) and reserve 404, with the caller's own
+    *not_found_label*, for a row that is actually gone.
+    """
+    if mgr.get(ws_id) is not None:
+        return JSONResponse(
+            {"error": "Workstream is temporarily busy — retry shortly."},
+            status_code=409,
+        )
+    return JSONResponse({"error": not_found_label}, status_code=404)
+
+
 @dataclass(frozen=True)
 class _DestructiveCommand:
     """The worker-slot channel a destructive command's body writes into.
@@ -1855,18 +1873,7 @@ async def _dispatch_destructive_command(
                 },
                 status_code=409,
             )
-        # ``session_worker.send`` refuses for more reasons than a closed
-        # workstream: a Stop that raced the claim capture, a soft close
-        # preparing, structural tool debt pending after a force-cancel, or
-        # a session swap. Those leave the workstream alive — answer 409
-        # (transient, retryable) and reserve 404 for a row that is
-        # actually gone.
-        if mgr.get(ws_id) is not None:
-            return JSONResponse(
-                {"error": "Workstream is temporarily busy — retry shortly."},
-                status_code=409,
-            )
-        return JSONResponse({"error": not_found_label}, status_code=404)
+        return _dispatch_refused(mgr, ws_id, not_found_label)
 
     await asyncio.to_thread(command.done.wait)
     if "error" in command.outcome:
@@ -2210,6 +2217,8 @@ async def run_slash_command(
     session: ChatSession,
     cmd: str,
     *,
+    mgr: SessionManager,
+    not_found_label: str,
     principal_id: str,
 ) -> JSONResponse:
     """Run one slash command on the workstream's worker slot and answer for it.
@@ -2247,8 +2256,10 @@ async def run_slash_command(
         ) -> JSONResponse | None:
             """Dispatch a command worker; return the refusal response or None.
 
-            One envelope for both command branches: the unknown-workstream
-            404 and the busy refusal differ only in the retry hint.  The
+            One envelope for both command branches: the dispatch-refusal
+            answer (:func:`_dispatch_refused` — 409 while the workstream
+            lives, 404 with *not_found_label* when it is gone) and the busy
+            refusal differ only in the retry hint.  The
             worker slot is claimed with ``worker_kind="command"`` — the
             /send route DEFERS (never queues) while that kind holds the
             slot, so the mid-turn interjection queue and its turn-shaped
@@ -2284,7 +2295,7 @@ async def run_slash_command(
                     status_code=503,
                 )
             if not dispatched:
-                return JSONResponse({"error": "Unknown workstream"}, status_code=404)
+                return _dispatch_refused(mgr, ws.id, not_found_label)
             if busy_hit:
                 # 409, not 200: the refusal is deliberate (mutual exclusion
                 # replaced the old inline mid-turn interleave) but it must
@@ -2530,6 +2541,8 @@ def make_command_handler(
             ui,
             session,
             cmd,
+            mgr=mgr,
+            not_found_label=cfg.not_found_label,
             principal_id=auth_user_id(request).strip(),
         )
 

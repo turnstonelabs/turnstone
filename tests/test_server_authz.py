@@ -1735,6 +1735,30 @@ class TestCompactCommandDispatch:
         assert ws.session.compacts == 0
         assert ws.session.commands == []
 
+    def test_closed_workstream_command_is_refused_not_unknown(self, app_client):
+        """A live-but-closed workstream refuses dispatch: the command route
+        must answer the retryable 409, not 404 "Unknown workstream" — the
+        caller would treat a live workstream as gone (#1500)."""
+        client, mgr = app_client
+        ws_id = self._create_ws(client)
+        ws = mgr.get(ws_id)
+        assert ws is not None
+        with ws._lock:
+            ws._closed = True  # the SessionManager.close tombstone shape
+        try:
+            resp = client.post(
+                "/v1/api/command",
+                json={"command": "/compact", "ws_id": ws_id},
+                headers=_auth("user-1"),
+            )
+        finally:
+            with ws._lock:
+                ws._closed = False
+        assert resp.status_code == 409
+        assert resp.json() == {"error": "Workstream is temporarily busy — retry shortly."}
+        assert ws.session.compacts == 0
+        assert ws.session.commands == []
+
     def test_foreign_retained_queue_refuses_fresh_send_before_worker_spawn(self, app_client):
         """A persistence-retained interjection keeps its original owner.
 
