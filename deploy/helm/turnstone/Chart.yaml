@@ -2,8 +2,8 @@ apiVersion: v2
 name: turnstone
 description: Multi-node AI orchestration platform with tool use, agent routing, and cluster simulation
 type: application
-version: 0.3.13
-appVersion: "1.9.4"
+version: 0.3.14
+appVersion: "1.9.5"
 # server.sidecars render as native sidecars, which need 1.29.
 kubeVersion: ">=1.29.0-0"
 
