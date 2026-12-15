@@ -339,3 +339,20 @@ def test_final_assistant_text_reads_last_turn_only() -> None:
     assert final_assistant_text([Turn.assistant("  the answer\n")]) == "the answer"
     assert final_assistant_text([Turn.user("q")]) == ""
     assert final_assistant_text([]) == ""
+
+
+def test_timestamp_maps_to_meta_extra() -> None:
+    t = turn_from_dict({"role": "user", "content": "x", "_timestamp": "2026-12-14T18:00:00"})
+    assert t.meta.extra.get("timestamp") == "2026-12-14T18:00:00"
+
+
+def test_timestamp_projects_to_dict() -> None:
+    t = Turn.user("x")
+    t.meta.extra["timestamp"] = "2026-12-14T18:00:00"
+    d = turn_to_dict(t)
+    assert d.get("_timestamp") == "2026-12-14T18:00:00"
+
+
+def test_timestamp_absent_when_unset() -> None:
+    t = Turn.user("x")
+    assert "_timestamp" not in turn_to_dict(t)

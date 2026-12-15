@@ -46,6 +46,7 @@ import {
   buildConvStatus,
   buildConvResult,
   buildConvApprovalPreview,
+  buildConvBatchTime,
   convResultExpandControl,
   buildPreviewChip,
   batchKicker,
@@ -814,6 +815,46 @@ function createCoordinatorPane(root, wsId, opts) {
   // HTML escaping and safe ws_id linkification
   // ------------------------------------------------------------------
 
+  // Render a <time> element for a message bubble.  Prefers the stored
+  // ISO timestamp (history replay); falls back to the local creation time
+  // (live bubbles).  Shows local wall-clock time; the raw ISO sits in the
+  // title attribute.  Mono 11px --ink-3 via the shared .msg-meta row.
+  function _msgTimeEl(ts) {
+    const t = (typeof ts === "string" && ts) ? ts : new Date().toISOString();
+    const meta = document.createElement("div");
+    meta.className = "msg-meta";
+    const time = document.createElement("time");
+    time.className = "msg-time";
+    time.dateTime = t;
+    time.title = t;
+    let label = t;
+    try {
+      // Stored stamps are UTC (%Y-%m-%dT%H:%M:%S); parse as UTC, render local.
+      const d = new Date(/[+-]\d{2}:?\d{2}$/.test(t) || t.endsWith("Z") ? t : t + "Z");
+      if (!isNaN(d.getTime())) {
+        const now = new Date();
+        const sameDay =
+          d.getFullYear() === now.getFullYear() &&
+          d.getMonth() === now.getMonth() &&
+          d.getDate() === now.getDate();
+        const timeStr = d.toLocaleTimeString([], { hour12: false });
+        if (sameDay) {
+          label = timeStr;
+        } else {
+          const dateStr = d.toLocaleDateString([], {
+            month: "short",
+            day: "numeric",
+            year: "numeric",
+          });
+          label = dateStr + " " + timeStr;
+        }
+      }
+    } catch (e) { /* keep raw */ }
+    time.textContent = label;
+    meta.appendChild(time);
+    return meta;
+  }
+
   function esc(s) {
     // shared/utils.js exposes the lowercase-h name; check that first.
     if (typeof escapeHtml === "function")
@@ -975,6 +1016,11 @@ function createCoordinatorPane(root, wsId, opts) {
     if (role === "user") body.dir = "auto";
     setSafeHtml(body, html);
     el.appendChild(body);
+    // Conversation bubbles (user / assistant / system) carry the stamp;
+    // reasoning / tool / error / info bubbles stay clean.
+    if (role === "user" || role === "assistant" || role === "system") {
+      el.insertBefore(_msgTimeEl(opts.timestamp), el.firstChild);
+    }
     // Every assistant bubble gets a persistent copy button at creation
     // (O(1) per message — appendMsg is the single chokepoint for assistant
     // bubbles).  Keyed on the literal role, not the variant fallback, so
@@ -1304,7 +1350,7 @@ function createCoordinatorPane(root, wsId, opts) {
   // ``output_guard`` / ``idle_children`` / ``idle_tasks`` carry structured
   // ``meta`` → cards; ``user_interjection`` → a "queued message" bubble;
   // everything else → the labeled operator bubble.
-  function renderSystemTurn(source, content, meta) {
+  function renderSystemTurn(source, content, meta, timestamp) {
     const m = meta && typeof meta === "object" ? meta : null;
     // /history projection of a persisted compaction marker — same result
     // card the live `compaction` end event paints (shared builder).
@@ -1323,6 +1369,7 @@ function createCoordinatorPane(root, wsId, opts) {
       return appendInterjection(m, content || "");
     return appendText("system", content || "", {
       label: operatorSourceLabel(source),
+      timestamp: timestamp,
     });
   }
 
@@ -1420,6 +1467,7 @@ function createCoordinatorPane(root, wsId, opts) {
           eventId: opts.eventId,
           sender: opts.sender,
           source: opts.source,
+          timestamp: opts.timestamp,
         }),
     });
   }
@@ -2399,6 +2447,7 @@ function createCoordinatorPane(root, wsId, opts) {
       kickerText,
       summaryText,
       tierText: _pickBatchTier(items),
+      timestamp: opts.timestamp,
     });
     // Approval-cycle identity — _resolveBatchAction posts it back so
     // the decision lands on exactly this round when several batches
@@ -2487,10 +2536,10 @@ function createCoordinatorPane(root, wsId, opts) {
   let currentReasoningBuf = "";
   const reasoningActivity = createReasoningActivity();
 
-  function appendContentToken(text) {
+  function appendContentToken(text, ts) {
     reasoningActivity.finish();
     if (!currentAssistantEl) {
-      currentAssistantEl = appendMsg("assistant", "", { label: "assistant" });
+      currentAssistantEl = appendMsg("assistant", "", { label: "assistant", timestamp: ts });
       currentAssistantBuf = "";
       // Mute the live region while tokens stream in so screen readers
       // don't re-announce the full buffer on every delta.  Restored on
@@ -2570,13 +2619,14 @@ function createCoordinatorPane(root, wsId, opts) {
   // directly, and inline action buttons drive _resolveBatchAction.
   // ------------------------------------------------------------------
 
-  function showApproval(items, judgePending, cycleId) {
+  function showApproval(items, judgePending, cycleId, timestamp) {
     const list = (items || []).filter(Boolean);
     if (list.length === 0) return;
     const batch = appendToolBatch(list, {
       pending: true,
       judgePending: !!judgePending,
       cycleId: cycleId || "",
+      timestamp: timestamp || null,
     });
     const firstPending = list.find((it) => it.needs_approval);
     if (batch && firstPending && firstPending.call_id) {
@@ -3198,7 +3248,7 @@ function createCoordinatorPane(root, wsId, opts) {
         reasoningActivity.hideWaiting();
         break;
       case "content":
-        appendContentToken(ev.text || "");
+        appendContentToken(ev.text || "", ev._timestamp || null);
         break;
       case "reasoning":
         appendReasoningToken(ev.text || "");
@@ -3294,7 +3344,12 @@ function createCoordinatorPane(root, wsId, opts) {
         // appendToolBatch is idempotent on call_ids — the console replays
         // every live cycle's card into every new SSE subscriber, so
         // reconnect won't double-render the construct.
-        showApproval(ev.items, !!ev.judge_pending, ev.cycle_id || "");
+        showApproval(
+          ev.items,
+          !!ev.judge_pending,
+          ev.cycle_id || "",
+          ev._timestamp || null,
+        );
         break;
       case "approval_resolved": {
         // Server-driven resolution.  Route to the batch whose rows
@@ -3609,6 +3664,7 @@ function createCoordinatorPane(root, wsId, opts) {
           announce: true,
           running: true,
           judgePending: true,
+          timestamp: ev._timestamp || null,
         });
         // Polite SR announcement (the messages log is flipped to
         // aria-live="off" during the streaming that precedes this, so the
@@ -3626,7 +3682,11 @@ function createCoordinatorPane(root, wsId, opts) {
         // — the tool starts executing the moment auto-approval lands,
         // and the batch should show the same RUNNING indicator the
         // replay path renders for an unresolved committed turn.
-        appendToolBatch(ev.items || [], { auto: true, running: true });
+        appendToolBatch(ev.items || [], {
+          auto: true,
+          running: true,
+          timestamp: ev._timestamp || null,
+        });
         break;
       // Child-workstream fan-out routed through the coordinator's own
       // SSE stream.  CoordinatorManager filters the cluster event bus
@@ -3883,11 +3943,18 @@ function createCoordinatorPane(root, wsId, opts) {
       const details = _liveApprovalDetails(cached.live);
       if (details.length) {
         details.forEach((detail) => {
-          const block = renderApprovalBlock(child, detail);
+          const block = renderApprovalBlock(
+            child,
+            detail,
+            cached.live._timestamp || null,
+          );
           if (block) row.appendChild(block);
         });
       } else {
-        const block = renderApprovalPlaceholder(child);
+        const block = renderApprovalPlaceholder(
+          child,
+          cached.live._timestamp || null,
+        );
         if (block) row.appendChild(block);
       }
     }
@@ -4019,7 +4086,7 @@ function createCoordinatorPane(root, wsId, opts) {
   // assertive ``announceApproval`` call in handleChildState fires
   // once on the rising edge so the operator hears the demand even
   // before the bulk fetch lands.
-  function renderApprovalPlaceholder(child) {
+  function renderApprovalPlaceholder(child, timestamp) {
     const block = document.createElement("div");
     block.className = "approval-block approval-block-loading";
     block.setAttribute("role", "region");
@@ -4038,6 +4105,7 @@ function createCoordinatorPane(root, wsId, opts) {
     pill.appendChild(spin);
     pill.appendChild(document.createTextNode(" loading…"));
     header.appendChild(pill);
+    if (timestamp) header.appendChild(buildConvBatchTime(timestamp));
     block.appendChild(header);
     return block;
   }
@@ -4052,7 +4120,7 @@ function createCoordinatorPane(root, wsId, opts) {
       : [];
   }
 
-  function renderApprovalBlock(child, detail) {
+  function renderApprovalBlock(child, detail, timestamp) {
     if (!detail || !Array.isArray(detail.items) || detail.items.length === 0) {
       return null;
     }
@@ -4171,6 +4239,11 @@ function createCoordinatorPane(root, wsId, opts) {
       tier.textContent = glyph + " " + tierLabel + model;
       header.appendChild(tier);
     }
+
+    // Stamp — the moment the child went into approval (the SSE event that
+    // drove this render).  Right-aligned, same date-aware label as the
+    // batch header.
+    if (timestamp) header.appendChild(buildConvBatchTime(timestamp));
 
     block.appendChild(header);
 
@@ -5067,6 +5140,9 @@ function createCoordinatorPane(root, wsId, opts) {
     const nextLive = Object.assign({}, cachedLive, {
       pending_approval: pendingApproval,
     });
+    // The stamp the approval block renders — the moment the child went
+    // into approval (the event that drove this render).
+    if (ev._timestamp) nextLive._timestamp = ev._timestamp;
     // Off-approval transition is the ONLY case here that
     // authoritatively writes a value the bulk fetch must not
     // resurrect (a stale bulk-fetch landing within
@@ -5843,14 +5919,16 @@ function createCoordinatorPane(root, wsId, opts) {
       const allResolved = outcomes.every((o) => o !== undefined);
       let renderedBatch = null;
       if (!allResolved) {
-        renderedBatch = appendToolBatch(items, { running: true });
+        renderedBatch = appendToolBatch(items, { running: true, timestamp: m.timestamp });
       } else if (outcomes.some((o) => o === "denied")) {
         renderedBatch = appendToolBatch(items, {
           resolved: { approved: false },
+          timestamp: m.timestamp,
         });
       } else {
         renderedBatch = appendToolBatch(items, {
           resolved: { approved: true },
+          timestamp: m.timestamp,
         });
       }
       const renderedRows = renderedBatch
@@ -5980,7 +6058,7 @@ function createCoordinatorPane(root, wsId, opts) {
         // surface_persisted_reasoning flag is true and the message round-tripped
         // a thinking lane.
         if (typeof m.reasoning === "string" && m.reasoning.length) {
-          const rEl = appendMsg("reasoning", "", { label: "reasoning" });
+          const rEl = appendMsg("reasoning", "", { label: "reasoning", timestamp: m.timestamp });
           const rBody = rEl && rEl.querySelector(".msg-body");
           if (rBody) rBody.textContent = m.reasoning;
         }
@@ -6000,7 +6078,7 @@ function createCoordinatorPane(root, wsId, opts) {
           // stream does.  appendText would only escape and dump the
           // raw text — markdown tables, code fences, math, and links
           // would all render as literal characters.
-          const el = appendMsg(role, "", { label: role });
+          const el = appendMsg(role, "", { label: role, timestamp: m.timestamp });
           const body = el.querySelector(".msg-body");
           if (body && typeof streamingRenderFinalize === "function") {
             try {
@@ -6049,6 +6127,7 @@ function createCoordinatorPane(root, wsId, opts) {
             eventId: m.event_id,
             sender: m.sender || "",
             source: m.source || "",
+            timestamp: m.timestamp,
           });
           if (m.event_id != null) renderedUserEventIds.add(String(m.event_id));
         } else if (role === "system") {
@@ -6057,7 +6136,7 @@ function createCoordinatorPane(root, wsId, opts) {
           // idle-children / idle-tasks) or the operator bubble, reading ``m.meta`` from the
           // ``/history`` projection so replay matches the live render exactly.
           if (!content) return;
-          renderSystemTurn(m.source || "", content, m.meta);
+          renderSystemTurn(m.source || "", content, m.meta, m.timestamp);
           if (m.event_id != null)
             renderedSystemEventIds.add(String(m.event_id));
         } else {

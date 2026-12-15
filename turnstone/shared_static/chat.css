@@ -1337,6 +1337,22 @@
   font-size: 11px;
   color: var(--ink-3);
 }
+/* Per-message timestamp — <time> inside the .msg-meta row. The stored
+   ISO sits in the title attribute; the visible label is the local
+   wall-clock time. */
+.msg-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Per-batch <time> element — the stamp inside a conv-batch header. */
+.conv-batch-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-left: auto;
+}
 
 /* Markdown body — renderer.js writes innerHTML here; trust boundary
    lives there, not in CSS. Keep styles tight so streamed content

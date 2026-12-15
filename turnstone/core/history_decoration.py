@@ -573,6 +573,12 @@ def project_history_messages(
         if isinstance(msg.get("_event_id"), int):
             entry["event_id"] = msg["_event_id"]
 
+        # Per-row timestamp (%Y-%m-%dT%H:%M:%S UTC) — the UI's <time> element.
+        # Side channel on the turn, projected here as the flat ``timestamp``
+        # the frontend renders; the OpenAI wire never sees it.
+        if isinstance(msg.get("_timestamp"), str) and msg["_timestamp"]:
+            entry["timestamp"] = msg["_timestamp"]
+
         # (3) ``_source`` side-channel → top-level ``source``.  On a user
         #     row it drives the ``.msg.user.system-nudge`` marker
         #     (wake-driven empty turns); on a first-class operator-context
