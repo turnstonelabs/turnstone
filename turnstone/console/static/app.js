@@ -79,6 +79,40 @@ window.onThemeChange = function (next) {
   }
 })();
 
+
+// Timestamps toggle — header button (onclick="toggleTimestamps()").
+// Fires from theme.js after the localStorage write; we update the button,
+// the <html> class, and persist the value to the server (admin settings
+// tab and other clients see it).
+window.onTimestampsChange = function (show) {
+  const btn = document.getElementById("timestamp-toggle");
+  if (btn) {
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+    btn.classList.toggle("header-btn-off", !show);
+    btn.title = show ? "Hide timestamps" : "Show timestamps";
+  }
+  document.documentElement.classList.toggle("timestamps-off", !show);
+  authFetch("/v1/api/admin/settings/interface.show_timestamps", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: show }),
+  }).catch(function () {});
+};
+// Transcript re-render hook fired by the admin settings tab — stamps are
+// CSS-toggled, so nothing else needs to happen.
+window.refreshAllPanes = function () {};
+// Set initial timestamp button state and <html> class from localStorage
+(function () {
+  const show = typeof window.__turnstoneShowTimestamps === "function" ? window.__turnstoneShowTimestamps() : true;
+  document.documentElement.classList.toggle("timestamps-off", !show);
+  const btn = document.getElementById("timestamp-toggle");
+  if (btn) {
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+    btn.classList.toggle("header-btn-off", !show);
+    btn.title = show ? "Hide timestamps" : "Show timestamps";
+  }
+})();
+
 // --- State ---
 let currentView = "home"; // "home" | "overview" | "filtered" | "admin"
 let currentFilter = { state: null, node: null, page: 1, per_page: 50 };

@@ -842,6 +842,9 @@ export function buildConvBatchDisclosure() {
 // stamp (today → local time; older → "Dec 10, 2026 09:30:00").  The stored
 // stamp is UTC (%Y-%m-%dT%H:%M:%S); parsed as UTC, rendered local.
 export function buildConvBatchTime(ts) {
+  if (typeof window.__turnstoneShowTimestamps === "function" && !window.__turnstoneShowTimestamps()) {
+    return null;
+  }
   const t = (typeof ts === "string" && ts) ? ts : new Date().toISOString();
   const time = document.createElement("time");
   time.className = "conv-batch-time";
@@ -907,7 +910,8 @@ export function buildConvBatchShell(opts) {
     head.appendChild(tier);
   }
   if (opts.timestamp) {
-    head.appendChild(buildConvBatchTime(opts.timestamp));
+    const stamp = buildConvBatchTime(opts.timestamp);
+    if (stamp) head.appendChild(stamp);
   }
   head.appendChild(buildConvBatchDisclosure());
   batch.appendChild(head);

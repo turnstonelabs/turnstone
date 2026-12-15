@@ -4474,6 +4474,23 @@ function _saveSettingValue(key) {
           );
         }
       }
+      // If this is a timestamps setting, apply it immediately.  Don't call
+      // onTimestampsChange — it would fire a redundant PUT since the
+      // settings save above already persisted the value.
+      if (key === "interface.show_timestamps") {
+        const show = value === true || value === "true";
+        localStorage.setItem(
+          "turnstone_interface.show_timestamps",
+          show ? "true" : "false",
+        );
+        document.documentElement.classList.toggle("timestamps-off", !show);
+        const tsBtn = document.getElementById("timestamp-toggle");
+        if (tsBtn) {
+          tsBtn.setAttribute("aria-pressed", show ? "true" : "false");
+          tsBtn.classList.toggle("header-btn-off", !show);
+          tsBtn.title = show ? "Hide timestamps" : "Show timestamps";
+        }
+      }
     })
     .catch(function (err) {
       if (saveBtn) {

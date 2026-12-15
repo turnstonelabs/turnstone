@@ -887,6 +887,15 @@ def _build_registry() -> dict[str, SettingDef]:
             choices=["dark", "light"],
             help="Controls the visual theme of the user interface.",
         ),
+        SettingDef(
+            "interface.show_timestamps",
+            "bool",
+            True,
+            "Show message timestamps",
+            "interface",
+            help="Renders the per-message and per-tool-batch timestamp in the "
+            "console UI (today shows the local time; older messages render the date too).",
+        ),
         # -- skills ---------------------------------------------------------
         SettingDef(
             "skills.discovery_url",
