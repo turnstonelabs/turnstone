@@ -888,7 +888,7 @@ def test_compact_presentation_live_replay_and_lifecycle_wiring() -> None:
 
     upgrade = _extract_braced(
         body,
-        "  showInlineToolBlock(items, autoApproved, judgePending, cycleId) {",
+        "  showInlineToolBlock(items, autoApproved, judgePending, cycleId, timestamp) {",
     )
     reset = upgrade.index("announced.replaceChildren()")
     assert reset < upgrade.index("delete announced.dataset.resultsSettled")

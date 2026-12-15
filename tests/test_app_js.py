@@ -2134,9 +2134,9 @@ def test_early_paint_tool_pending_wiring() -> None:
     body = _INTERACTIVE_JS.read_text(encoding="utf-8")
     # Dispatch routes the early event to the announce painter.
     assert 'case "tool_pending":' in body
-    assert "announceToolBlock(evt.items)" in body
+    assert "announceToolBlock(evt.items, evt._timestamp || null)" in body
     # The announce painter + the idempotent take-or-build helper exist.
-    assert "announceToolBlock(items) {" in body
+    assert "announceToolBlock(items, timestamp) {" in body
     assert "_takeAnnouncedBlock(items) {" in body
     # showInlineToolBlock reuses the announced shell rather than always
     # creating + appending a fresh block (the duplicate-card bug).

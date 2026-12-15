@@ -71,12 +71,13 @@ class TestSaveAndLoadMessages:
             meta=json.dumps({"watch_name": "ci", "command": "make test", "poll_count": 3}),
         )
         msgs = backend.load_messages("s1")
-        assert msgs[1] == {
-            "role": "system",
-            "content": "ci failed",
-            "_source": "watch_triggered",
-            "_source_meta": {"watch_name": "ci", "command": "make test", "poll_count": 3},
-        }
+        assert msgs[1]["role"] == "system"
+        assert msgs[1]["content"] == "ci failed"
+        assert msgs[1]["_source"] == "watch_triggered"
+        assert msgs[1]["_source_meta"] == {"watch_name": "ci", "command": "make test", "poll_count": 3}
+        # Per-row timestamp is now part of the message dict (internal side
+        # channel; sanitize_messages strips it from the wire/export).
+        assert msgs[1]["_timestamp"]
 
     def test_ordinary_row_has_null_meta(self, backend):
         # A non-operator row carries no meta — no ``_source_meta`` on reload.
