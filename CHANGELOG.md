@@ -10,6 +10,21 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-14]
+
+### Security
+
+- **The node's watch routes apply the workstream access check
+  (GHSA-qcq9-2fcg-g59p).** `GET /v1/api/watches` lists, and
+  `POST /v1/api/watches/{watch_id}/cancel` cancels, a watch only for a caller
+  who can reach its workstream, so a private project's watches follow the
+  same rule as its workstreams. The console's admin watch list follows it too,
+  so it no longer shows a private project's watches to an admin outside the
+  project, or a watch whose workstream was deleted. Through the console's node
+  proxy, a watch cancel now also needs `write` scope at the console, as it
+  already did at the node. Reported by
+  [@BrookeYangRui](https://github.com/BrookeYangRui).
+
 ## [2026-12-13]
 
 ### Changed

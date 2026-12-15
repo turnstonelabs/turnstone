@@ -2041,13 +2041,20 @@ accepted; other keys return `400`.
 ### `GET /v1/api/watches`
 
 List active watches on this server node. Optionally filter by workstream.
-Requires `write` scope.
+Requires `read` scope. A watch is listed only when the caller passes its
+workstream's access check, the one the workstream routes use: a workstream in a
+private project is reachable by its creator, the project's owner and members,
+and service callers. With `ws_id`, the route answers that check's error: `403`
+for a private project's workstream (also when its project can't be read), `404`
+for an unknown workstream, `503` when the workstream can't be read. Without
+`ws_id`, the list leaves out the watches whose workstream fails the check,
+including a watch whose workstream no longer exists.
 
 **Query parameters:**
 
 | Parameter | Type   | Required | Description                        |
 |-----------|--------|----------|------------------------------------|
-| `ws_id`   | string | no       | Filter to watches for this workstream. If omitted, returns all watches on the node. |
+| `ws_id`   | string | no       | Filter to watches for this workstream. If omitted, returns the node's watches whose workstream the caller can reach. |
 
 **Response:**
 
@@ -2079,7 +2086,10 @@ Requires `write` scope.
 ### `POST /v1/api/watches/{watch_id}/cancel`
 
 Cancel an active watch. Sets `active=0` and clears `next_poll`.
-Requires `write` scope. Verifies node ownership in multi-node deployments.
+Requires `write` scope. The caller must pass the watch's workstream access check,
+as for that workstream's own cancel route; otherwise the route answers that
+check's `403`, `404` (`Workstream not found`) or `503`. Verifies node ownership
+in multi-node deployments.
 
 **Path parameters:**
 

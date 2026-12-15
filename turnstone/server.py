@@ -3570,23 +3570,50 @@ def _require_ws_access(
 
 
 async def list_watches(request: Request) -> JSONResponse:
-    """GET /v1/api/watches — list active watches, optionally filtered by ws_id."""
+    """GET /v1/api/watches — list active watches, optionally filtered by ws_id.
+
+    A watch is listed only when its workstream passes :func:`_require_ws_access`, the check
+    the workstream routes use, so a private project's watches reach the same callers as its
+    workstreams. With ``ws_id`` the route answers that check's error; the node-wide list
+    leaves out the watches whose workstream fails it, including one whose row is gone.
+    Service callers see every watch, as the visibility rules allow.
+    """
+    from turnstone.core.auth import WorkstreamProjectVisibility
     from turnstone.core.storage._registry import get_storage
 
     storage = get_storage()
     if not storage:
         return JSONResponse({"watches": []})
+    mgr: SessionManager = request.app.state.workstreams
     ws_id = request.query_params.get("ws_id")
     if ws_id:
-        watches = storage.list_watches_for_ws(ws_id)
-    else:
-        node_id = getattr(request.app.state, "node_id", "")
-        watches = storage.list_watches_for_node(node_id) if node_id else []
-    return JSONResponse({"watches": watches})
+        _owner, err = await asyncio.to_thread(_require_ws_access, request, ws_id, mgr=mgr)
+        if err is not None:
+            return err
+        return JSONResponse({"watches": storage.list_watches_for_ws(ws_id)})
+    node_id = getattr(request.app.state, "node_id", "")
+    watches = storage.list_watches_for_node(node_id) if node_id else []
+    if WorkstreamProjectVisibility.for_request(request).bypass:
+        return JSONResponse({"watches": watches})
+
+    def _accessible() -> list[dict[str, Any]]:
+        allowed: dict[str, bool] = {}
+        for watch in watches:
+            if watch["ws_id"] not in allowed:
+                _owner, err = _require_ws_access(request, watch["ws_id"], mgr=mgr)
+                allowed[watch["ws_id"]] = err is None
+        return [watch for watch in watches if allowed[watch["ws_id"]]]
+
+    # Off the event loop: each workstream's check may read storage.
+    return JSONResponse({"watches": await asyncio.to_thread(_accessible)})
 
 
 async def cancel_watch(request: Request) -> JSONResponse:
-    """POST /v1/api/watches/{watch_id}/cancel — cancel an active watch."""
+    """POST /v1/api/watches/{watch_id}/cancel — cancel an active watch.
+
+    The watch's workstream must pass :func:`_require_ws_access`, as for the workstream's
+    own cancel route.
+    """
     from turnstone.core.storage._registry import get_storage
 
     watch_id = request.path_params["watch_id"]
@@ -3596,6 +3623,11 @@ async def cancel_watch(request: Request) -> JSONResponse:
     watch = storage.get_watch(watch_id)
     if not watch:
         return JSONResponse({"error": "Watch not found"}, status_code=404)
+    _owner, err = await asyncio.to_thread(
+        _require_ws_access, request, watch["ws_id"], mgr=request.app.state.workstreams
+    )
+    if err is not None:
+        return err
     # Verify node ownership in multi-node deployments
     node_id = getattr(request.app.state, "node_id", "")
     watch_node = watch.get("node_id", "")
