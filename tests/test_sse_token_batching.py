@@ -296,8 +296,11 @@ def test_inflight_cap_respected_and_stream_continues_past_cap(
 ) -> None:
     """The 512 KiB inflight cap applies to the batched append exactly as
     it did per-token: check-before-append (bounded overshoot), and the
-    live stream keeps flowing past the cap — the cap bounds the
-    snapshot, it is NOT a stop-streaming signal."""
+    live stream keeps flowing past the cap — the cap bounds the stored
+    inflight text, it is NOT a stop-streaming signal.  A snapshot recovers
+    the text past the cap from the ring buffer: its ``snap_seq`` covers
+    those token events too, and they were emitted before the listener
+    registered, so it never receives them live."""
     monkeypatch.setattr("turnstone.core.session_ui_base._MAX_TURN_CONTENT_CHARS", 6)
     ui = _make_ui()
     lq = ui._register_listener()
@@ -310,10 +313,11 @@ def test_inflight_cap_respected_and_stream_continues_past_cap(
     assert [ev["text"] for ev in live] == ["aaaa", "bbbb", "cccc"], (
         "live stream must continue past the inflight cap"
     )
-    _, snap = ui.register_listener_with_in_progress_snapshot()
-    assert snap["content"] == "aaaabbbb", (
-        "snapshot text is capped (check-before-append overshoot only)"
+    assert ui._ws_inflight_content == ["aaaa", "bbbb"], (
+        "the stored inflight text is capped (check-before-append overshoot only)"
     )
+    _, snap = ui.register_listener_with_in_progress_snapshot()
+    assert snap["content"] == "aaaabbbbcccc", "the snapshot recovers the text past the cap"
 
 
 def test_on_turn_start_discards_stale_pending(wide_window: None) -> None:

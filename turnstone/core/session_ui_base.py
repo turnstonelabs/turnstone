@@ -430,8 +430,10 @@ _EVENT_BUFFER_MAX = _resolve_event_buffer_max()
 #  - ``_ws_inflight_content`` / ``_ws_inflight_reasoning`` (per-turn,
 #    drained at :meth:`on_turn_start`) — the SSE refresh-resume
 #    snapshot a reconnecting client sees for the in-progress turn.
-# 512 KiB gives headroom for current commercial models; bump if a
-# single turn legitimately exceeds it.
+# 512 KiB gives headroom for current commercial models.  Past it the
+# buffers stop growing: the IDLE payload is cut there, and a refresh-
+# resume snapshot recovers the rest of the in-progress text from the
+# ``Last-Event-ID`` ring buffer (``SessionUIBase._overflow_texts_locked``).
 _MAX_TURN_CONTENT_CHARS = 512 * 1024
 
 
@@ -796,6 +798,11 @@ class SessionUIBase:
         self._ws_inflight_content_size: int = 0
         self._ws_inflight_reasoning: list[str] = []
         self._ws_inflight_reasoning_size: int = 0
+        # Event id of the first ``content`` / ``reasoning`` batch the two
+        # buffers above left out at ``_MAX_TURN_CONTENT_CHARS``, by kind; the
+        # snapshot recovers that text from the ring buffer
+        # (:meth:`_overflow_texts_locked`).  Cleared with the buffers.
+        self._ws_inflight_overflow_from: dict[str, int] = {}
         # Emit-time token-batch accumulator (see the module-level
         # ``_TOKEN_BATCH_*`` constants).  Holds not-yet-emitted
         # content/reasoning fragments; at most ONE kind pends at a time
@@ -1058,7 +1065,10 @@ class SessionUIBase:
         Cap semantics match the old per-token appends: check-before-
         append, so overshoot is bounded by one batch
         (``_TOKEN_BATCH_MAX_CHARS`` + one fragment) instead of one
-        token; the live stream continues past the cap either way.
+        token; the live stream continues past the cap either way.  The
+        first batch the inflight buffer leaves out marks its event id in
+        ``_ws_inflight_overflow_from``, so a snapshot can recover the text
+        past the cap from the ring buffer.
         """
         if not self._pending_tokens:
             return
@@ -1070,14 +1080,18 @@ class SessionUIBase:
             if self._ws_turn_content_size < _MAX_TURN_CONTENT_CHARS:
                 self._ws_turn_content.append(text)
                 self._ws_turn_content_size += len(text)
-            if self._ws_inflight_content_size < _MAX_TURN_CONTENT_CHARS:
+            stored = self._ws_inflight_content_size < _MAX_TURN_CONTENT_CHARS
+            if stored:
                 self._ws_inflight_content.append(text)
                 self._ws_inflight_content_size += len(text)
         else:
-            if self._ws_inflight_reasoning_size < _MAX_TURN_CONTENT_CHARS:
+            stored = self._ws_inflight_reasoning_size < _MAX_TURN_CONTENT_CHARS
+            if stored:
                 self._ws_inflight_reasoning.append(text)
                 self._ws_inflight_reasoning_size += len(text)
-        self._enqueue_direct({"type": kind, "text": text})
+        event_id = self._enqueue_direct({"type": kind, "text": text})
+        if not stored:
+            self._ws_inflight_overflow_from.setdefault(kind, event_id)
 
     def _flush_token_batch(self) -> None:
         """Flush the pending token batch from OUTSIDE ``_ws_lock``.
@@ -1515,6 +1529,39 @@ class SessionUIBase:
         with self._listeners_lock, contextlib.suppress(ValueError):
             self._listeners.remove(client_queue)
 
+    def _overflow_texts_locked(self) -> tuple[dict[str, list[str]], bool]:
+        """Text of the batches the inflight buffers left out at the cap, oldest first.
+
+        Caller holds ``_ws_lock`` and ``_listeners_lock``.  Only
+        :meth:`_flush_token_batch_locked` emits ``content`` / ``reasoning``
+        events, and :meth:`_reset_inflight_buffers_locked` clears the marks
+        with the buffers at every turn boundary, so every ring event of a
+        kind at or after that kind's mark is a batch the buffer left out.
+        Without them a snapshot stopped at the cap while its ``snap_seq``
+        claimed the later token events too; those had been emitted before
+        the new listener registered, so they reached neither the snapshot
+        nor its queue, and a client connecting late in a long response lost
+        the text in between.
+
+        Returns the texts by kind, and whether the ring still holds the
+        first marked event; once ``_EVENT_BUFFER_MAX`` events have followed
+        it, it is evicted and only the rest is left.
+        """
+        marks = self._ws_inflight_overflow_from
+        if not marks:
+            return {}, True
+        floor = min(marks.values())
+        texts: dict[str, list[str]] = {kind: [] for kind in marks}
+        for event_id, event in reversed(self._event_buffer):
+            if event_id < floor:
+                break
+            kind = event.get("type")
+            if kind in marks and event_id >= marks[kind]:
+                texts[kind].append(event["text"])
+        for parts in texts.values():
+            parts.reverse()
+        return texts, bool(self._event_buffer) and self._event_buffer[0][0] <= floor
+
     def register_listener_with_in_progress_snapshot(
         self, maxsize: int = _DEFAULT_LISTENER_QUEUE_MAX
     ) -> tuple[queue.Queue[dict[str, Any]], dict[str, Any]]:
@@ -1552,23 +1599,29 @@ class SessionUIBase:
         whether to yield the event at all (empty snapshots are common
         between turns and on freshly-opened workstreams).
 
-        Joins the captured fragments OUTSIDE the locks — bounded at
-        ``_MAX_TURN_CONTENT_CHARS`` but still O(n) over fragments, so
-        worth not blocking concurrent on-token writers for the
-        duration. The shallow ``list(...)`` copies under the lock mean
-        subsequent appends to the live buffers don't mutate our view.
+        Joins the captured fragments OUTSIDE the locks — O(n) over the
+        fragments (the stored buffers stop at ``_MAX_TURN_CONTENT_CHARS``;
+        text past the cap comes from the ring buffer), so worth not
+        blocking concurrent on-token writers for the duration. The shallow
+        ``list(...)`` copies under the lock mean subsequent appends to the
+        live buffers don't mutate our view.
         """
         client_queue: queue.Queue[dict[str, Any]] = _ListenerQueue(maxsize=maxsize)
         with self._ws_lock:
             captured_content = list(self._ws_inflight_content)
             captured_reasoning = list(self._ws_inflight_reasoning)
             with self._listeners_lock:
+                overflow, complete = self._overflow_texts_locked()
                 self._register_or_close_listener_locked(client_queue)
                 snap_seq = self._event_id
+        if not complete:
+            # The ring no longer holds all the in-progress text past the
+            # inflight cap, so this snapshot has a gap.
+            log.warning("sse.snapshot_overflow_evicted", ws_id=self.ws_id, snap_seq=snap_seq)
         agent_contexts, agent_compactions = self._snapshot_agent_transients()
         snapshot = {
-            "content": "".join(captured_content),
-            "reasoning": "".join(captured_reasoning),
+            "content": "".join(captured_content + overflow.get("content", [])),
+            "reasoning": "".join(captured_reasoning + overflow.get("reasoning", [])),
             "seq": snap_seq,
             "agent_contexts": agent_contexts,
             "agent_compactions": agent_compactions,
@@ -1687,21 +1740,24 @@ class SessionUIBase:
         # inner.  Both inflight buffers AND the buffer slice AND the
         # ``_event_id`` counter AND the listener registration captured
         # as one atomic against any concurrent ``_enqueue``.  The string
-        # joins for content/reasoning happen OUTSIDE the locks (bounded
-        # at ``_MAX_TURN_CONTENT_CHARS`` but O(n) over fragments — not
-        # worth blocking on-token writers for the duration).  See
+        # joins for content/reasoning happen OUTSIDE the locks (O(n) over
+        # fragments, text past the inflight cap included — not worth
+        # blocking on-token writers for the duration).  See
         # the per-fresh-path helper for the same rationale.
         with self._ws_lock:
             captured_content = list(self._ws_inflight_content)
             captured_reasoning = list(self._ws_inflight_reasoning)
             with self._listeners_lock:
+                # On the truncated path the client also gets replay_truncated
+                # and resyncs from history, so a gap here isn't logged.
+                overflow, _ = self._overflow_texts_locked()
                 buffered = list(self._event_buffer)
                 self._register_or_close_listener_locked(client_queue)
                 snap_seq = self._event_id
         agent_contexts, agent_compactions = self._snapshot_agent_transients()
         snapshot: dict[str, Any] = {
-            "content": "".join(captured_content),
-            "reasoning": "".join(captured_reasoning),
+            "content": "".join(captured_content + overflow.get("content", [])),
+            "reasoning": "".join(captured_reasoning + overflow.get("reasoning", [])),
             "seq": snap_seq,
             "agent_contexts": agent_contexts,
             "agent_compactions": agent_compactions,
@@ -4092,6 +4148,7 @@ class SessionUIBase:
         self._ws_inflight_content_size = 0
         self._ws_inflight_reasoning = []
         self._ws_inflight_reasoning_size = 0
+        self._ws_inflight_overflow_from = {}
 
     def on_turn_start(self) -> None:
         """Reset inflight buffers at the top of each ``send()`` iteration.
@@ -4196,9 +4253,9 @@ class SessionUIBase:
         where the (capped) inflight append + single-event enqueue
         happen.  The inflight cap is a buffer-size limit, NOT a "stop
         streaming" signal: batches past the cap skip the snapshot
-        buffers but still emit, so the live stream continues (a
-        refresh-after-cap renders the capped snapshot then live tokens
-        past it).
+        buffers but still emit, so the live stream continues, and a
+        refresh past the cap gets that text from the ring buffer
+        (:meth:`_overflow_texts_locked`) before the live tokens.
         """
         with self._ws_lock:
             self._buffer_token_locked("reasoning", text)

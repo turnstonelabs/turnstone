@@ -356,7 +356,8 @@ class SessionUI(Protocol):
 `on_turn_start` fires at the top of each iteration of the send-loop;
 `on_turn_committed` fires immediately after `messages.append(assistant_msg)`.
 `SessionUIBase` uses both to reset the per-turn inflight buffers
-(`_ws_inflight_content` / `_ws_inflight_reasoning` / `_ws_inflight_seq`)
+(`_ws_inflight_content` / `_ws_inflight_reasoning`, and the
+`_ws_inflight_overflow_from` marks for the text past their cap)
 that fuel the SSE refresh-resume `in_progress_snapshot` event — see
 the per-workstream events stream in
 [`docs/api-reference.md`](api-reference.md#get-v1apiworkstreamsws_idevents).

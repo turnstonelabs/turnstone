@@ -1619,11 +1619,11 @@ def test_inflight_seq_advances_on_every_emit_even_at_cap() -> None:
 
 
 def test_subscriber_after_cap_hit_receives_subsequent_tokens() -> None:
-    """Regression for Copilot's cap+seq finding: a subscriber that
+    """Regression for the cap+seq review finding: a subscriber that
     connects AFTER the inflight buffer is at cap must still receive
-    live tokens past the cap. Past-cap tokens are absent from
-    ``snap.content`` (the snapshot text was truncated at cap) but
-    the live stream past them must NOT be filter-dropped."""
+    live tokens past the cap, and its snapshot carries the tokens
+    streamed past the cap before it connected (recovered from the
+    ring buffer), so nothing between the cap and the connect is lost."""
     from turnstone.core.session_ui_base import _MAX_TURN_CONTENT_CHARS
 
     ui = _make_ui()
@@ -1636,6 +1636,8 @@ def test_subscriber_after_cap_hit_receives_subsequent_tokens() -> None:
 
     lq, snap = ui.register_listener_with_in_progress_snapshot()
     snap_seq = snap["seq"]
+    # The three chunks streamed past the cap before the connect are in the snapshot.
+    assert len(snap["content"]) == ui._ws_inflight_content_size + 3 * len(chunk)
 
     # Live token past cap.
     ui.on_content_token(chunk)

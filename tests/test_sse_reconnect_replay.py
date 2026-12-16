@@ -20,7 +20,9 @@ The browser-side guard for the ``onerror`` close pattern lives in
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
+import logging
 import queue
 import threading
 from types import SimpleNamespace as SimpleNS
@@ -29,6 +31,7 @@ from unittest.mock import MagicMock
 
 from starlette.requests import Request
 
+from tests._session_helpers import log_has_field
 from turnstone.core.session_routes import (
     SessionEndpointConfig,
     make_events_handler,
@@ -1913,3 +1916,108 @@ def test_healthy_closing_queue_drains_tail_before_close() -> None:
     assert "final answer" in blob, "healthy closing queue dropped its content tail"
     assert "stream_end" in blob, "healthy closing queue dropped stream_end"
     assert "stream_overflow" not in blob, "a healthy close must not emit an overflow frame"
+
+
+# ---------------------------------------------------------------------------
+# Snapshot past the inflight cap
+# ---------------------------------------------------------------------------
+
+
+def _stream_past_cap(ui: _ConcreteUI, monkeypatch: Any) -> tuple[str, str]:
+    """Stream reasoning, then content, past an 8 KiB inflight cap, one batch per fragment.
+
+    Returns the reasoning and content text streamed.  Every fragment is 1 KiB and labelled, so
+    a batch lost, reordered or repeated changes the text.
+    """
+    monkeypatch.setattr("turnstone.core.session_ui_base._TOKEN_BATCH_WINDOW_SECS", 0.0)
+    monkeypatch.setattr("turnstone.core.session_ui_base._MAX_TURN_CONTENT_CHARS", 8 * 1024)
+    reasoning = [f"r{i:03d}" + "r" * 1020 for i in range(20)]
+    content = [f"c{i:03d}" + "c" * 1020 for i in range(30)]
+    for part in reasoning:
+        ui.on_reasoning_token(part)
+    for part in content:
+        ui.on_content_token(part)
+    return "".join(reasoning), "".join(content)
+
+
+def test_snapshot_past_the_inflight_cap_carries_the_whole_response(monkeypatch: Any) -> None:
+    """A client connecting after the inflight cap gets the text past it too.
+
+    The inflight buffers stop at the cap, and the snapshot used to stop with them while its
+    ``snap_seq`` claimed the later token events too; those were emitted before the listener
+    registered, so the client got them neither in the snapshot nor live and lost the text
+    between the cap and its connect.
+    """
+    ui = _make_ui()
+    reasoning, content = _stream_past_cap(ui, monkeypatch)
+
+    listener, snap = ui.register_listener_with_in_progress_snapshot()
+
+    assert snap["reasoning"] == reasoning
+    assert snap["content"] == content
+    assert snap["seq"] == ui._event_id
+    # Later text arrives live, after the snapshot, and once.
+    ui.on_content_token("tail")
+    event = listener.get_nowait()
+    assert event["text"] == "tail"
+    assert event["_seq"] > snap["seq"]
+    assert listener.empty()
+
+
+def test_next_turn_snapshot_leaves_out_the_last_turns_overflow(monkeypatch: Any) -> None:
+    """The marks clear with the inflight buffers, so a turn's text never joins the next one's."""
+    ui = _make_ui()
+    _stream_past_cap(ui, monkeypatch)
+    ui.on_turn_committed()
+    ui.on_turn_start()
+    ui.on_content_token("next turn")
+
+    _, snap = ui.register_listener_with_in_progress_snapshot()
+
+    assert (snap["reasoning"], snap["content"]) == ("", "next turn")
+
+
+def test_truncated_replay_snapshot_carries_the_text_past_the_cap(monkeypatch: Any) -> None:
+    """The replay path's snapshot, its recovery floor when replay is truncated, recovers it too."""
+    ui = _make_ui()
+    reasoning, content = _stream_past_cap(ui, monkeypatch)
+
+    _, _, status, _, _, snap = ui.register_listener_with_replay(-1)
+
+    assert status == "truncated"
+    assert (snap["reasoning"], snap["content"]) == (reasoning, content)
+
+
+def test_snapshot_logs_a_gap_when_the_ring_evicted_text_past_the_cap(
+    monkeypatch: Any, caplog: Any
+) -> None:
+    """With the start of the overflow evicted, the snapshot carries what is left and says so."""
+    ui = _make_ui()
+    ui._event_buffer = collections.deque(maxlen=10)
+    reasoning, content = _stream_past_cap(ui, monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        _, snap = ui.register_listener_with_in_progress_snapshot()
+
+    # The stored 8 KiB of each, plus the last 10 batches, which the ring still holds.
+    assert snap["reasoning"] == reasoning[: 8 * 1024]
+    assert snap["content"] == content[: 8 * 1024] + content[-10 * 1024 :]
+    records = [r for r in caplog.records if "sse.snapshot_overflow_evicted" in r.getMessage()]
+    assert len(records) == 1
+    assert log_has_field(records[0], "snap_seq", snap["seq"])
+
+
+def test_handler_fresh_connect_snapshot_carries_the_text_past_the_cap(monkeypatch: Any) -> None:
+    """Through the events handler, a fresh connect's in_progress_snapshot event has all of it."""
+    ui = _make_ui()
+    reasoning, content = _stream_past_cap(ui, monkeypatch)
+
+    _, blob = _drain_handler_yields(ui, max_yields=10)
+
+    snapshots = [
+        json.loads(line.removeprefix("data: "))
+        for line in blob.splitlines()
+        if line.startswith("data: ") and '"in_progress_snapshot"' in line
+    ]
+    assert len(snapshots) == 1
+    assert (snapshots[0]["reasoning"], snapshots[0]["content"]) == (reasoning, content)
