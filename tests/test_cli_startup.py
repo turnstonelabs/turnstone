@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,10 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize("oauth_pool", [False, True], ids=["empty", "web-user-pool"])
 def test_cli_starts_with_fresh_database(
-    tmp_path: Path, sqlite_backend_factory: Callable[[str], SQLiteBackend], oauth_pool: bool
+    tmp_path: Path,
+    sqlite_migrated_template: Path,
+    sqlite_backend_factory: Callable[..., SQLiteBackend],
+    oauth_pool: bool,
 ) -> None:
     """A fresh CLI session must reach the prompt and shut down cleanly."""
     config_path = tmp_path / "config.toml"
@@ -28,7 +32,9 @@ def test_cli_starts_with_fresh_database(
 
     db_path = tmp_path / "turnstone.db"
     if oauth_pool:
-        storage = sqlite_backend_factory(str(db_path))
+        # A database a server already migrated: the CLI migrates it again at startup.
+        shutil.copyfile(sqlite_migrated_template, db_path)
+        storage = sqlite_backend_factory(str(db_path), create_tables=False)
         storage.create_mcp_server(
             server_id="web-oauth",
             name="web-oauth",
@@ -306,7 +312,10 @@ cli.main()
 
 @pytest.mark.parametrize("oauth_pool", [False, True], ids=["model-only", "web-user-pool"])
 def test_cli_model_auth_with_mcp_disabled_persona(
-    tmp_path: Path, sqlite_backend_factory: Callable[[str], SQLiteBackend], oauth_pool: bool
+    tmp_path: Path,
+    sqlite_migrated_template: Path,
+    sqlite_backend_factory: Callable[..., SQLiteBackend],
+    oauth_pool: bool,
 ) -> None:
     """Actual CLI startup mints independently of MCP and joins OAuth before crypto closes."""
     config_path = tmp_path / "config.toml"
@@ -326,7 +335,9 @@ obo_audience = "api://cli"
     config_path.chmod(0o600)
     db_path = tmp_path / "turnstone.db"
     if oauth_pool:
-        storage = sqlite_backend_factory(str(db_path))
+        # A database a server already migrated: the CLI migrates it again at startup.
+        shutil.copyfile(sqlite_migrated_template, db_path)
+        storage = sqlite_backend_factory(str(db_path), create_tables=False)
         storage.create_mcp_server(
             server_id="web-oauth",
             name="web-oauth",

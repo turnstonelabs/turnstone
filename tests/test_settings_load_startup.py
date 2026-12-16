@@ -4,6 +4,7 @@ A host that started anyway would run on every setting's registry default: the no
 prune on the default retention, a console skipping the TLS it has enabled. The entry-point cases
 run the real ``main()`` in a subprocess against a migrated SQLite database, with one storage read
 made to fail and the server itself stubbed out; the lifespan and env seeding cases run in process.
+One console case starts instead on a database whose migration fails (#1657).
 """
 
 from __future__ import annotations
@@ -230,6 +231,23 @@ def test_console_with_tls_enabled_exits_when_its_ca_cannot_load(
     assert result.returncode == 1, output
     assert "tls.init_failed" in output
     assert "database went away" in output
+    assert "SERVING" not in result.stdout
+
+
+def test_console_names_the_error_when_its_database_cannot_migrate(tmp_path: Path) -> None:
+    # It logged the failure at info, then asked for TURNSTONE_DB_PATH, which was set (#1657).
+    # Migration 002 creates users, which exists here.
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'turnstone.db'}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE users (user_id TEXT)"))
+    engine.dispose()
+
+    result = _run(tmp_path, "console")
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "table users already exists" in output
+    assert "Set TURNSTONE_DB_PATH or TURNSTONE_DB_URL" not in output
     assert "SERVING" not in result.stdout
 
 

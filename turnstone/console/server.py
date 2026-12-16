@@ -19419,18 +19419,11 @@ def main() -> None:
     jwt_secret = load_jwt_secret()
 
     # Initialize storage early — the collector needs it for service discovery.
-    auth_storage = None
     try:
         auth_storage = _get_console_storage(args)
     except Exception:
-        log.info("Console storage not available — admin API disabled, JWT-only auth")
-
-    if auth_storage is None:
-        log.error(
-            "Storage backend is required for the console (service discovery). "
-            "Set TURNSTONE_DB_PATH or TURNSTONE_DB_URL."
-        )
-        raise SystemExit(1)
+        log.exception("Console storage failed to initialize")
+        raise SystemExit(1) from None
 
     from turnstone.core.auth import JWT_AUD_SERVER, ServiceTokenManager
 

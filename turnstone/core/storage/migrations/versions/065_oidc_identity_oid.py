@@ -15,6 +15,8 @@ Revises: 064
 Create Date: 2026-07-04
 """
 
+from typing import Literal
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -24,8 +26,17 @@ branch_labels = None
 depends_on = None
 
 
+def _recreate() -> Literal["always", "auto"]:
+    """How the batch alters ``oidc_identities``: on SQLite, by rebuilding the table.
+
+    SQLite 3.54 and later refuse ALTER TABLE ADD or DROP COLUMN for a column named ``oid``, a
+    rowid alias, but accept one in CREATE TABLE (#1657). PostgreSQL alters the table in place.
+    """
+    return "always" if op.get_bind().dialect.name == "sqlite" else "auto"
+
+
 def upgrade() -> None:
-    with op.batch_alter_table("oidc_identities") as batch_op:
+    with op.batch_alter_table("oidc_identities", recreate=_recreate()) as batch_op:
         batch_op.add_column(sa.Column("oid", sa.Text, nullable=False, server_default=""))
         batch_op.add_column(sa.Column("tid", sa.Text, nullable=False, server_default=""))
     op.create_index("idx_oidc_identities_oid", "oidc_identities", ["oid"])
@@ -33,6 +44,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index("idx_oidc_identities_oid", table_name="oidc_identities")
-    with op.batch_alter_table("oidc_identities") as batch_op:
+    with op.batch_alter_table("oidc_identities", recreate=_recreate()) as batch_op:
         batch_op.drop_column("tid")
         batch_op.drop_column("oid")
