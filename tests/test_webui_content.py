@@ -243,22 +243,27 @@ class TestContentAccumulation:
         """Content exceeding the cap should stop accumulating."""
         # Constant lifted from turnstone.server to turnstone.core.session_ui_base
         # in the rich ws_state payload work so coord enforces the same ceiling.
-        from turnstone.core.session_ui_base import _MAX_TURN_CONTENT_CHARS
+        from turnstone.core.session_ui_base import _MAX_TURN_CONTENT_CHARS, _TOKEN_BATCH_MAX_CHARS
 
         ui = _make_ui()
         # Fill to capacity
         chunk = "x" * 1024
-        for _ in range(_MAX_TURN_CONTENT_CHARS // 1024 + 10):
+        for _ in range(2 * _MAX_TURN_CONTENT_CHARS // len(chunk)):
             ui.on_content_token(chunk)
 
-        assert ui._ws_turn_content_size <= _MAX_TURN_CONTENT_CHARS + 1024
+        # The cap is checked per flushed batch, so the batch that crosses it lands whole, and the
+        # split into batches depends on timing: _TOKEN_BATCH_WINDOW_SECS passing since the last
+        # flush adds one. Allow the one batch over the cap the batcher documents, not one fragment;
+        # feeding twice the cap keeps a missing cap far past that bound.
+        bound = _MAX_TURN_CONTENT_CHARS + _TOKEN_BATCH_MAX_CHARS + len(chunk)
+        assert ui._ws_turn_content_size <= bound
         ui._broadcast_state("idle")
 
         events = _drain_global()
         idle_events = [e for e in events if e.get("state") == "idle"]
         assert len(idle_events) == 1
         # Content should be capped, not contain everything
-        assert len(idle_events[0]["content"]) <= _MAX_TURN_CONTENT_CHARS + 1024
+        assert len(idle_events[0]["content"]) <= bound
 
 
 class TestPendingApprovalDetailNotPiggybacked:
