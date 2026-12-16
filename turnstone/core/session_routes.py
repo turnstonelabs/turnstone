@@ -3414,6 +3414,10 @@ def make_events_handler(cfg: SessionEndpointConfig) -> Handler:
                                 }
                             )
                         }
+                    # The text above can be larger than the inflight cap, and a
+                    # connection can stay open for hours; nothing below reads the
+                    # snapshot, so release it.
+                    in_progress_snap.clear()
                     # Surface the persisted ``last_error`` so a fresh
                     # connect to a workstream sitting in the error state
                     # shows WHY it failed (the ``error`` text bubble), not
