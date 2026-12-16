@@ -15,6 +15,10 @@ _MIGRATIONS_DIR = str(Path(__file__).parent / "migrations")
 def run_migrations(storage: Any, backend: str) -> None:
     """Run pending Alembic migrations.
 
+    A migration that fails raises on both backends, so no process runs against a partly
+    migrated database. On PostgreSQL an OSError or EOFError is only logged; a refused or
+    dropped connection arrives as SQLAlchemy's OperationalError, which is retried, then raised.
+
     For SQLite backends, also handles bootstrapping existing databases
     that were created before the migration system existed.
 
@@ -43,16 +47,14 @@ def run_migrations(storage: Any, backend: str) -> None:
         try:
             _run_with_pg_lock(engine, cfg)
         except (OSError, EOFError) as exc:
-            # Non-fatal for connection-class errors only (refused, reset,
-            # timeout).  DDL / migration errors still propagate.  The Docker
-            # entrypoint already runs migrations before the server starts, so
-            # this second attempt is a safety net for stampede scenarios.
+            # Only a raw OSError or EOFError is non-fatal here. A refused, reset or timed-out
+            # connection arrives as SQLAlchemy's OperationalError, which _run_with_pg_lock
+            # retries and then raises; DDL and migration errors propagate. The Docker
+            # entrypoint already runs migrations before the server starts, so this second
+            # attempt is a safety net for stampede scenarios.
             log.warning("PostgreSQL migration failed (non-fatal): %s", exc)
     else:
-        try:
-            command.upgrade(cfg, "head")
-        except Exception as exc:
-            log.warning("Migration failed (non-fatal for SQLite): %s", exc)
+        command.upgrade(cfg, "head")
 
 
 def _run_with_pg_lock(engine: Any, cfg: Any) -> None:

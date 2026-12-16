@@ -10,6 +10,37 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-15]
+
+### Changed
+
+- **A SQLite migration that fails stops the start, as on PostgreSQL (#1657).**
+  It was logged as a warning while the process ran on a partly migrated
+  database. Back up a SQLite database before upgrading: if an earlier release
+  logged "Migration failed (non-fatal for SQLite)", the database may now stop
+  the start. From this release on, starting a release on a database a later
+  release has migrated stops too ("Can't locate revision"). When processes
+  that share a SQLite database start at the same moment with migrations
+  pending, all but one can stop (for example "table ... already exists");
+  start them again.
+
+### Fixed
+
+- **Migration 065 runs on SQLite 3.54 and later (#1657).** SQLite 3.54 refuses
+  to add a column named `oid` with ALTER TABLE, so a database being created, or
+  upgraded from before 065, stopped at migration 064, and later commands failed
+  on missing columns. On SQLite, 065 now rebuilds `oidc_identities`; a database
+  left at 064 finishes migrating at its next start.
+- **`turnstone-console` and the `turnstone-admin` TLS commands say why storage
+  failed to open (#1657).** The console asked for `TURNSTONE_DB_PATH` or
+  `TURNSTONE_DB_URL` even when one was set, and the TLS commands said no
+  storage was configured; both now show the error.
+- **`turnstone-admin tls-issue`, `tls-ca-cert` and `tls-list` find the console
+  in the configured database (#1657).** Without `--console-url`, they ignored
+  `[database]` and `TURNSTONE_DB_*` and opened, or created, `.turnstone.db` in
+  the working directory. Like the other admin commands, the lookup now applies
+  pending migrations to that database.
+
 ## [1.9.5]
 
 > **Before upgrading:** the database advances from migration 088 to 090.

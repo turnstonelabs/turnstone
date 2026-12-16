@@ -112,6 +112,18 @@ class TestInitStorage:
         storage = init_storage("sqlite", path=path, run_migrations=True)
         assert storage.get_prompt_template("t")["scan_version"] == SCANNER_VERSION
 
+    def test_a_sqlite_migration_that_fails_stops_the_start(self, tmp_path):
+        # It was logged as a warning while the process ran on a partly migrated database
+        # (#1657), as PostgreSQL never allowed. Migration 002 creates users, which exists here.
+        path = tmp_path / "test.db"
+        engine = sa.create_engine(f"sqlite:///{path}")
+        with engine.begin() as conn:
+            conn.execute(sa.text("CREATE TABLE users (user_id TEXT)"))
+        engine.dispose()
+
+        with pytest.raises(sa.exc.OperationalError, match="table users already exists"):
+            init_storage("sqlite", path=str(path), run_migrations=True)
+
 
 class TestMigrateEntrypoint:
     """The Docker entrypoint runs it before the services start, in the same container."""

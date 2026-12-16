@@ -6,17 +6,16 @@ via ``_get_storage(args)``, so each test constructs an ``argparse.Namespace``
 whose DB attributes resolve to a tmp sqlite file, seeds that same file,
 then invokes the command.
 
-Seeding uses ``run_migrations=False`` (create_all builds the schema);
-``_cmd_export`` re-inits the same path with ``run_migrations=True`` (the
-admin default).  On SQLite the resulting "table already exists" Alembic
-error is swallowed as non-fatal, so the seeded rows survive — this mirrors
-the real CLI invocation path exactly.
+Each test seeds a copy of the session's migrated SQLite template, and ``_cmd_export`` re-inits
+the same path with ``run_migrations=True`` (the admin default), which finds it at head: the real
+CLI invocation path.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import zipfile
 from typing import TYPE_CHECKING
@@ -37,6 +36,14 @@ def _reset_storage_singleton() -> Iterator[None]:
     reset_storage()
     yield
     reset_storage()
+
+
+@pytest.fixture
+def db_path(tmp_path: Path, sqlite_migrated_template: Path) -> str:
+    """A migrated database, as the admin CLI finds one."""
+    path = tmp_path / "admin.db"
+    shutil.copyfile(sqlite_migrated_template, path)
+    return str(path)
 
 
 def _export_args(db_path: str, ws_id: str, *, children: bool, output: str) -> argparse.Namespace:
@@ -95,8 +102,7 @@ def _seed_coordinator(db_path: str, parent: str, children: list[str]) -> None:
         reset_storage()
 
 
-def test_export_interactive_to_file(tmp_path: Path) -> None:
-    db_path = str(tmp_path / "admin.db")
+def test_export_interactive_to_file(tmp_path: Path, db_path: str) -> None:
     seeded_roles = _seed_interactive(db_path, "ws_solo")
     out_file = tmp_path / "out.json"
 
@@ -109,8 +115,7 @@ def test_export_interactive_to_file(tmp_path: Path) -> None:
     assert actual_roles == seeded_roles
 
 
-def test_export_to_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    db_path = str(tmp_path / "admin.db")
+def test_export_to_stdout(db_path: str, capsys: pytest.CaptureFixture[str]) -> None:
     seeded_roles = _seed_interactive(db_path, "ws_solo")
 
     _cmd_export(_export_args(db_path, "ws_solo", children=False, output="-"))
@@ -123,8 +128,7 @@ def test_export_to_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert actual_roles == seeded_roles
 
 
-def test_export_children_zip_to_file(tmp_path: Path) -> None:
-    db_path = str(tmp_path / "admin.db")
+def test_export_children_zip_to_file(tmp_path: Path, db_path: str) -> None:
     _seed_coordinator(db_path, "ws_parent", ["ws_kid_a", "ws_kid_b"])
     out_file = tmp_path / "bundle.zip"
 
@@ -140,8 +144,7 @@ def test_export_children_zip_to_file(tmp_path: Path) -> None:
     assert names == expected_names
 
 
-def test_export_unknown_ws_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    db_path = str(tmp_path / "admin.db")
+def test_export_unknown_ws_exits_1(db_path: str, capsys: pytest.CaptureFixture[str]) -> None:
     # Seed an unrelated workstream so the DB/schema exist but the queried id does not.
     _seed_interactive(db_path, "ws_present")
 
@@ -156,9 +159,8 @@ def test_export_unknown_ws_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture
 
 
 def test_export_children_zip_to_stdout(
-    tmp_path: Path, capsysbinary: pytest.CaptureFixture[bytes]
+    db_path: str, capsysbinary: pytest.CaptureFixture[bytes]
 ) -> None:
-    db_path = str(tmp_path / "admin.db")
     _seed_coordinator(db_path, "ws_parent", ["ws_kid_a"])
 
     # Under pytest ``sys.stdout.isatty()`` is False, so the zip is written
@@ -171,11 +173,10 @@ def test_export_children_zip_to_stdout(
 
 
 def test_export_children_zip_to_tty_refused(
-    tmp_path: Path,
+    db_path: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    db_path = str(tmp_path / "admin.db")
     _seed_coordinator(db_path, "ws_parent", ["ws_kid_a"])
     # Force the "stdout is a terminal" branch: refuse to dump zip bytes.
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)

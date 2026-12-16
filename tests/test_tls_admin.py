@@ -573,6 +573,47 @@ def test_atomic_write_refuses_symlinked_output_directory(tmp_path):
     assert not (real_dir / "key.pem").exists()
 
 
+def test_cli_tls_commands_find_the_console_in_the_configured_database(monkeypatch, tmp_path):
+    """They opened .turnstone.db in the working directory, whatever was configured (#1657)."""
+    import argparse
+
+    from turnstone.admin import _discover_console_url
+
+    configured = tmp_path / "configured.db"
+    reset_storage()
+    init_storage("sqlite", path=str(configured)).register_service(
+        "console", "console", "http://console:8090"
+    )
+    reset_storage()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    url = _discover_console_url(argparse.Namespace(db_backend="sqlite", db_path=str(configured)))
+
+    assert url == "http://console:8090"
+    assert not (elsewhere / ".turnstone.db").exists()
+
+
+def test_cli_tls_commands_report_why_storage_could_not_open(monkeypatch, capsys):
+    """They said no storage was configured, whatever the error was (#1657)."""
+    import argparse
+
+    import turnstone.admin as admin
+
+    def broken(_args):
+        raise RuntimeError("table users already exists")
+
+    monkeypatch.setattr(admin, "_get_storage", broken)
+    with pytest.raises(SystemExit) as exc_info:
+        admin._discover_console_url(argparse.Namespace())
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "table users already exists" in err
+    assert "--console-url" in err
+
+
 # ── Config parsing ────────────────────────────────────────────────────────────
 
 

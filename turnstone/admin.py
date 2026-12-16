@@ -9,7 +9,10 @@ import argparse
 import os
 import sys
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from turnstone.core.storage import StorageBackend
 
 
 def _get_storage(args: argparse.Namespace) -> Any:
@@ -378,7 +381,7 @@ def _cmd_tls_issue(args: argparse.Namespace) -> None:
 
     console_url = args.console_url
     if not console_url:
-        console_url = _discover_console_url()
+        console_url = _discover_console_url(args)
 
     identifiers = normalize_certificate_identifiers([args.domain, *args.san])
     identifier_strings = [str(value) for value in identifiers]
@@ -424,7 +427,7 @@ def _cmd_tls_ca_cert(args: argparse.Namespace) -> None:
 
     console_url = args.console_url
     if not console_url:
-        console_url = _discover_console_url()
+        console_url = _discover_console_url(args)
 
     # Preserve an explicitly trusted HTTPS bootstrap endpoint. Plain HTTP is
     # still supported for direct trusted-network deployments and remains TOFU.
@@ -455,7 +458,7 @@ def _cmd_tls_list(args: argparse.Namespace) -> None:
 
     console_url = args.console_url
     if not console_url:
-        console_url = _discover_console_url()
+        console_url = _discover_console_url(args)
 
     url = f"{console_url}/v1/api/admin/tls/certs"
     headers = {}
@@ -585,18 +588,13 @@ def _cmd_export(args: argparse.Namespace) -> None:
         print(f"Wrote {len(result.data)} bytes to {args.output}", file=sys.stderr)
 
 
-def _discover_console_url() -> str:
-    """Discover console URL from the services table."""
-    from turnstone.core.storage import get_storage
-
+def _discover_console_url(args: argparse.Namespace) -> str:
+    """Find the console URL in the services table of the configured database."""
     try:
-        storage = get_storage()
-    except Exception:
-        print(
-            "No storage configured. Use --console-url or run from a "
-            "directory with a turnstone database.",
-            file=sys.stderr,
-        )
+        storage: StorageBackend = _get_storage(args)
+    except Exception as exc:
+        print(f"Could not open storage to find the console: {exc}", file=sys.stderr)
+        print("Pass --console-url to name the console instead.", file=sys.stderr)
         sys.exit(1)
     consoles = storage.list_services("console", max_age_seconds=3600)
     if not consoles:

@@ -1903,7 +1903,8 @@ ChatSession / SessionManager / HTTP lifecycle
 full-text search). Select via `[database]` in `config.toml`, CLI flags, or
 environment variables (`TURNSTONE_DB_BACKEND`, `TURNSTONE_DB_URL`).
 
-Schema migrations are managed by Alembic and run automatically on startup.
+Schema migrations are managed by Alembic and run automatically on startup;
+a migration that fails stops the start, on SQLite as on PostgreSQL.
 Existing SQLite databases created before the migration system are auto-stamped
 at the baseline revision.
 
