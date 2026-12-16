@@ -219,7 +219,7 @@ def get_searxng_url() -> str | None:
     global _searxng_url, _searxng_url_loaded
     if _searxng_url_loaded:
         return _searxng_url
-    cfg_url = load_config("tools").get("searxng_url", "").strip()
+    cfg_url: str = load_config("tools").get("searxng_url", "").strip()
     _searxng_url_loaded = True
     if cfg_url:
         _searxng_url = cfg_url
@@ -269,7 +269,7 @@ def get_workspace_dir() -> str | None:
     global _workspace_dir, _workspace_dir_loaded
     if _workspace_dir_loaded:
         return _workspace_dir
-    cfg_dir = load_config("tools").get("workspace_dir", "").strip()
+    cfg_dir: str = load_config("tools").get("workspace_dir", "").strip()
     _workspace_dir_loaded = True
     if cfg_dir:
         _workspace_dir = cfg_dir

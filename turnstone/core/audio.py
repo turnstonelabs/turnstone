@@ -38,7 +38,7 @@ from turnstone.core.providers._protocol import refuse_aborted_request
 from turnstone.core.server_compat import merge_server_compat
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 
     from turnstone.core.admission import AdmissionLease
     from turnstone.core.model_registry import ModelConfig
@@ -229,7 +229,7 @@ class _AdmittedStream:
     def __init__(
         self, stream: Any, lease: AdmissionLease | None, deadline: HTTPDeadline | None = None
     ) -> None:
-        self._stream = stream
+        self._stream: Iterable[Any] = stream
         self._lease = lease
         self._close_once = threading.Lock()
         self.deadline = deadline
