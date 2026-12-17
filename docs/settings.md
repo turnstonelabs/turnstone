@@ -663,6 +663,14 @@ reload.
 
 ### Model-definition reloads
 
+Creating, editing or deleting a model in the console refreshes the console
+and asks each registered node to reload its models and settings immediately.
+This works without a secret store. The change remains saved if a node fails
+to reload. Check the warning and use **Sync to Nodes** to retry once the
+node is available. The save response includes a `node_sync` summary listing
+`synced` and `failed` node IDs, or `unavailable` if the request timed out
+or the console could not obtain results.
+
 The Models tab has a separate live-reload contract from ordinary ConfigStore
 settings. Existing sessions remember the concrete registry generation that
 supplied their active alias and re-resolve that alias at the start of the next

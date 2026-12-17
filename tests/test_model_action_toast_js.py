@@ -78,6 +78,7 @@ def test_the_models_tab_delete_shows_a_refusals_own_text() -> None:
         extract_braced(source, signature)
         for signature in (
             "function _deleteModelDefinition(did) {",
+            "function _updateModelSyncMarker(body) {",
             "function _modelRefusal(r, fallback) {",
             "function _modelActionToast(baseMsg, body) {",
         )
@@ -117,3 +118,17 @@ console.log(JSON.stringify({{toasts, reloads}}));
         ],
         "reloads": 1,
     }
+
+
+def test_model_sync_toast_reports_partial_failure_alongside_registry_warning() -> None:
+    body = {
+        "registry_warning": "console skipped chat",
+        "node_sync": {"synced": ["a"], "failed": ["b"]},
+    }
+    toast = _toast("Model updated", body)
+    assert toast["type"] == "warn"
+    assert "console skipped chat" in toast["message"]
+    assert "b" in toast["message"] and "Sync to Nodes" in toast["message"]
+    assert _toast("Model deleted", {"node_sync": {"unavailable": True}})["type"] == "warn"
+    success = _toast("Model created", {"node_sync": {"synced": ["a"], "failed": []}})
+    assert "1 node" in success["message"] and "type" not in success
