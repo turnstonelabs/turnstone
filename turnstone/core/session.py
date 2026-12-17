@@ -2107,6 +2107,13 @@ _SEARCH_ALL_TRUNCATED_MSG: str = (
     "(all matches returned were malformed -- re-check your search query, "
     "if the issue persists there may be a problem with the search backend or the filesystem)"
 )
+# ripgrep prints these in place of match lines for a file it treats as
+# binary (a NUL byte): ``PATH: binary file matches (found "\0" byte ...)``
+# and ``PATH: WARNING: stopped searching binary file after match (found ...)``.
+# They have no line number, so they are kept as notices instead of records.
+_SEARCH_BINARY_NOTICE_RE = re.compile(
+    r"^.+: (?:binary file matches|WARNING: stopped searching binary file after match) \(found "
+)
 # Total search-output budget (chars). Chosen well under ``tool_truncation``
 # (typically 256 KB+) so the head+tail ``_truncate_output`` strategy never
 # kicks in for search results — that strategy silently drops middle files
@@ -2202,20 +2209,22 @@ def _build_search_args(pattern: str, path: str, backend: str) -> list[str]:
         args.extend(["-e", pattern, "--", path])
         return args
     # grep fallback
-    args = ["grep", "-rn", "-I", "-E", "-m", "100", "--color=never"]
+    args = ["grep", "-rn", "-H", "-I", "-E", "-m", "100", "--color=never"]
     for d in _SEARCH_EXCLUDE_DIRS:
         args.append(f"--exclude-dir={d}")
     args.extend(["--", pattern, path])
     return args
 
 
-def _parse_search_records(stdout: bytes) -> list[tuple[str, str, str]]:
+def _parse_search_records(stdout: bytes) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Parse ``path:lineno:content`` records from search backend stdout.
 
-    Drops malformed lines (need ≥2 colons, numeric line-number, non-empty
-    path). Decodes bytes leniently for display. Lines that exceed the
-    per-line cap *plus* a small margin for backend-supplied truncation
-    markers are re-truncated with ``_SEARCH_TRUNCATION_SUFFIX``; this is
+    Returns ``(records, notices)``. Drops malformed lines (need ≥2 colons,
+    numeric line-number, non-empty path), except ripgrep's binary-file
+    lines, which are returned as ``notices`` so the caller can report them.
+    Decodes bytes leniently for display. Lines that exceed the per-line
+    cap *plus* a small margin for backend-supplied truncation markers are
+    re-truncated with ``_SEARCH_TRUNCATION_SUFFIX``; this is
     the load-bearing defense for the grep fallback (rg already enforces
     ``--max-columns`` upstream).
     """
@@ -2226,17 +2235,18 @@ def _parse_search_records(stdout: bytes) -> list[tuple[str, str, str]]:
     # showing up in profiles.
     text = stdout.decode("utf-8", errors="replace")
     records: list[tuple[str, str, str]] = []
+    notices: list[str] = []
     for line in text.splitlines():
         path, sep1, rest = line.partition(":")
-        if not sep1 or not path:
-            continue
         lineno, sep2, content = rest.partition(":")
-        if not sep2 or not lineno.isdigit():
+        if not sep1 or not path or not sep2 or not lineno.isdigit():
+            if _SEARCH_BINARY_NOTICE_RE.match(line):
+                notices.append(line)
             continue
         if len(content) > cap + margin:
             content = content[:cap] + _SEARCH_TRUNCATION_SUFFIX
         records.append((path, lineno, content))
-    return records
+    return records, notices
 
 
 def _format_search_results(
@@ -26751,8 +26761,18 @@ class ChatSession:
                 self._report_tool_result(call_id, "search", msg, is_error=True)
                 return call_id, msg
 
-            records = _parse_search_records(stdout)
+            records, notices = _parse_search_records(stdout)
             original_len = len(stdout)
+            notice_text = ""
+            if notices:
+                notice_text = "Search notices:\n" + "\n".join(notices)
+
+            if not records and notices:
+                # Every match was in a file ripgrep treated as binary.
+                self._report_tool_result(
+                    call_id, "search", f"0 matches, {len(notices)} search notice(s)"
+                )
+                return call_id, notice_text
 
             if not records:
                 if capped:
@@ -26781,8 +26801,13 @@ class ChatSession:
                 records, capped, budget=self._formatter_budget(_SEARCH_OUTPUT_BUDGET)
             )
 
+            if notice_text:
+                output = f"{output}\n\n{notice_text}"
+
             match_count = len(records)
             desc = f"{match_count} matches"
+            if notices:
+                desc += f", {len(notices)} search notice(s)"
             if original_len > 500:
                 desc += f" ({original_len} bytes raw)"
             if capped:

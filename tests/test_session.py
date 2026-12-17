@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -13753,6 +13754,8 @@ class TestSearchBackendSelection:
         args = _build_search_args("foo", "/some/path", "grep")
         assert args[0] == "grep"
         assert "-rn" in args
+        # ``-H`` keeps the file name when ``path`` names a single file.
+        assert "-H" in args
         assert "-I" in args
         assert "-E" in args
         # Excludes for noisy build dirs
@@ -13763,6 +13766,49 @@ class TestSearchBackendSelection:
         sep = args.index("--")
         assert args[sep + 1] == "foo"
         assert args[sep + 2] == "/some/path"
+
+    @pytest.mark.skipif(shutil.which("grep") is None, reason="grep is not installed")
+    def test_grep_search_of_named_file_returns_match(self, tmp_path):
+        file_path = tmp_path / "one.txt"
+        file_path.write_text("alpha NEEDLE\n", encoding="utf-8")
+        session = _make_session()
+        with patch("turnstone.core.session._detect_search_backend", return_value="grep"):
+            _, output = session._exec_search(
+                {"call_id": "grep_named_file", "pattern": "NEEDLE", "path": str(file_path)}
+            )
+        assert f"{file_path}:1:alpha NEEDLE" in output
+
+    @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
+    def test_rg_binary_file_match_is_reported_as_notice(self, tmp_path):
+        file_path = tmp_path / "blob.bin"
+        file_path.write_bytes(b"ELF\x00\x00 NEEDLE\n")
+        session = _make_session()
+        with patch("turnstone.core.session._detect_search_backend", return_value="rg"):
+            _, output = session._exec_search(
+                {"call_id": "rg_binary_file", "pattern": "NEEDLE", "path": str(file_path)}
+            )
+        assert output.startswith("Search notices:")
+        assert f"{file_path}: binary file matches" in output
+
+    @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
+    def test_rg_stopped_binary_search_is_reported_as_notice(self, tmp_path):
+        file_path = tmp_path / "big.log"
+        file_path.write_bytes(b"NEEDLE first line\n" + b"filler line of text\n" * 8000 + b"\x00\n")
+        session = _make_session()
+        with patch("turnstone.core.session._detect_search_backend", return_value="rg"):
+            _, output = session._exec_search(
+                {"call_id": "rg_stopped_binary", "pattern": "NEEDLE", "path": str(tmp_path)}
+            )
+        assert f"{file_path}:1:NEEDLE first line" in output
+        assert "Search notices:" in output
+        assert f"{file_path}: WARNING: stopped searching binary file after match" in output
+
+    def test_match_line_quoting_a_notice_stays_a_match(self):
+        """A real match whose text looks like a binary-file notice is still a match."""
+        stdout = b'a.py:3:msg = "x: binary file matches (found NUL byte)"\n'
+        output = _run_exec_search(_make_session(), (stdout, 0, b"", False))
+        assert 'a.py:3:msg = "x: binary file matches (found NUL byte)"' in output
+        assert "Search notices:" not in output
 
 
 class TestSearchOutputBudget:
