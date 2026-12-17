@@ -461,20 +461,29 @@ class RecoveryServer:
         r.raise_for_status()
 
     def wait_turn(self, ws_id: str, *, timeout: float = 45.0) -> None:
-        """Block until the turn's worker thread finishes (the true
-        turn-complete barrier) and the ws is idle."""
+        """Block until the workstream's worker thread has started and finished (the true
+        turn-complete barrier). Returns at the deadline without raising when the workstream
+        has no worker by then."""
         deadline = time.monotonic() + timeout
         worker: threading.Thread | None = None
         while time.monotonic() < deadline:
             ws = self._manager.get(ws_id)
             worker = ws.worker_thread if ws is not None else None
             if worker is not None:
-                break
+                try:
+                    worker.join(timeout=max(0.5, deadline - time.monotonic()))
+                except RuntimeError:
+                    # Not started yet: a send claims the worker slot under the lock and starts
+                    # the thread after releasing it. send() returns after the start, but a turn
+                    # another client POSTs (the recovery page's own /send) can be seen in between.
+                    pass
+                else:
+                    if not worker.is_alive():
+                        return
+                    raise AssertionError(f"turn worker for {ws_id} did not finish in {timeout}s")
             time.sleep(0.02)
         if worker is not None:
-            worker.join(timeout=max(0.5, deadline - time.monotonic()))
-            if worker.is_alive():
-                raise AssertionError(f"turn worker for {ws_id} did not finish in {timeout}s")
+            raise AssertionError(f"turn worker for {ws_id} did not start in {timeout}s")
 
     def model_call_count(self, ws_id: str) -> int:
         """Return completed-or-started scripted SDK calls for a workstream."""
