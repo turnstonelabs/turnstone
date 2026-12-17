@@ -285,7 +285,7 @@ page's root, document.body, stays), where E7's is the detached pane element.
 
 Scenario A (storm): the page connects, POSTs ``/send`` on stream-open (so
 the listener is registered first), the node runs a 4-parallel-bash
-``seq 1 500`` storm plus a task_agent whose sub-tools are chatty bashes;
+``seq 1 500`` storm plus a task_agent whose sub-tools are small bashes;
 the page asserts the final DOM has the expected top-level tool rows, the
 task_agent card nests its sub-tool rows (NO child escaped to the top
 level), and a second one-turn task_agent leaves no empty finished card. Both
@@ -2358,16 +2358,25 @@ def _storm_scripts() -> tuple[Any, ...]:
         ],
         finish_reason="tool_calls",
     )
+    # This reply's tool round must leave the nested agent's context estimate between the
+    # compaction limits of the default 32,768-token window: above 26,214 (80%), so the
+    # "sub done" reply below winds down cooperatively, and at most 29,491 (90%). Past that
+    # the agent compacts before its next call, the summary takes the "sub done" script and
+    # every later script shifts one call. The estimate is the 27,000 reported here plus the
+    # tool results, converted at a chars-per-token ratio the estimator gets by dividing the
+    # request's characters by that 27,000, so a shorter system prompt or tool list makes
+    # each output character cost more. Keep the outputs small (a few hundred tokens); the
+    # paced loop runs about 10 s (20 x 0.5 s), so the reload lands while it runs.
     sub = dict(
         tool_calls=[
             {
                 "id": "s_a",
                 "name": "bash",
                 "arguments": json.dumps(
-                    {"command": (": a; for i in $(seq 1 200); do echo a-$i; sleep 0.05; done")}
+                    {"command": (": a; for i in $(seq 1 20); do echo a-$i; sleep 0.5; done")}
                 ),
             },
-            {"id": "s_b", "name": "bash", "arguments": json.dumps({"command": ": b; seq 1 200"})},
+            {"id": "s_b", "name": "bash", "arguments": json.dumps({"command": ": b; seq 1 20"})},
         ],
         finish_reason="tool_calls",
         prompt_tokens=27_000,
@@ -2384,7 +2393,7 @@ def _storm_scripts() -> tuple[Any, ...]:
         ],
         finish_reason="tool_calls",
     )
-    # Turn 1: the 4-bash storm; turn 2: a task_agent with 2 chatty sub-bashes;
+    # Turn 1: the 4-bash storm; turn 2: a task_agent with 2 small sub-bashes;
     # turn 3: a one-model-turn task_agent with no sub-tool rows.
     return (
         storm,
