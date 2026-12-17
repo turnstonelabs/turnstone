@@ -337,3 +337,19 @@ class TestProjectHistoryMessages:
         # Default matches awaiting_approval=False.
         default_pending = [entry.get("pending") for entry in project_history_messages(raw)]
         assert default_pending == [None, None, None, None, None]
+
+
+class TestTimestampProjection:
+    """``_timestamp`` side channel → flat ``timestamp`` on the /history entry
+    so the frontend renders a <time> element.  The OpenAI wire never sees it
+    (sanitize_messages strips ``_``-prefixed keys)."""
+
+    def test_timestamp_projects(self) -> None:
+        history = project_history_messages(
+            [{"role": "user", "content": "hello", "_timestamp": "2026-12-14T18:00:00"}]
+        )
+        assert history[0]["timestamp"] == "2026-12-14T18:00:00"
+
+    def test_timestamp_absent_when_unset(self) -> None:
+        history = project_history_messages([{"role": "user", "content": "hello"}])
+        assert "timestamp" not in history[0]

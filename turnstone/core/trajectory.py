@@ -468,6 +468,9 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
     native_tokens = native_tokens_from(msg.get("_native_tokens"))
     if native_tokens:
         meta.extra[NATIVE_TOKENS_META_KEY] = native_tokens
+    ts = msg.get("_timestamp")
+    if isinstance(ts, str) and ts:
+        meta.extra["timestamp"] = ts
 
     return Turn(
         role=role,
@@ -548,6 +551,9 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
         msg["_provenance"] = provenance.to_meta()
     if turn.native_tokens:
         msg["_native_tokens"] = turn.native_tokens
+    ts = turn.meta.extra.get("timestamp")
+    if isinstance(ts, str) and ts:
+        msg["_timestamp"] = ts
     return msg
 
 

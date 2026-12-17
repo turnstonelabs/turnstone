@@ -344,6 +344,11 @@ body {
   border-color: var(--accent-dim);
 }
 
+/* Timestamp toggle button in the off state — dimmed glyph. */
+.header-btn.header-btn-off {
+  opacity: 0.4;
+}
+
 /* ==========================================================================
    Dashboard table — shared between server and console
    ========================================================================== */
