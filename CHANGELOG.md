@@ -10,6 +10,16 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-16]
+
+### Fixed
+
+- **A client that connects during a long response gets all of it so far
+  (#1662).** Once one response passed 512 KiB of answer or reasoning text,
+  a page refresh, a reconnect or a pane opened mid-response got the text up
+  to 512 KiB and then only what streamed after it connected; the text in
+  between never arrived. The snapshot it receives now includes it.
+
 ## [2026-12-15]
 
 ### Changed
