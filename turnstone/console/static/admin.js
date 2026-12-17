@@ -6863,7 +6863,8 @@ function _providerCarriesAudio(provider) {
     provider === "openai" ||
     provider === "openai-compatible" ||
     provider === "google" ||
-    provider === "xai"
+    provider === "xai" ||
+    provider === "mistral"
   );
 }
 
@@ -9074,8 +9075,9 @@ function _modelCapsRefreshBaseline() {
     });
 }
 /* Provider-specific placeholder hints for base_url and model ID fields.
-   Keep URLs in sync with _PROVIDER_DEFAULT_URLS in console/server.py
-   and GOOGLE_DEFAULT_BASE_URL in core/providers/_google.py. */
+   Keep URLs in sync with _PROVIDER_DEFAULT_URLS in console/server.py,
+   GOOGLE_DEFAULT_BASE_URL in core/providers/_google.py, and
+   MISTRAL_DEFAULT_BASE_URL in core/providers/_mistral.py. */
 const _providerDefaults = {
   openai: {
     urlPlaceholder: "https://api.openai.com/v1",
@@ -9088,6 +9090,10 @@ const _providerDefaults = {
   google: {
     urlPlaceholder: "https://generativelanguage.googleapis.com/v1beta/openai/",
     modelPlaceholder: "gemini-",
+  },
+  mistral: {
+    urlPlaceholder: "https://api.mistral.ai/v1",
+    modelPlaceholder: "mistral-large-latest",
   },
   "openai-compatible": {
     urlPlaceholder: "e.g. https://your-provider.com/v1",

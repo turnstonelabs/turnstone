@@ -54,14 +54,15 @@ KNOB_VALUES: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhi
 # Providers that serve requests through OpenAIChatCompletionsProvider (or
 # a subclass) and therefore inherit BOTH channels: chat_template_kwargs
 # injection via _finalize_extra_body AND the flat reasoning_effort param
-# via apply_temperature_and_effort.  google belongs here because
-# GoogleProvider subclasses the chat provider — an operator override that
-# sets thinking_mode/effort_param on such a model changes real requests,
-# and the ladder must mirror that.  xai does NOT: XAIProvider subclasses
-# OpenAIResponsesProvider, whose surface ignores extra_body entirely, so
-# template overrides can never change an xai request and the ladder
-# projects xai through the flat channel only (fallthrough in _effective).
-_CHAT_LANES = frozenset({"openai-compatible", "google"})
+# via apply_temperature_and_effort.  google and mistral belong here because
+# GoogleProvider/MistralProvider subclass the chat provider — an operator
+# override that sets thinking_mode/effort_param on such a model changes real
+# requests, and the ladder must mirror that.  xai does NOT: XAIProvider
+# subclasses OpenAIResponsesProvider, whose surface ignores extra_body
+# entirely, so template overrides can never change an xai request and the
+# ladder projects xai through the flat channel only (fallthrough in
+# _effective).
+_CHAT_LANES = frozenset({"openai-compatible", "google", "mistral"})
 
 
 def effort_ladder(
