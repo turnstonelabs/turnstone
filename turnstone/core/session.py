@@ -254,6 +254,7 @@ from turnstone.core.settings_registry import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     DEFAULT_AUTO_COMPACT_PCT,
     TOOL_TRUNCATION_MAX_CHARS,
+    validate_main_max_turns,
 )
 from turnstone.core.skill_field_validation import SKILL_RUNTIME_CONFIG_FIELDS, read_allowed_tools
 from turnstone.core.skill_parser import MAX_SKILL_DESCRIPTION_LEN
@@ -3210,6 +3211,7 @@ class ChatSession:
         compact_max_tokens: int = 32768,
         auto_compact_pct: float = DEFAULT_AUTO_COMPACT_PCT,
         agent_max_turns: int = -1,
+        main_max_turns: int = -1,
         tool_truncation: int = 0,
         mcp_client: MCPClientManager | None = None,
         model_token_client: ModelTokenClient | None = None,
@@ -3381,6 +3383,7 @@ class ChatSession:
         # past the advisory the send loop forces a compaction.
         self._compaction_advised = False
         self.agent_max_turns = agent_max_turns
+        self._main_max_turns = validate_main_max_turns(main_max_turns)
         self._chars_per_token = 4.0  # calibrated from API usage
         # The provider a request from this session replays native lanes to: the
         # active lane's provider, refreshed at every calibration activation.  A
@@ -13141,6 +13144,14 @@ class ChatSession:
             ):
                 raise GenerationCancelled()
 
+    @property
+    def main_max_turns(self) -> int:
+        return self._main_max_turns
+
+    @main_max_turns.setter
+    def main_max_turns(self, value: int) -> None:
+        self._main_max_turns = validate_main_max_turns(value)
+
     def send(
         self,
         user_input: str,
@@ -13175,6 +13186,7 @@ class ChatSession:
         two sends carrying the same token remain two distinct conversation
         rows and are distinguished by their monotonic event ids.
         """
+        main_turn_limit = validate_main_max_turns(self.main_max_turns)
         worker_claim = current_worker_claim(self)
         requested_principal = (acting_user_id or "").strip()
         if worker_claim is not None and worker_claim.principal_id:
@@ -13282,8 +13294,42 @@ class ChatSession:
             # legitimate compaction on the NEXT send.  Dying with the call
             # frame is the reset.
             zero_budget_compact_attempts = 0
+            main_tool_turns = 0
             while True:
                 self._check_cancelled(my_generation)
+                if main_turn_limit > 0 and main_tool_turns >= main_turn_limit:
+                    queued_flush = self._prepare_queued_flush(
+                        origin_generation=my_generation,
+                    )
+                    flushed_out: list[bool] = []
+
+                    def _drain_or_idle_at_main_cap(
+                        durable: list[Callable[[], None]],
+                        out: list[bool] = flushed_out,
+                        plan: _QueuedFlushPlan = queued_flush,
+                    ) -> None:
+                        flushed = self._flush_queued_messages(
+                            deferred_persistence=durable,
+                            prepared=plan,
+                        )
+                        out.append(flushed)
+                        if not flushed:
+                            self.ui.on_info(
+                                f"[Main tool turn limit reached ({main_turn_limit}); "
+                                "stopping before another model turn]"
+                            )
+                            self._emit_state("idle", deferred_persistence=durable)
+
+                    if not self._commit_for_generation(
+                        my_generation,
+                        _drain_or_idle_at_main_cap,
+                        allow_cancelled=False,
+                    ):
+                        raise GenerationCancelled()
+                    if flushed_out[0]:
+                        main_tool_turns = 0
+                        continue
+                    break
                 # Wire preparation and the debug dump live in the streaming
                 # wrapper's ``prepare_wire`` closure — this frame holds no
                 # wire copy, so a mid-retry rebind re-prepares by itself.
@@ -13723,6 +13769,7 @@ class ChatSession:
                         raise GenerationCancelled()
                     flushed_queued = flushed_out[0]
                     if flushed_queued:
+                        main_tool_turns = 0
                         continue
                     break
 
@@ -13768,6 +13815,7 @@ class ChatSession:
                 # Bail if generation was superseded during tool execution.
                 if self._generation != my_generation:
                     return
+                main_tool_turns += 1
                 # Results the framework wrote itself (a denial) pass the guard by
                 # (``ControllerText``), and one it encoded as JSON (an inspect) is
                 # guarded by the strings it holds (``ControllerJSON``).  Admission
@@ -14103,6 +14151,7 @@ class ChatSession:
                     last_idx: int,
                     queued_flush: _QueuedFlushPlan,
                     accepted_call_id_counts: collections.Counter[str],
+                    folded_followup_out: list[bool],
                     durable: list[Callable[[], None]],
                 ) -> None:
                     # Operator-context system turns are accumulated across the
@@ -14267,10 +14316,18 @@ class ChatSession:
                     # turn. Queued interjections present at admission ride the
                     # system advisory seam immediately above; later arrivals
                     # remain queued for the next loop boundary.
-                    self._flush_queued_messages(
+                    # Record only follow-ups actually folded by this generation
+                    # transaction; a pre-commit queue peek would race this seam.
+                    folded_interjection = any(
+                        source == "user_interjection"
+                        for source, _content, _meta in pending_system_turns
+                    )
+                    flushed_feedback = self._flush_queued_messages(
                         deferred_persistence=durable,
                         prepared=queued_flush,
                     )
+                    if folded_interjection or flushed_feedback:
+                        folded_followup_out.append(True)
 
                 # Existing queued interjections ride Seam 1 above. Approval
                 # feedback is a genuine USER turn, so rank it outside the
@@ -14280,6 +14337,7 @@ class ChatSession:
                     include_queue=False,
                     origin_generation=my_generation,
                 )
+                folded_followup_out: list[bool] = []
                 fold_tool_batch = functools.partial(
                     _fold_tool_batch,
                     guarded_results,
@@ -14287,6 +14345,7 @@ class ChatSession:
                     _last_idx,
                     queued_flush,
                     expected_result_counts,
+                    folded_followup_out,
                 )
 
                 if not self._commit_for_generation(
@@ -14304,6 +14363,10 @@ class ChatSession:
                 # Reject both cooperative Stop and force supersession before a
                 # compaction advisory or summary can publish under the dead turn.
                 self._check_cancelled(my_generation)
+                # A folded follow-up needs a model response under a fresh turn budget,
+                # rather than being accepted into history and stranded by this send's cap.
+                if folded_followup_out:
+                    main_tool_turns = 0
                 # Cooperative mid-turn compaction — advise once under context
                 # pressure so the model can reach a stopping point and spill its
                 # plan, then compact if it keeps working (or immediately over
@@ -14312,7 +14375,9 @@ class ChatSession:
                 # (and retry-storm on a failed summary); truncation already
                 # bounded the batch, and the next iteration / end-of-turn
                 # re-checks.
-                if not pre_attempted_compact:
+                if not pre_attempted_compact and not (
+                    main_turn_limit > 0 and main_tool_turns >= main_turn_limit
+                ):
                     self._maybe_compact_midturn(my_generation)
         except ConversationPersistenceError as exc:
             # Do not run the generic failed-generation cleanup here: it drains

@@ -1748,6 +1748,20 @@ def main() -> None:
         default=-1,
         help="Max tool turns for agent sub-sessions, -1 for unlimited (default: -1)",
     )
+    from turnstone.core.settings_registry import validate_value
+
+    def _parse_main_max_turns(raw: str) -> int:
+        try:
+            return validate_value("tools.main_max_turns", raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    parser.add_argument(
+        "--main-max-turns",
+        type=_parse_main_max_turns,
+        default=-1,
+        help="Max tool turns for the main workstream, -1 for unlimited or 1..200 (default: -1)",
+    )
     parser.add_argument(
         "--tool-truncation",
         type=int,
@@ -2074,6 +2088,7 @@ def main() -> None:
             compact_max_tokens=args.compact_max_tokens,
             auto_compact_pct=args.auto_compact_pct,
             agent_max_turns=args.agent_max_turns,
+            main_max_turns=args.main_max_turns,
             tool_truncation=args.tool_truncation,
             mcp_client=mcp_client,
             model_token_client=model_token_client,
