@@ -57,6 +57,15 @@ _STATE_SORT_RANK: dict[str, int] = {
 }
 
 
+class MalformedSnapshotError(ValueError):
+    """A node's ``node_snapshot`` the collector refuses to store (#1667).
+
+    Raised before anything is stored, so the node's SSE loop handles it as a failed connection:
+    the node reads as unreachable, with this class's name as the reason, and the loop reconnects
+    with backoff.
+    """
+
+
 @dataclass
 class NodeSnapshot:
     """In-memory snapshot of a single node's state."""
@@ -408,12 +417,52 @@ class ClusterCollector:
                 )
                 await asyncio.sleep(min(backoff, 30) + random.random())
                 backoff = min(backoff * 2, 30)
+            else:
+                # The stream ended without an error: the node closed it, or a check above stopped
+                # reading. Pause as after a failure, so a node or proxy that ends every stream at
+                # once reconnects, and sends open pages a node_updated, at most once per pause.
+                if not stop_event.is_set():
+                    await asyncio.sleep(min(backoff, 30) + random.random())
+                    backoff = min(backoff * 2, 30)
 
     def _get_node_url(self, node_id: str) -> str:
         """Get the server URL for a node (thread-safe)."""
         with self._lock:
             node = self._nodes.get(node_id)
             return node.server_url if node else ""
+
+    def _node_record_locked(self, node: NodeSnapshot) -> dict[str, Any]:
+        """A node's cluster-snapshot entry without its workstream list. Caller holds ``_lock``.
+
+        ``node_updated`` events carry the same record, so a browser that applies one holds the
+        node's snapshot entry as of that moment, workstreams aside (#1667).
+        """
+        return {
+            "node_id": node.node_id,
+            "server_url": node.server_url,
+            "max_ws": node.max_ws,
+            "reachable": node.reachable,
+            "reachable_reason": node.reachable_reason,
+            "version": node.health.get("version", ""),
+            "health": dict(node.health),
+            "aggregate": dict(node.aggregate),
+        }
+
+    def _node_updated_locked(
+        self, node: NodeSnapshot, before: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """The ``node_updated`` event for *node* when its record differs from *before*, the
+        record taken ahead of the change, else ``None``. Caller holds ``_lock`` and fans the
+        event out after releasing it, as with every other collector event.
+
+        *before* holds shallow copies of ``health`` and ``aggregate``, as do the events and
+        snapshots read after the lock is released: a writer replaces a value in them and never
+        changes a nested value in place, or the change goes unseen here and races those readers.
+        """
+        record = self._node_record_locked(node)
+        if record == before:
+            return None
+        return {"type": "node_updated", **record}
 
     def _mark_unreachable(self, node_id: str, reason: str = "") -> bool:
         """Mark a node as unreachable (thread-safe).
@@ -424,16 +473,23 @@ class ClusterCollector:
         node is down.  Returns ``True`` when this is a reachable→unreachable
         transition (the first failure), so callers can log it prominently and
         stay quiet on subsequent retries.
+
+        Listeners get the node's record (``node_updated``) when this changed it: on that
+        transition, or when the reason changes.
         """
         with self._lock:
             node = self._nodes.get(node_id)
             if not node:
                 return False
+            before = self._node_record_locked(node)
             was_reachable = node.reachable
             node.reachable = False
             if reason:
                 node.reachable_reason = reason
-            return was_reachable
+            updated = self._node_updated_locked(node, before)
+        if updated is not None:
+            self._fanout(updated)
+        return was_reachable
 
     # -- node discovery ------------------------------------------------------
 
@@ -638,20 +694,38 @@ class ClusterCollector:
         return pending
 
     def _apply_snapshot(self, node_id: str, data: dict[str, Any]) -> None:
-        """Apply a ``node_snapshot`` SSE event to the in-memory state."""
+        """Apply a ``node_snapshot`` SSE event to the in-memory state.
+
+        Raises :class:`MalformedSnapshotError`, storing nothing, when its ``health`` or
+        ``aggregate`` is not an object: every reader of a node's record takes both as dicts.
+        """
+        health = data.get("health", {})
+        aggregate = data.get("aggregate", {})
+        if not isinstance(health, dict) or not isinstance(aggregate, dict):
+            raise MalformedSnapshotError(
+                f"node_snapshot from {node_id!r}: health and aggregate must be objects"
+            )
         pending_events: list[dict[str, Any]] = []
         with self._lock:
             node = self._nodes.get(node_id)
             if not node:
                 return
+            before = self._node_record_locked(node)
+            # Before any write: it raises on a malformed workstream list and assigns
+            # node.workstreams only once it has succeeded, so a refused snapshot stores nothing.
+            pending_events = self._reconcile_node(node_id, node, data.get("workstreams", []))
             node.last_seen = time.monotonic()
             node.reachable = True
             # Clear the diagnostic on successful reconnect so the
             # snapshot doesn't keep reporting a stale cause.
             node.reachable_reason = ""
-            node.health = data.get("health", {})
-            node.aggregate = data.get("aggregate", {})
-            pending_events = self._reconcile_node(node_id, node, data.get("workstreams", []))
+            node.health = health
+            node.aggregate = aggregate
+            # After the workstream events: the record describes the node with the whole
+            # snapshot applied.
+            updated = self._node_updated_locked(node, before)
+            if updated is not None:
+                pending_events.append(updated)
         for event in pending_events:
             self._fanout(event)
 
@@ -853,12 +927,16 @@ class ClusterCollector:
                 # The node's own verdict (its default model's backend, and
                 # whether that model is loaded), not the state of whichever
                 # backend changed, which may not be the default's (#1359).
-                if not node.health:
-                    node.health = {}
+                before = self._node_record_locked(node)
+                # Each value is replaced, never changed in place (see _node_updated_locked).
                 for key in ("status", "backend", "default_model"):
                     if key in data:
                         node.health[key] = data[key]
-                # Not forwarded to cluster SSE — next snapshot refreshes UI
+                # Open pages show the new verdict (#1667); an event that changed nothing
+                # sends nothing.
+                updated = self._node_updated_locked(node, before)
+                if updated is not None:
+                    pending_events.append(updated)
 
             elif etype == "aggregate":
                 node.aggregate = {
@@ -867,7 +945,8 @@ class ClusterCollector:
                     "active_count": data.get("active_count", 0),
                     "total_count": data.get("total_count", 0),
                 }
-                # Not forwarded to cluster SSE — overview queries read from snapshot
+                # Not forwarded (#1667): no page shows these numbers, and the ticks would
+                # be most of the cluster stream.
 
         for event in pending_events:
             self._fanout(event)
@@ -983,7 +1062,7 @@ class ClusterCollector:
                         "last_seen": node.last_seen,
                         "reachable": node.reachable,
                         "reachable_reason": node.reachable_reason,
-                        "health": node.health,
+                        "health": dict(node.health),
                         "version": node.health.get("version", ""),
                     }
                 )
@@ -1149,19 +1228,7 @@ class ClusterCollector:
             mcp_resources += mcp.get("resources", 0)
             mcp_prompts += mcp.get("prompts", 0)
 
-            nodes_out.append(
-                {
-                    "node_id": node.node_id,
-                    "server_url": node.server_url,
-                    "max_ws": node.max_ws,
-                    "reachable": node.reachable,
-                    "reachable_reason": node.reachable_reason,
-                    "version": ver,
-                    "health": dict(node.health),
-                    "aggregate": dict(node.aggregate),
-                    "workstreams": ws_list,
-                }
-            )
+            nodes_out.append({**self._node_record_locked(node), "workstreams": ws_list})
 
         node_count = len(self._nodes)
 

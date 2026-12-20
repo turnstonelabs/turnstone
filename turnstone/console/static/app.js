@@ -136,7 +136,9 @@ function appendPersistenceStatus(container, ws) {
 // --- Cluster State Model ---
 function applySnapshot(data) {
   clusterState = {
-    nodes: {},
+    // No prototype, so a node id such as "constructor" or "__proto__" is an
+    // ordinary key and every clusterState.nodes[id] lookup below is exact.
+    nodes: Object.create(null),
     overview: data.overview || {},
     timestamp: data.timestamp || 0,
   };
@@ -245,6 +247,18 @@ function patchClusterState(data) {
     }
   } else if (t === "node_lost") {
     delete clusterState.nodes[data.node_id];
+  } else if (t === "node_updated") {
+    // The node's snapshot entry without its workstream list, sent when its
+    // health, reachability or version changed (#1667): take it whole and keep
+    // the workstreams, which have their own events.  Skip a node this page
+    // doesn't hold: a node_lost can overtake its node's last update.
+    const node = clusterState.nodes[data.node_id];
+    if (!node) return;
+    const { type: _type, ...record } = data;
+    clusterState.nodes[data.node_id] = {
+      ...record,
+      workstreams: node.workstreams || [],
+    };
   } else {
     return;
   }
@@ -491,7 +505,8 @@ function handleClusterEvent(data) {
     data.type === "ws_closed" ||
     data.type === "ws_rename" ||
     data.type === "node_joined" ||
-    data.type === "node_lost"
+    data.type === "node_lost" ||
+    data.type === "node_updated"
   ) {
     patchClusterState(data);
   }

@@ -66,6 +66,7 @@ class ClusterNodeInfo(BaseModel):
     total_tokens: int = 0
     started: float = 0.0
     reachable: bool = True
+    reachable_reason: str = ""
     health: dict[str, Any] = Field(default_factory=dict)
     version: str = ""
 
@@ -126,6 +127,7 @@ class NodeDetailResponse(BaseModel):
     workstreams: list[ClusterWorkstreamInfo] = []
     aggregate: dict[str, int] = Field(default_factory=dict)
     reachable: bool = True
+    reachable_reason: str = ""
     metadata: list[NodeMetadataEntry] = Field(default_factory=list)
 
 
@@ -139,6 +141,7 @@ class ClusterSnapshotNode(BaseModel):
     server_url: str = ""
     max_ws: int = 10
     reachable: bool = True
+    reachable_reason: str = ""
     version: str = ""
     health: dict[str, Any] = Field(default_factory=dict)
     aggregate: dict[str, int] = Field(default_factory=dict)

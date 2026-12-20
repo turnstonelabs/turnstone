@@ -2312,7 +2312,9 @@ degraded ──(any success)─────────────────�
   `turnstone_backend_up` metric. A backend transition sends the event; a
   reload, or the 10-second aggregate tick, sends it when the summary changed,
   so a path that changes it without saying so reaches the console within a
-  tick. The console stores the node's verdict instead of deriving its own.
+  tick. The console stores the node's verdict instead of deriving its own,
+  and sends open pages the node's record as a `node_updated` event when its
+  health, reachability or version changes.
 
 ### Rate Limiting
 
