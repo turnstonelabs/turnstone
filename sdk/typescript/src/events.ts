@@ -347,6 +347,11 @@ export interface NodeLostEvent {
   node_id: string;
 }
 
+/** A node's health, reachability or version changed: its snapshot entry, minus workstreams. */
+export type NodeUpdatedEvent = Omit<ClusterSnapshotNode, "workstreams"> & {
+  type: "node_updated";
+};
+
 export interface ClusterStateEvent {
   type: "cluster_state";
   ws_id: string;
@@ -398,6 +403,7 @@ export interface ClusterSnapshotEvent {
 export type ClusterEvent =
   | NodeJoinedEvent
   | NodeLostEvent
+  | NodeUpdatedEvent
   | ClusterStateEvent
   | ClusterWsCreatedEvent
   | ClusterWsClosedEvent

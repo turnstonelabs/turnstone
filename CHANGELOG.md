@@ -10,6 +10,30 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-20]
+
+### Fixed
+
+- **The console's node list follows each node's health, reachability and
+  version without a reload (#1667).** A node's ⚠ or ✗, its version and the
+  drift badge stayed as they were when the page loaded. On a fresh install,
+  adding a model and running Sync to Nodes left every node showing ⚠ until the
+  page was reloaded, and a node the console lost kept its place in the list
+  without ✗, still offered by the launcher's node picker. The console now
+  sends open pages a `node_updated` cluster event, the node's snapshot entry
+  without its workstreams, when a node's health, reachability or version
+  changes. The Python and TypeScript SDKs add `NodeUpdatedEvent`. The Python
+  SDK's `snapshot()`, `nodes()` and `node_detail()` now keep each node's
+  `reachable_reason`, which they dropped. In the TypeScript SDK,
+  `ClusterSnapshotNode`, `ClusterNodeInfo` and `NodeDetailResponse` gain
+  `reachable_reason` (`NodeDetailResponse` also `reachable`) and type `health`
+  values as `unknown`, since some are objects *(BREAKING: TypeScript code that
+  reads `health` values as strings needs a check or a cast)*.
+- **The console pauses before reconnecting to a node whose event stream ended
+  without an error (#1667).** It reconnected at once, so a node or proxy that
+  closed every stream right after opening it kept the console reconnecting as
+  fast as it could; it now waits as it does after a failed connection.
+
 ## [2026-12-16]
 
 ### Fixed

@@ -57,6 +57,7 @@ export type {
   WsUnloadedEvent,
   NodeJoinedEvent,
   NodeLostEvent,
+  NodeUpdatedEvent,
   ClusterStateEvent,
   ClusterWsCreatedEvent,
   ClusterWsClosedEvent,

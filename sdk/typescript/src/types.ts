@@ -577,7 +577,8 @@ export interface ClusterNodeInfo {
   total_tokens: number;
   started: number;
   reachable: boolean;
-  health: Record<string, string>;
+  reachable_reason: string;
+  health: Record<string, unknown>;
   version: string;
 }
 
@@ -612,9 +613,11 @@ export interface ClusterWorkstreamsResponse {
 export interface NodeDetailResponse {
   node_id: string;
   server_url: string;
-  health: Record<string, string>;
+  health: Record<string, unknown>;
   workstreams: ClusterWorkstreamInfo[];
   aggregate: ClusterAggregate;
+  reachable: boolean;
+  reachable_reason: string;
 }
 
 export interface ClusterSnapshotNode {
@@ -622,8 +625,10 @@ export interface ClusterSnapshotNode {
   server_url: string;
   max_ws: number;
   reachable: boolean;
+  reachable_reason: string;
   version: string;
-  health: Record<string, string>;
+  /** The node's `/health` body: nested objects (`backend`, `default_model`) as well as strings. */
+  health: Record<string, unknown>;
   aggregate: Record<string, number>;
   workstreams: ClusterWorkstreamInfo[];
 }

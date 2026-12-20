@@ -16,12 +16,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import httpx2
 import pytest
+from starlette.responses import JSONResponse
 
+from tests.test_node_health_default_model import _events, _registry, _Settings, _state
 from turnstone.console import collector as collector_module
 from turnstone.console.collector import ClusterCollector, NodeSnapshot
 
@@ -62,6 +66,33 @@ def test_recovery_then_failure_is_a_new_transition():
 def test_unknown_node_is_not_a_transition():
     c = _collector()
     assert c._mark_unreachable("ghost", reason="ConnectError") is False
+
+
+def _drain(q: queue.Queue[dict[str, Any]]) -> list[dict[str, Any]]:
+    events = []
+    while not q.empty():
+        events.append(q.get_nowait())
+    return events
+
+
+def test_a_lost_connection_sends_the_node_record_once_per_reason():
+    # Open pages see the node go (#1667). The retry loop calls this on every failed attempt;
+    # only a change to the node's record reaches them.
+    c = _collector()
+    c._nodes["node-1"] = NodeSnapshot(node_id="node-1", reachable=True, health={"status": "ok"})
+    q: queue.Queue[dict[str, Any]] = queue.Queue()
+    c.register_listener(q)
+
+    c._mark_unreachable("node-1", reason="ConnectError")
+    c._mark_unreachable("node-1", reason="ConnectError")
+    c._mark_unreachable("node-1", reason="ConnectTimeout")
+    c._mark_unreachable("ghost", reason="ConnectError")
+
+    seen = [(e["type"], e["node_id"], e["reachable"], e["reachable_reason"]) for e in _drain(q)]
+    assert seen == [
+        ("node_updated", "node-1", False, "ConnectError"),
+        ("node_updated", "node-1", False, "ConnectTimeout"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +188,7 @@ def test_a_transport_error_marks_the_node_down_and_the_loop_reconnects(backoffs)
     assert [str(request.url) for request in sent] == [_EVENTS_URL] * 3
     assert sent[0].headers["accept"] == "text/event-stream"
     assert seen_on_reconnect == [(False, "ConnectError")]
-    assert len(backoffs) == 1
+    assert len(backoffs) == 2  # after the refusal, and after the snapshot's stream ended
     node = c._nodes["node-1"]
     assert (node.reachable, node.reachable_reason) == (True, "")
     assert set(node.workstreams) == {"ws-1"}
@@ -207,7 +238,7 @@ def test_a_node_event_over_one_mebibyte_applies(backoffs):
     node = c._nodes["node-1"]
     assert (node.reachable, node.reachable_reason) == (True, "")
     assert node.workstreams["ws-1"]["title"] == title
-    assert backoffs == []
+    assert len(backoffs) == 1  # the pause after the stream ended
 
 
 def test_a_node_event_over_the_cap_fails_the_connection(backoffs, monkeypatch):
@@ -223,3 +254,82 @@ def test_a_node_event_over_the_cap_fails_the_connection(backoffs, monkeypatch):
     assert (node.reachable, node.reachable_reason) == (False, "SSEError")
     assert node.workstreams == {}
     assert len(backoffs) == 1
+
+
+def test_sync_to_nodes_reaches_listeners_through_the_node_stream(backoffs, monkeypatch):
+    # #1667 on the console's side, end to end: the node's real health payloads, before and after
+    # a model reload loads its default, go through the real SSE loop, and listeners get the
+    # node's record each time.
+    import turnstone.server as server
+
+    state = _state(_registry("a"), _Settings("b"))
+    state.node_id = "node-1"
+    state.workstreams = SimpleNamespace(list_all=lambda: [], max_active=10)
+    degraded = server._build_health_dict(state)
+
+    def sync(app_state: Any, **_kw: Any) -> JSONResponse:
+        app_state.registry = _registry("a", "b")
+        return JSONResponse({"status": "ok"})
+
+    monkeypatch.setattr(server, "_reload_model_registry_locked", sync)
+    server.internal_model_reload(SimpleNamespace(app=SimpleNamespace(state=state)))  # type: ignore[arg-type]
+    reload_events = _events(state)
+
+    c = _node_collector()
+    q: queue.Queue[dict[str, Any]] = queue.Queue()
+    c.register_listener(q)
+
+    def stream(_request: httpx2.Request) -> httpx2.Response:
+        return _event_stream({**_snapshot(), "health": degraded}, *reload_events)
+
+    _run_node_stream(c, [stream])
+
+    records = [e for e in _drain(q) if e["type"] == "node_updated"]
+    verdicts = [(e["health"]["status"], e["health"]["default_model"]) for e in records]
+    assert verdicts == [
+        ("degraded", {"alias": "b", "loaded": False}),
+        ("ok", {"alias": "b", "loaded": True}),
+    ]
+    [entry] = c.get_snapshot()["nodes"]
+    del entry["workstreams"]
+    expected = {"type": "node_updated", **entry}
+    assert records[-1] == expected
+
+
+def test_a_malformed_snapshot_marks_the_node_down_and_the_loop_recovers(backoffs):
+    # A snapshot whose health is not an object is refused: the loop handles it as a failed
+    # connection, and the next good snapshot brings the node back.
+    c = _node_collector()
+    q: queue.Queue[dict[str, Any]] = queue.Queue()
+    c.register_listener(q)
+
+    def malformed(_request: httpx2.Request) -> httpx2.Response:
+        return _event_stream({**_snapshot(), "health": None})
+
+    def good(_request: httpx2.Request) -> httpx2.Response:
+        return _event_stream({**_snapshot(), "health": {"status": "ok", "version": "1.9.6"}})
+
+    _run_node_stream(c, [malformed, good])
+
+    seen = [
+        (e["reachable"], e["reachable_reason"]) for e in _drain(q) if e["type"] == "node_updated"
+    ]
+    assert seen == [(False, "MalformedSnapshotError"), (True, "")]
+    assert len(backoffs) == 2  # after the refusal, and after the good snapshot's stream ended
+    [entry] = c.get_snapshot()["nodes"]
+    assert entry["health"] == {"status": "ok", "version": "1.9.6"}
+
+
+def test_a_stream_that_ends_without_an_error_is_reopened_after_a_pause(backoffs):
+    # A node or proxy that ends every stream right after the snapshot must not spin the loop; each
+    # clean end waits at least the base second, as a failure does.
+    c = _node_collector()
+
+    def snapshot(_request: httpx2.Request) -> httpx2.Response:
+        return _event_stream(_snapshot())
+
+    sent = _run_node_stream(c, [snapshot, snapshot, snapshot])
+
+    assert len(sent) == 4
+    assert len(backoffs) == 3
+    assert min(backoffs) >= 1.0

@@ -480,6 +480,22 @@ class NodeLostEvent(ClusterEvent):
 
 
 @dataclass
+class NodeUpdatedEvent(ClusterEvent):
+    """A node's health, reachability or version changed: its cluster-snapshot entry, without
+    the workstream list."""
+
+    type: str = "node_updated"
+    node_id: str = ""
+    server_url: str = ""
+    max_ws: int = 10
+    reachable: bool = True
+    reachable_reason: str = ""
+    version: str = ""
+    health: dict[str, Any] = field(default_factory=dict)
+    aggregate: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ClusterStateEvent(ClusterEvent):
     type: str = "cluster_state"
     ws_id: str = ""
@@ -621,6 +637,7 @@ _CLUSTER_REGISTRY: dict[str, type[ClusterEvent]] = {
     for cls in [
         NodeJoinedEvent,
         NodeLostEvent,
+        NodeUpdatedEvent,
         ClusterStateEvent,
         ClusterWsCreatedEvent,
         ClusterWsClosedEvent,

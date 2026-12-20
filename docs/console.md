@@ -44,6 +44,8 @@ The collector (`turnstone/console/collector.py`) maintains an in-memory snapshot
 
 2. **SSE manager** — a single asyncio event loop on one thread multiplexes persistent SSE connections to all discovered nodes via `GET /v1/api/events/global`. Each connection receives a `node_snapshot` on connect (workstreams, health, aggregate) followed by real-time delta events (`ws_state`, `ws_created`, `ws_closed`, `ws_rename`, `health_changed`, `aggregate`). On disconnect, the node is marked unreachable and the connection is retried with exponential backoff (1s–30s). An `?expected_node_id=` query parameter provides identity verification against IP reuse (server returns 409 on mismatch).
 
+   When a node's health, reachability or version changes (a `health_changed` that changes its verdict, a failed connection that marks it unreachable or changes the reason, a reconnect's `node_snapshot`), the collector sends browsers a `node_updated` event carrying the node's snapshot entry without its workstream list, so open pages show the change without a reload. `aggregate` ticks and discovery's updates to `server_url` and `max_ws` are not forwarded, so those fields are as of the last `node_updated`. A `node_snapshot` whose `health` or `aggregate` is not an object is refused: the node is marked unreachable (`MalformedSnapshotError`) and the connection retried. A stream that ends without an error is retried after the same pause as a failed one.
+
 A `get_snapshot()` method builds the full cluster state under a single lock acquisition — overview aggregates and per-node workstream lists in one atomic read. This is served both as a REST endpoint and as the initial SSE event on client connect.
 
 ### Thread Safety
@@ -93,6 +95,7 @@ Paginated node list. Sort options: `activity` (default, by running+attention+eva
       "total_tokens": 48200,
       "started": 1709294400.0,
       "reachable": true,
+      "reachable_reason": "",
       "health": {"status": "ok", "version": "0.3.0"},
       "version": "0.3.0"
     }
@@ -128,7 +131,9 @@ Single node detail with all its workstreams.
   "server_url": "http://10.0.3.4:8080",
   "health": {"status": "ok", "version": "0.2.0", "model": "kappa_20b_131k"},
   "workstreams": [...],
-  "aggregate": {"total_tokens": 48200, "total_tool_calls": 156}
+  "aggregate": {"total_tokens": 48200, "total_tool_calls": 156},
+  "reachable": true,
+  "reachable_reason": ""
 }
 ```
 
@@ -144,6 +149,7 @@ Full cluster state in a single response — all nodes with their workstreams plu
       "server_url": "http://10.0.3.4:8080",
       "max_ws": 10,
       "reachable": true,
+      "reachable_reason": "",
       "version": "0.3.0",
       "health": {"status": "ok", "version": "0.3.0"},
       "aggregate": {"total_tokens": 48200, "total_tool_calls": 156},
@@ -237,7 +243,7 @@ creating it again.
 
 ### `GET /v1/api/cluster/events`
 
-Server-Sent Events stream for real-time cluster updates. The first event is always a `snapshot` containing the full cluster state (same shape as `GET /v1/api/cluster/snapshot` with an added `type: "snapshot"` field), followed by incremental events:
+Server-Sent Events stream for real-time cluster updates. The first event is always a `snapshot` containing the full cluster state (same shape as `GET /v1/api/cluster/snapshot` with an added `type: "snapshot"` field), followed by incremental events. `node_updated` carries a node's snapshot entry without its `workstreams`, sent when its health, its reachability or the reason for it, or its version changes; its `aggregate`, `server_url` and `max_ws` are as of that moment. Apply it by replacing the node's fields and keeping its workstream list:
 
 ```
 data: {"type":"cluster_state","ws_id":"a1b2","node_id":"db-west-04","state":"running"}
@@ -245,6 +251,7 @@ data: {"type":"ws_created","ws_id":"e5f6","node_id":"api-east-01","name":"new-ta
 data: {"type":"ws_closed","ws_id":"a1b2"}
 data: {"type":"node_joined","node_id":"db-west-05"}
 data: {"type":"node_lost","node_id":"db-west-03"}
+data: {"type":"node_updated","node_id":"db-west-04","server_url":"http://10.0.3.4:8080","max_ws":10,"reachable":true,"reachable_reason":"","version":"0.3.0","health":{"status":"ok","version":"0.3.0"},"aggregate":{"total_tokens":48200,"total_tool_calls":156}}
 ```
 
 Keepalive comments (`: keepalive\n\n`) are sent every 5 seconds. Clients should reconnect on error with exponential backoff.

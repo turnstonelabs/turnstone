@@ -260,6 +260,7 @@ retain any existing transcript and do not open a tokenless replacement stream.
 |------|-------|------------|
 | `node_joined` | `NodeJoinedEvent` | `node_id` |
 | `node_lost` | `NodeLostEvent` | `node_id` |
+| `node_updated` | `NodeUpdatedEvent` | `node_id`, `reachable`, `reachable_reason`, `version`, `health`, `aggregate`, `server_url`, `max_ws` (the node's snapshot entry without `workstreams`, sent when its health, reachability or version changes; `aggregate`, `server_url` and `max_ws` are as of that moment and never send one on their own) |
 | `cluster_state` | `ClusterStateEvent` | `ws_id`, `node_id`, `state`, `tokens`, `persistence_state` |
 | `ws_created` | `ClusterWsCreatedEvent` | `ws_id`, `node_id`, `name`, `persistence_state` |
 | `ws_closed` | `ClusterWsClosedEvent` | `ws_id` |
