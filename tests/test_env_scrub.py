@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
-from turnstone.core.env import _is_safe, _is_secret, scrubbed_env
+from turnstone.core.env import _is_safe, _is_secret, scrubbed_env, session_identity_env
 
 
 class TestIsSecret:
@@ -157,3 +157,32 @@ class TestScrubbedEnv:
         assert result["LESS"] == "-R"
         assert result["LESSOPEN"] == "| lesspipe %s"
         assert "LESS_SECRET_TOKEN" not in result
+
+
+class TestSessionIdentityEnv:
+    def test_all_three_when_user_present(self):
+        env = session_identity_env(
+            user_id="user-1",
+            username="alice",
+            ws_id="ws-abc",
+        )
+        assert env == {
+            "TURNSTONE_USER_ID": "user-1",
+            "TURNSTONE_USERNAME": "alice",
+            "TURNSTONE_WS_ID": "ws-abc",
+        }
+
+    def test_empty_user_omits_user_fields(self):
+        env = session_identity_env(user_id="", username="", ws_id="ws-cli")
+        assert env == {"TURNSTONE_WS_ID": "ws-cli"}
+        assert "TURNSTONE_USER_ID" not in env
+        assert "TURNSTONE_USERNAME" not in env
+
+    def test_username_omitted_without_user_id(self):
+        env = session_identity_env(user_id="", username="alice", ws_id="ws-1")
+        assert "TURNSTONE_USERNAME" not in env
+        assert env["TURNSTONE_WS_ID"] == "ws-1"
+
+    def test_whitespace_only_fields_are_empty(self):
+        env = session_identity_env(user_id="  ", username="  ", ws_id="  ")
+        assert env == {}

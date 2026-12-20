@@ -4932,6 +4932,28 @@ class ChatSession:
                 env["PATH"] = scripts_dir
         return env
 
+    def _bash_tool_env(self) -> dict[str, str]:
+        """Scrubbed subprocess env for bash, plus session identity and skill dirs.
+
+        ``TURNSTONE_USER_ID`` is the acting sender when one is bound,
+        otherwise the workstream owner — the same principal MCP tools
+        use. CLI / eval sessions with no authenticated user omit the
+        user fields. ``TURNSTONE_WS_ID`` is always the current workstream.
+        """
+        from turnstone.core.env import scrubbed_env, session_identity_env
+
+        user_id = (self._mcp_effective_user_id or "").strip()
+        username = self._resolve_display_name(user_id) if user_id else ""
+        extra = {
+            **session_identity_env(
+                user_id=user_id,
+                username=username,
+                ws_id=self._ws_id or "",
+            ),
+            **self._skill_resource_env(),
+        }
+        return scrubbed_env(extra=extra)
+
     def _validate_skill_resources(self) -> None:
         """Warn if skill content references resource paths not in skill_resources."""
         if not self._skill_content or not self._skill_name:
@@ -26039,15 +26061,13 @@ class ChatSession:
             script_path: str | None = None
             group_kill_attempted = False
             try:
-                from turnstone.core.env import scrubbed_env
-
                 # Shared prologue with the background registry (script file +
                 # detached group leader + pgid snapshot) — one spawn recipe
                 # for both variants of the tool, so they cannot drift.
                 proc, pgid, script_path = spawn_group_leader(
                     command,
                     stop_on_error=item.get("stop_on_error") is True,
-                    env=scrubbed_env(extra=self._skill_resource_env()),
+                    env=self._bash_tool_env(),
                 )
                 with self._procs_lock:
                     self._active_procs.add(proc)
@@ -26268,12 +26288,11 @@ class ChatSession:
         trajectory stays faithful on replay.
         """
         call_id, command = item["call_id"], item["command"]
-        from turnstone.core.env import scrubbed_env
 
         try:
             shell = self._background_shells.spawn(
                 command,
-                env=scrubbed_env(extra=self._skill_resource_env()),
+                env=self._bash_tool_env(),
                 owner=_active_shell_owner.get(),
                 stop_on_error=item.get("stop_on_error") is True,
             )
