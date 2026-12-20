@@ -31,7 +31,8 @@ import pytest
 import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from pydantic import BaseModel, ValidationError
+from mcp_types.methods import validate_server_result
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
@@ -457,17 +458,19 @@ def test_recursive_output_schema_counts_against_no_breaker(
     assert result == "ok"
 
 
-def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> ValidationError:
+def _invalid(method: str, payload: dict[str, Any]) -> ValidationError:
+    """The error a 2025-11-25 session raises when *payload* answers *method*: the SDK checks each
+    result against the wire models of its protocol revision before the client reads it."""
     with pytest.raises(ValidationError) as caught:
-        result_type.model_validate(payload)
+        validate_server_result(method, "2025-11-25", payload)
     return caught.value
 
 
 @pytest.mark.parametrize(
-    ("result_type", "kind", "page", "payload", "message"),
+    ("method", "kind", "page", "payload", "message"),
     [
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [GOOD, NO_SCHEMA]},
@@ -475,7 +478,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="missing-field-names-the-entry",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [{"inputSchema": {"type": "object"}}]},
@@ -483,16 +486,31 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="nameless-entry",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             3,
-            {"tools": [{"name": 5}, {"name": "x", "inputSchema": []}]},
+            # The counted errors share one entry: from mcp 2.4 the SDK stops checking a list at
+            # its first invalid entry, so errors in the entries after it are not reported.
+            {
+                "tools": [
+                    {"name": 5, "title": 6, "inputSchema": {"type": "object"}, "outputSchema": []}
+                ]
+            },
             "MCP server 'srv' lists an invalid tool at tools[0].name: "
             "Input should be a valid string (page 3; 2 more errors)",
             id="wrong-type-on-a-later-page",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
+            "tools",
+            1,
+            {"tools": [{"name": 5, "title": 6, "inputSchema": {"type": "object"}}]},
+            "MCP server 'srv' lists an invalid tool at tools[0].name: "
+            "Input should be a valid string (1 more error)",
+            id="one-more-error",
+        ),
+        pytest.param(
+            "tools/list",
             "tools",
             1,
             {"tools": [{"name": "line\nbreak"}]},
@@ -501,7 +519,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="name-is-escaped",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [{"name": "n" * 100}]},
@@ -510,7 +528,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="long-name-is-cut",
         ),
         pytest.param(
-            mcp_types.ListResourceTemplatesResult,
+            "resources/templates/list",
             "resource templates",
             1,
             {"resourceTemplates": [{"name": "files"}]},
@@ -519,7 +537,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="other-catalog",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [GOOD], "nextCursor": 7},
@@ -530,9 +548,9 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
     ],
 )
 def test_error_names_the_entry_and_field(
-    result_type: type[BaseModel], kind: str, page: int, payload: dict[str, Any], message: str
+    method: str, kind: str, page: int, payload: dict[str, Any], message: str
 ) -> None:
-    error = _invalid_page_error("srv", kind, page, _invalid(result_type, payload))
+    error = _invalid_page_error("srv", kind, page, _invalid(method, payload))
     assert str(error) == message
     # A copy rebuilds the exception from its message alone, as pickling does.
     assert str(copy.copy(error)) == message
