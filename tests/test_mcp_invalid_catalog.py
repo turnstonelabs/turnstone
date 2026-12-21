@@ -458,11 +458,11 @@ def test_recursive_output_schema_counts_against_no_breaker(
     assert result == "ok"
 
 
-def _invalid(method: str, payload: dict[str, Any]) -> ValidationError:
-    """The error a 2025-11-25 session raises when *payload* answers *method*: the SDK checks each
-    result against the wire models of its protocol revision before the client reads it."""
+def _invalid(method: str, payload: dict[str, Any], version: str = "2025-11-25") -> ValidationError:
+    """The error a session on protocol revision *version* raises when *payload* answers *method*:
+    the SDK checks each result against that revision's wire models before the client reads it."""
     with pytest.raises(ValidationError) as caught:
-        validate_server_result(method, "2025-11-25", payload)
+        validate_server_result(method, version, payload)
     return caught.value
 
 
@@ -489,15 +489,13 @@ def _invalid(method: str, payload: dict[str, Any]) -> ValidationError:
             "tools/list",
             "tools",
             3,
-            # The counted errors share one entry: from mcp 2.4 the SDK stops checking a list at
-            # its first invalid entry, so errors in the entries after it are not reported.
             {
                 "tools": [
                     {"name": 5, "title": 6, "inputSchema": {"type": "object"}, "outputSchema": []}
                 ]
             },
             "MCP server 'srv' lists an invalid tool at tools[0].name: "
-            "Input should be a valid string (page 3; 2 more errors)",
+            "Input should be a valid string (page 3; 2 more errors in this tool)",
             id="wrong-type-on-a-later-page",
         ),
         pytest.param(
@@ -506,8 +504,64 @@ def _invalid(method: str, payload: dict[str, Any]) -> ValidationError:
             1,
             {"tools": [{"name": 5, "title": 6, "inputSchema": {"type": "object"}}]},
             "MCP server 'srv' lists an invalid tool at tools[0].name: "
-            "Input should be a valid string (1 more error)",
+            "Input should be a valid string (1 more error in this tool)",
             id="one-more-error",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # The SDK stops checking a list at its first invalid entry: the second tool goes
+            # unchecked, so nothing is counted.
+            {
+                "tools": [
+                    {"name": 5, "inputSchema": {"type": "object"}},
+                    {"name": 6, "inputSchema": {"type": "object"}},
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at tools[0].name: "
+            "Input should be a valid string",
+            id="later-entries-are-not-checked",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # A schema property takes an object or a boolean: one wrong value fails both, each
+            # error's location ending in the type it was checked as.
+            {"tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {"p": "x"}}}]},
+            "MCP server 'srv' lists an invalid tool at tools[0].inputSchema.properties.p: "
+            "Input should be a valid dictionary",
+            id="a-union-value-counts-once",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # The output schema's properties are the same union; a key that is not a plain name
+            # shows quoted.
+            {
+                "tools": [
+                    {
+                        "name": "t",
+                        "inputSchema": {"type": "object"},
+                        "outputSchema": {"type": "object", "properties": {"Out.put": "x"}},
+                    }
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at "
+            "tools[0].outputSchema.properties['Out.put']: Input should be a valid dictionary",
+            id="output-schema-union-counts-once",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # Two fields with the same wrong value are two errors.
+            {"tools": [{"name": 5, "annotations": 5, "inputSchema": {"type": "object"}}]},
+            "MCP server 'srv' lists an invalid tool at tools[0].annotations: Input should be a "
+            "valid dictionary or instance of ToolAnnotations (1 more error in this tool)",
+            id="fields-sharing-a-value-count-apart",
         ),
         pytest.param(
             "tools/list",
@@ -528,6 +582,35 @@ def _invalid(method: str, payload: dict[str, Any]) -> ValidationError:
             id="long-name-is-cut",
         ),
         pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            {
+                "tools": [
+                    {
+                        "name": "t",
+                        "inputSchema": {"type": "object", "properties": {"line\nbreak": 5}},
+                    }
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at "
+            "tools[0].inputSchema.properties['line\\nbreak']: Input should be a valid dictionary",
+            id="key-is-escaped",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            {
+                "tools": [
+                    {"name": "t", "inputSchema": {"type": "object", "properties": {"k" * 100: 5}}}
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at "
+            f"tools[0].inputSchema.properties['{'k' * 64}']: Input should be a valid dictionary",
+            id="long-key-is-cut",
+        ),
+        pytest.param(
             "resources/templates/list",
             "resource templates",
             1,
@@ -545,6 +628,16 @@ def _invalid(method: str, payload: dict[str, Any]) -> ValidationError:
             "Input should be a valid string",
             id="page-level-field",
         ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # On 2025-11-25 the page's nextCursor sorts before its tools, so its error comes first.
+            {"tools": [{"name": 5, "inputSchema": {"type": "object"}}], "nextCursor": 7},
+            "MCP server 'srv' sent an invalid tools list at nextCursor: "
+            "Input should be a valid string (1 more error)",
+            id="page-field-first-gets-a-plain-count",
+        ),
     ],
 )
 def test_error_names_the_entry_and_field(
@@ -554,6 +647,51 @@ def test_error_names_the_entry_and_field(
     assert str(error) == message
     # A copy rebuilds the exception from its message alone, as pickling does.
     assert str(copy.copy(error)) == message
+
+
+def test_an_error_outside_the_entry_is_counted_apart() -> None:
+    # A 2026-07-28 list result's ttlMs sorts after its entries, so its error follows the first
+    # tool's; the second tool goes unchecked.
+    payload = {
+        "resultType": "complete",
+        "cacheScope": "public",
+        "ttlMs": "soon",
+        "tools": [
+            {"name": 5, "title": 6, "inputSchema": {"type": "object"}},
+            {"name": 7, "inputSchema": {"type": "object"}},
+        ],
+    }
+    error = _invalid_page_error("srv", "tools", 3, _invalid("tools/list", payload, "2026-07-28"))
+    assert str(error) == (
+        "MCP server 'srv' lists an invalid tool at tools[0].name: Input should be a valid string "
+        "(page 3; 1 more error in this tool; 1 more error elsewhere)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("char", "shown"),
+    [
+        # Escapes count toward the 64 characters between the quotes.
+        pytest.param(chr(0), "'" + "\\x00" * 16 + "'", id="nul"),
+        pytest.param(chr(0x202E), "'" + ("\\" + "u202e") * 10 + "'", id="right-to-left-override"),
+    ],
+)
+def test_a_quoted_key_or_name_shows_at_most_64_characters(char: str, shown: str) -> None:
+    # Escaping would otherwise grow a short run of control characters past the status's bound,
+    # and the cut would take what is wrong with it.
+    key_payload = {
+        "tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {char * 64: 5}}}]
+    }
+    key_error = _invalid_page_error("srv", "tools", 1, _invalid("tools/list", key_payload))
+    name_payload = {"tools": [{"name": char * 64}]}
+    name_error = _invalid_page_error("srv", "tools", 1, _invalid("tools/list", name_payload))
+    assert str(key_error) == (
+        f"MCP server 'srv' lists an invalid tool at tools[0].inputSchema.properties[{shown}]: "
+        "Input should be a valid dictionary"
+    )
+    assert str(name_error) == (
+        f"MCP server 'srv' lists an invalid tool {shown} at tools[0].inputSchema: Field required"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -649,8 +787,13 @@ def _count_checks(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         ),
         pytest.param(
             {"type": "object", "properties": {"line\nbreak": {"type": "text"}}},
-            f"inputSchema.properties.line break.type {NOT_A_TYPE}",
+            f"inputSchema.properties['line\\nbreak'].type {NOT_A_TYPE}",
             id="one-line",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"a.b": {"type": "text"}}},
+            f"inputSchema.properties['a.b'].type {NOT_A_TYPE}",
+            id="dotted-key-is-quoted",
         ),
         pytest.param(_nested(150), "inputSchema is nested too deeply to check", id="too-deep"),
         pytest.param(

@@ -12,8 +12,38 @@ The separate `dev` branch is retired. See [the release process](docs/releasing.m
 
 ## [2026-12-20]
 
+### Changed
+
+- **mcp 2.4.0 is the minimum (#1671).** The SDK now stops checking a catalog
+  page's list at its first malformed entry, and each list or map inside that
+  entry at its first bad item, so an MCP server's status counts only the errors
+  reported for that entry, and says so: "2 more errors in this tool", with
+  errors the SDK reports after the entry's in the page's own fields (on
+  2026-07-28, `ttlMs`) counted as "elsewhere". When the first error is in a page
+  field, the status gives one plain count. Fixing an error can reveal another in
+  the same entry, or the next malformed entry. Images built from the lock move
+  from mcp 2.3.0 to 2.4.0: a stdio server's connection no longer ends at the
+  first byte of its output that is not valid UTF-8 (the byte arrives as U+FFFD),
+  and when an HTTP server's connection fails on a network error, the transport
+  still sends the request that ends the session, waiting up to 3 s for a server
+  that does not answer and logging a warning if it fails. A request that fails
+  because the connection closed, or because an HTTP server no longer has the
+  session (a 404), is now named `ConnectionClosedError` or
+  `SessionNotFoundError` where it was `MCPError`: in the server's status, its
+  last refresh outcome (`error:ConnectionClosedError`) and the log's `exc=`
+  field.
+
 ### Fixed
 
+- **An invalid catalog's status counts a wrong value once, at its field, and
+  quotes a key that is not a plain name (#1671).** A value that matched none of
+  a field's types (a tool schema property that is neither an object nor true or
+  false) counted as two errors, and the path ended in a type label such as
+  `dict[str,any]`. A property name that is not a plain name (ASCII letters,
+  digits, `_` and `$`, up to 64 characters, not starting with a digit) appeared
+  as sent, line breaks included. It is now quoted, with escapes counting toward
+  the 64 characters shown, as an entry's name now is too, and a skipped tool's
+  reason shows it the same way.
 - **The console's node list follows each node's health, reachability and
   version without a reload (#1667).** A node's ⚠ or ✗, its version and the
   drift badge stayed as they were when the page loaded. On a fresh install,

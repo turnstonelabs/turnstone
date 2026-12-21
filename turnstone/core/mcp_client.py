@@ -31,6 +31,7 @@ import logging
 import math
 import os
 import random
+import re
 import signal
 import ssl
 import threading
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
     from jsonschema.protocols import Validator
+    from pydantic_core import ErrorDetails
 
     from turnstone.core.mcp_utils import ConnectFailureKind
 
@@ -608,6 +610,9 @@ class MCPShutdownError(RuntimeError):
 # so a server that never answers it cannot keep the owner running once its one cancel has been
 # spent. It bounds each read, not the request: a server that trickles its answer is cut off only
 # by the connection test's own bound, and a saved server's owner is left to finish on its own.
+# From mcp 2.4 the SDK sends it even when the transport collapsed on a network error (its scope
+# already cancelled), shielded and abandoned after 5 s: an owner whose server stopped answering
+# ends up to this long after the error, and the SDK logs a warning when the DELETE fails.
 _SESSION_END_TIMEOUT_S = 3.0
 # The SDK's own client defaults, kept on ours: 30 s to connect, write or wait for the pool, and
 # 300 s for a read, since a server may hold a response stream open.
@@ -1016,10 +1021,11 @@ def _input_schema_problem(schema: dict[str, Any]) -> str | None:
 def _schema_problem_text(parts: Sequence[str | int], words: str) -> str:
     """The path *parts* into a tool's input schema, then *words*, on one bounded line.
 
-    The path reads ``inputSchema`` then ``.name`` for a key and ``[i]`` for an index. A path too
-    long for the line loses its start, so the words, and the field they are about, always show.
+    The path reads ``inputSchema`` then, as :func:`_render_loc` writes it, ``[i]`` for an index,
+    ``.name`` for a plain key and any other key quoted and cut. A path too long for the line loses
+    its start, so the words, and the field they are about, always show.
     """
-    path = "inputSchema" + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts)
+    path = _render_loc(("inputSchema", *parts))
     room = _MAX_ERROR_TEXT_LEN - len(words) - 1
     if len(path) > room:
         kept = max(room - len("inputSchema..."), 0)
@@ -1118,32 +1124,88 @@ class InvalidCatalogError(Exception):
     this is a conformance failure rather than a transport one: it never counts against the circuit
     breaker, and the static health loop retries it on ``_INVALID_CATALOG_RETRY_S`` instead of the
     reconnect backoff. Built by :func:`_invalid_page_error`, whose message names the entry and the
-    field for the server's status and leaves out the entry's values.
+    field for the server's status. It leaves out the entry's values. An entry's name, and a key
+    that is not a plain name, show quoted, with escapes, at most 64 characters between the quotes.
     """
+
+
+# On mcp 2.4.0 the one union a catalog entry can fail is a tool schema property's, in the input or
+# the output schema: an object, or true or false. A wrong value fails both, and pydantic ends each
+# error's location in the type it was checked as.
+_SCHEMA_PROPERTY_LABELS = frozenset({"dict[str,any]", "bool"})
+# A key a path shows after a dot; any other is quoted and cut, as an entry's name is.
+_PLAIN_KEY = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{0,63}")
+
+
+def _quoted(text: str) -> str:
+    """*text* quoted, with escapes, cut so that at most 64 characters show between the quotes."""
+    text = text[:64]
+    while len(repr(text)) > 66:
+        text = text[:-1]
+    return repr(text)
+
+
+def _render_loc(loc: tuple[int | str, ...]) -> str:
+    """*loc* as a path: an index in brackets, a plain key after a dot, and any other key quoted
+    and cut, as an entry's name is."""
+    path = ""
+    for part in loc:
+        if isinstance(part, int):
+            path += f"[{part}]"
+        elif _PLAIN_KEY.fullmatch(part):
+            path += f".{part}"
+        else:
+            path += f"[{_quoted(part)}]"
+    return path.removeprefix(".")
 
 
 def _invalid_page_error(
     server_name: str, kind: str, page: int, exc: ValidationError
 ) -> InvalidCatalogError:
-    """The :class:`InvalidCatalogError` for page *page* of *kind*, which failed with *exc*."""
-    errors = exc.errors(include_url=False)
-    first = errors[0]
-    loc = first["loc"]
-    path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc)
-    path = path.removeprefix(".")
-    if len(loc) >= 2 and isinstance(loc[1], int):
+    """The :class:`InvalidCatalogError` for page *page* of *kind*, which failed with *exc*.
+
+    The SDK stops checking each list or map at its first invalid item, the page's list of entries
+    and every list inside an entry alike, so the note counts the errors it reported, and a fix can
+    reveal another in the same entry or the next invalid entry. When the first error is in an
+    entry, the note counts that entry's other errors apart from any elsewhere on the page: on
+    2026-07-28 a page field such as ``ttlMs`` sorts after the list, so its error follows the
+    entry's. When the first error is in a page field, the note gives one plain count.
+    """
+
+    def more(count: int, where: str = "") -> str:
+        return f"{count} more error{'s' if count > 1 else ''}{where}"
+
+    # A wrong value in a tool schema property fails each of its types; those errors count once,
+    # at the property.
+    sites: dict[tuple[int | str, ...], ErrorDetails] = {}
+    for error in exc.errors(include_url=False):
+        loc = error["loc"]
+        if loc and loc[-1] in _SCHEMA_PROPERTY_LABELS:
+            loc = loc[:-1]
+        sites.setdefault(loc, error)
+    (loc, first), *rest = sites.items()
+    path = _render_loc(loc)
+    in_entry = len(loc) >= 2 and isinstance(loc[1], int)
+    if in_entry:
         # A missing field reports the entry itself as its input, so its name is at hand.
         entry = first.get("input") if first["type"] == "missing" and len(loc) == 3 else None
         name = entry.get("name") if isinstance(entry, dict) else None
-        named = f" {name[:64]!r}" if isinstance(name, str) else ""
+        named = f" {_quoted(name)}" if isinstance(name, str) else ""
         message = f"MCP server '{server_name}' lists an invalid {kind[:-1]}{named} at {path}"
     elif path:
         message = f"MCP server '{server_name}' sent an invalid {kind} list at {path}"
     else:
         message = f"MCP server '{server_name}' sent an invalid {kind} list"
     notes = [f"page {page}"] if page > 1 else []
-    if len(errors) > 1:
-        notes.append(f"{len(errors) - 1} more error{'s' if len(errors) > 2 else ''}")
+    if in_entry:
+        # The entry's own errors start, as the first does, with the list's key and its index.
+        own = sum(1 for other, _ in rest if other[:2] == loc[:2])
+        if own:
+            notes.append(more(own, f" in this {kind[:-1]}"))
+        if len(rest) > own:
+            notes.append(more(len(rest) - own, " elsewhere"))
+    elif rest:
+        notes.append(more(len(rest)))
     suffix = f" ({'; '.join(notes)})" if notes else ""
     return InvalidCatalogError(f"{message}: {first['msg']}{suffix}")
 
@@ -1565,7 +1627,7 @@ async def _list_resources_and_templates(
     The reap is BOUNDED by its own grace deadline (*reap_grace*), NOT left inside the
     outer ``asyncio.timeout`` (which fires exactly once — after it has
     fired, awaiting the cancelled children there is unbounded). The
-    pinned SDK (mcp>=2.3,<3) honours cancellation promptly, so this
+    pinned SDK (mcp>=2.4,<3) honours cancellation promptly, so this
     is belt-and-braces against a future regression: a child that
     ignores ``cancel()`` must not wedge this runner while it holds the
     per-server connect lock — the #839 deadlock class. A child still
