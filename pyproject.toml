@@ -53,7 +53,11 @@ dependencies = [
     # The guarded URL transport supplies a backend that dials screened addresses.
     # Released in lockstep with httpx2, which pins the matching version.
     "httpcore2>=2.16.2,<3",
-    "mcp>=2.3,<3",
+    # From 2.4 the SDK stops checking each list or map at its first invalid item, so an invalid
+    # catalog page reports only what it found in its first invalid entry (and the page's own
+    # fields), and a fix can reveal more; the catalog error's count and its tests are written
+    # for that.
+    "mcp>=2.4,<3",
     # Checks each MCP tool's input schema against its dialect's metaschema before the tool is
     # published. The floor is mcp's own.
     "jsonschema>=4.20",

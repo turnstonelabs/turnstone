@@ -1038,7 +1038,11 @@ from a healthy connection do not trip the breaker, and neither does a result
 that does not match the protocol's schema or that the client refuses (a 2026-07-28
 request for input). One malformed entry fails its whole
 catalog list, so the connect publishes nothing and the server's status names
-the entry and the field. A static server also withdraws the tools, resources
+the entry and the field. The SDK stops checking each list or map at its first
+malformed item, the catalog list and those inside an entry alike, so the status
+counts only the errors reported for that entry and the page's own fields, and a
+fix can reveal another error in the same entry or the next malformed entry. A
+static server also withdraws the tools, resources
 and prompts kept from its last good connect (syncing its prompt templates), and
 is retried every 5 min rather than on the health loop's reconnect backoff. When
 the cooldown expires (half-open), the next operation attempt triggers automatic
