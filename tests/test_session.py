@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -13753,6 +13754,8 @@ class TestSearchBackendSelection:
         args = _build_search_args("foo", "/some/path", "grep")
         assert args[0] == "grep"
         assert "-rn" in args
+        # A single named file prints no path without it
+        assert "-H" in args
         assert "-I" in args
         assert "-E" in args
         # Excludes for noisy build dirs
@@ -13763,6 +13766,104 @@ class TestSearchBackendSelection:
         sep = args.index("--")
         assert args[sep + 1] == "foo"
         assert args[sep + 2] == "/some/path"
+
+
+class TestSearchNamedFile:
+    """``path`` names one file: run the real backends, not canned output."""
+
+    @staticmethod
+    def _search(path, backend: str) -> str:
+        if shutil.which(backend) is None:
+            pytest.skip(f"{backend} is not installed")
+        session = _make_session()
+        with patch("turnstone.core.session._detect_search_backend", return_value=backend):
+            _, output = session._exec_search(
+                {"call_id": "test_call", "pattern": "NEEDLE", "path": str(path)}
+            )
+        return output
+
+    @pytest.mark.parametrize("backend", ["rg", "grep"])
+    def test_named_file_returns_its_matches(self, tmp_path, backend):
+        target = tmp_path / "one.txt"
+        target.write_text("first\nalpha NEEDLE\n")
+
+        output = self._search(target, backend)
+
+        assert f"{target}:2:alpha NEEDLE" in output
+        assert "(1 matches across 1 files)" in output
+
+    @pytest.mark.parametrize("backend", ["rg", "grep"])
+    def test_directory_returns_the_same_line(self, tmp_path, backend):
+        target = tmp_path / "one.txt"
+        target.write_text("first\nalpha NEEDLE\n")
+
+        assert f"{target}:2:alpha NEEDLE" in self._search(tmp_path, backend)
+
+    def test_rg_named_file_with_nul_byte_is_reported_as_binary(self, tmp_path):
+        target = tmp_path / "blob.bin"
+        target.write_bytes(b"ELF\0\0 NEEDLE\n")
+
+        output = self._search(target, "rg")
+
+        assert output.startswith(f"{target}: binary file matches")
+
+    def test_rg_reports_a_file_it_stopped_searching(self, tmp_path):
+        target = tmp_path / "big.log"
+        target.write_bytes(b"NEEDLE first line\n" + b"filler line of text\n" * 8000 + b"\0\n")
+
+        output = self._search(tmp_path, "rg")
+
+        assert f"{target}:1:NEEDLE first line" in output
+        assert "(1 matches across 1 files)" in output
+        assert f"{target}: WARNING: stopped searching binary file after match" in output
+
+
+class TestSearchBinaryNotices:
+    """ripgrep's lines about binary files, which carry no line number."""
+
+    MATCHES = 'blob.bin: binary file matches (found "\\0" byte around offset 3)'
+    STOPPED = (
+        "./big.log: WARNING: stopped searching binary file after match "
+        '(found "\\0" byte around offset 160018)'
+    )
+
+    def test_notice_alone_is_the_result(self):
+        output = _run_exec_search(_make_session(), (f"{self.MATCHES}\n".encode(), 0, b"", False))
+        assert output == self.MATCHES
+
+    def test_notice_alone_keeps_the_byte_cap_note(self):
+        output = _run_exec_search(_make_session(), (f"{self.MATCHES}\n".encode(), -9, b"", True))
+        assert output.startswith(self.MATCHES)
+        assert "byte cap" in output
+
+    def test_notice_follows_the_matches(self):
+        stdout = f"./big.log:1:NEEDLE first line\n{self.STOPPED}\n".encode()
+        output = _run_exec_search(_make_session(), (stdout, 0, b"", False))
+        assert output == (
+            "./big.log:1:NEEDLE first line\n\n(1 matches across 1 files)\n\n" + self.STOPPED
+        )
+
+    def test_matched_line_quoting_a_notice_stays_a_match(self):
+        stdout = f"notes.txt:7:{self.MATCHES}\n".encode()
+        output = _run_exec_search(_make_session(), (stdout, 0, b"", False))
+        assert output == f"notes.txt:7:{self.MATCHES}\n\n(1 matches across 1 files)"
+
+    @pytest.mark.parametrize("matches_per_file", [0, 1, 40])
+    def test_many_notices_stay_within_the_budget(self, matches_per_file):
+        from turnstone.core.session import _SEARCH_OUTPUT_BUDGET
+
+        lines = []
+        for i in range(2000):
+            path = f"logs/{i:05d}.log"
+            lines += [f"{path}:{n}:hit" for n in range(1, matches_per_file + 1)]
+            lines.append(f"{path}: WARNING: stopped searching binary file after match")
+        stdout = "\n".join(lines).encode()
+
+        output = _run_exec_search(_make_session(), (stdout, 0, b"", False))
+
+        assert len(output) <= _SEARCH_OUTPUT_BUDGET
+        assert "logs/00000.log: WARNING" in output
+        assert "more files with binary content)" in output
 
 
 class TestSearchOutputBudget:

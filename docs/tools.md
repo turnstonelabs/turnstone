@@ -344,7 +344,7 @@ Search file contents for a regex pattern.
 | `query`   | string | yes      | Regex pattern (extended regex). |
 | `path`    | string | no       | File or directory to search in (default: current directory). |
 
-- **What it does**: Recursively searches for the pattern with ripgrep, or `grep -rn` where ripgrep is not installed, skipping dependency and build directories. Returns matching lines with file paths and line numbers.
+- **What it does**: Recursively searches for the pattern with ripgrep, or `grep -rn` where ripgrep is not installed, skipping dependency and build directories. Returns matching lines with file paths and line numbers. A file ripgrep treats as binary because it contains a NUL byte is listed after the matches, with ripgrep's own message.
 - **Auto-approve**: Yes.
 - **Agent availability**: `task_agent`.
 
