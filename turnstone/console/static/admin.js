@@ -1631,12 +1631,13 @@ function _populateNotifyRows(prefix, targets) {
 // Browser-local "YYYY-MM-DD HH:MM" for a server UTC timestamp (list cells).
 // A one-shot has completed when its last run is at or after its scheduled
 // instant.  Re-armed to a later time, converted from a cron that had run, or
-// given up without running, it has not.  last_run is naive UTC; at_time
-// carries its own offset.
+// given up without running, it has not.  last_run is naive UTC to the whole
+// second; at_time carries its own offset and may carry a fraction, so it is
+// compared at last_run's precision.
 function _schCompleted(s) {
   if (!s.last_run || !s.at_time) return false;
   const ran = Date.parse(s.last_run + "Z");
-  const due = Date.parse(s.at_time);
+  const due = Math.floor(Date.parse(s.at_time) / 1000) * 1000;
   return !isNaN(ran) && !isNaN(due) && ran >= due;
 }
 
