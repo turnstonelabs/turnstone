@@ -1243,7 +1243,8 @@ class TestStimulus:
         assert [t.get("_source") for t in tf[1:]] == ["idle_tasks", "idle_children"]
 
         bare = build_stimulus(ARM_BARE_CONTINUE, envelope=env, children=[])
-        assert TurnTime.from_meta(bare[0].pop("_time")) is not None
+        stored = bare[0].pop("_time")
+        assert TurnTime.from_meta(stored) is not None
         assert bare == [{"role": "user", "content": "continue"}]
         # A wake's own message carries its time too, as in production.
         for arm_turns in (nudge, no_caveat, tf):
