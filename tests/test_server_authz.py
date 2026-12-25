@@ -263,6 +263,9 @@ class _FakeSession:
         # False and the route falls through to the deferred-send list).
         self.dequeues: list[str] = []
 
+    def final_answer_text(self) -> str:
+        return ""
+
     def send(self, text: str, *, attachments: Any = None, send_id: Any = None) -> None:
         self.sends.append((text, attachments, send_id))
         if self.send_gate is not None:

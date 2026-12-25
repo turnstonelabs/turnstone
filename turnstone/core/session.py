@@ -314,6 +314,7 @@ from turnstone.core.trajectory import (
     TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
+    final_assistant_text,
     last_assistant_text,
     native_tokens_from,
     turn_from_dict,
@@ -3389,6 +3390,8 @@ class ChatSession:
         # reach a stopping point under context pressure; if it keeps working
         # past the advisory the send loop forces a compaction.
         self._compaction_advised = False
+        # The last answer compaction replaced; read by ``final_answer_text``.
+        self._compacted_answer = ""
         self.agent_max_turns = agent_max_turns
         self._chars_per_token = 4.0  # calibrated from API usage
         # The provider a request from this session replays native lanes to: the
@@ -16482,6 +16485,16 @@ class ChatSession:
             self._compaction_seq += 1
             return self._compaction_seq
 
+    def _last_assistant_turn(self) -> Turn | None:
+        return next((t for t in reversed(self.messages) if t.role is Role.ASSISTANT), None)
+
+    def final_answer_text(self) -> str:
+        """``final_assistant_text``, looking past a compaction summary."""
+        last = self._last_assistant_turn()
+        if last is not None and last.source == COMPACTION_SOURCE:
+            return self._compacted_answer
+        return final_assistant_text(self.messages)
+
     def _compact_messages(
         self,
         auto: bool = False,
@@ -17089,6 +17102,10 @@ class ChatSession:
         )
 
         def _publish_compaction(durable: list[Callable[[], None]]) -> None:
+            # Keep the real answer before the summary replaces it.
+            last = self._last_assistant_turn()
+            if last is not None and last.source != COMPACTION_SOURCE:
+                self._compacted_answer = final_assistant_text(self.messages)
             self.messages = compacted_messages
             # File contents are gone after compaction — force re-read before
             # edit_file.
