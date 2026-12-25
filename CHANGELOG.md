@@ -10,6 +10,16 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-12-24]
+
+### Security
+
+- **Pillow 13.0 or later is required (CVE-2026-112403).** Earlier releases can
+  write past a heap buffer when they decode a lossless JPEG at reduced scale,
+  which is how thumbnails and avatars decode an upload. Images built from the
+  lock have had 13.0.0 since 1.9.0; an install from PyPI could keep an older
+  Pillow.
+
 ## [2026-12-20]
 
 ### Changed

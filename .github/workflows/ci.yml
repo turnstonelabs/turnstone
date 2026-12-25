@@ -169,17 +169,18 @@ jobs:
       - run: uv sync --frozen --all-extras
       - run: uv pip install pip-audit
       - name: Security audit (dependencies)
-        # PYSEC-2025-183 (pyjwt): "weak encryption" — disputed by the
-        # supplier because the key length is chosen by the calling
-        # application, not the library.  Turnstone generates its JWT
-        # signing keys via the standard ``secrets`` module at
-        # operator-controlled strength (see ``turnstone/core/auth.py``),
-        # so the advisory does not apply.  pyjwt 2.12.1 is the current
-        # latest release; no fix version exists.
+        # CVE-2026-137940 (pillow): ImageMath crashes the process when it
+        # divides INT32_MIN by -1 with ``/`` or ``%``.  Turnstone's only
+        # ImageMath expression (``_to_8_bit_grey`` in
+        # ``turnstone/core/avatars.py``) uses ``!=`` and ``*``, so the
+        # advisory does not apply.  pillow 13.0.0 is the current latest
+        # release; the fix is due in 13.1.0, planned for 2027-01-02.
+        # Once the lock has it, drop this ignore and raise the pillow
+        # floor in pyproject.toml.
         run: >-
           uv export --no-emit-project --frozen
           | uv run pip-audit --strict --desc -r /dev/stdin
-          --ignore-vuln PYSEC-2025-183
+          --ignore-vuln CVE-2026-137940
 
   security-ts:
     runs-on: ubuntu-latest
