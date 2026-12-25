@@ -288,6 +288,12 @@ export class TurnstoneServer extends BaseClient {
 
   // -- High-level convenience -----------------------------------------------
 
+  /**
+   * Send a message and wait until its turn is over: from the event that brings
+   * the message into the conversation until the workstream next goes idle, fails
+   * or goes on to another message, or the timeout expires. If the turn is
+   * stopped or the event stream ends first, `errors` says so.
+   */
   async sendAndWait(
     message: string,
     wsId: string,
@@ -311,27 +317,66 @@ export class TurnstoneServer extends BaseClient {
       },
     };
 
-    // Open SSE stream BEFORE sending to avoid missing early events
     const timeoutMs = opts?.timeout ?? 600_000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const clientSendId = generateWsId();
+    let sent = false;
+    let begun = false;
+    let overtaken = false;
+    let stopped = false;
+    let answered = false;
+    let over = false;
+    let kept = [0, 0];
+    let state = "";
+
+    const stream = this.streamSSE<ServerEvent>(
+      `/v1/api/workstreams/${encodeURIComponent(wsId)}/events`,
+      { user_turn: 1 },
+      controller.signal,
+    );
+    async function* events() {
+      try {
+        yield* stream;
+      } catch (err) {
+        // A connection that breaks later ends the events like a closed one.
+        if (!sent || controller.signal.aborted) throw err;
+      }
+    }
 
     try {
-      // Start consuming the per-workstream SSE stream first
-      const events = this.streamSSE<ServerEvent>(
-        `/v1/api/workstreams/${encodeURIComponent(wsId)}/events`,
-        { user_turn: 1 },
-        controller.signal,
-      );
-
-      const sendResp = await this.send(message, wsId);
-      if (sendResp.status === "busy") {
-        result.errors.push("Workstream is busy");
-        return result;
-      }
-
-      for await (const event of events) {
+      for await (const event of events()) {
         opts?.onEvent?.(event);
+
+        if (!sent) {
+          // The stream is open, so nothing of the turn can be missed.
+          const { status } = await this.send(message, wsId, { clientSendId });
+          sent = true;
+          if (status !== "ok" && status !== "queued") {
+            result.errors.push(`The message was not taken: ${status}`);
+            return result;
+          }
+        }
+        if (!begun) {
+          // The message enters as a user turn, or between two steps of a
+          // running one.
+          const { client_send_ids: ids, meta } = event as {
+            client_send_ids?: string[];
+            meta?: { client_send_id?: string } | null;
+          };
+          begun =
+            ids?.includes(clientSendId) || meta?.client_send_id === clientSendId;
+          continue;
+        }
+
+        if (["content", "reasoning", "stream_end"].includes(event.type)) {
+          if (over) {
+            // The node asked again, and only the last attempt at a step counts.
+            result.contentParts.length = kept[0];
+            result.reasoningParts.length = kept[1];
+          }
+          over = event.type === "stream_end";
+        }
 
         switch (event.type) {
           case "content":
@@ -349,11 +394,46 @@ export class TurnstoneServer extends BaseClient {
           case "error":
             result.errors.push(event.message);
             break;
-          case "ws_state":
-            if (event.state === "idle") return result;
+          case "info":
+            // Precedes a stopped turn's idle state. "cancelled" can come after
+            // it.
+            stopped ||= event.message === "[Generation cancelled]";
+            break;
+          case "user_turn":
+            // No tool ran since the model began, so the answer was complete and
+            // the run goes on to a message that waited. The next state says how
+            // the turn ended.
+            overtaken = state === "thinking" && !event.source;
+            break;
+          case "stream_end":
+          case "thinking_stop":
+            // A model call that finishes sends both, one stopped by force only
+            // the first.
+            answered = event.type === "thinking_stop";
+            break;
+          case "state_change":
+            // The answer is complete only if the model finished and had the
+            // last word.
+            stopped ||=
+              event.state === "idle" && !(answered && state === "thinking");
+            state = event.state;
+            kept = [result.contentParts.length, result.reasoningParts.length];
+            if (overtaken || state === "idle" || state === "error") {
+              if (stopped) {
+                result.errors.push(
+                  "The turn stopped early; its answer may be incomplete",
+                );
+              }
+              return result;
+            }
             break;
         }
       }
+      result.errors.push(
+        sent
+          ? "The event stream ended before the turn did; read the answer from the history"
+          : "The event stream ended before the message was sent",
+      );
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         result.timedOut = true;

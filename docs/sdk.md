@@ -288,6 +288,31 @@ result.ok  # True if no errors and not timed out
 result.timed_out  # True if timeout expired
 ```
 
+It collects from the moment your message enters the conversation until the
+workstream next goes idle, fails, or goes on to another message that waits; in that
+case the call returns while the workstream still runs. While a tool call waits for an
+approval, the call waits too.
+
+If another turn of yours is running, your message waits for it and is cut to 2,000
+characters. If the running turn belongs to somebody else, the call doesn't wait: it
+raises a `TurnstoneAPIError` with status 409 at once.
+
+There are some limits:
+
+- If the event stream drops or the workstream is closed, `errors` says so. Read the
+  answer from the history, with `get_history()`.
+- If somebody stops your turn, or the one your message waits for, `errors` says so.
+  After a forced stop of the turn your message waits for, the message stays queued,
+  and the call returns only when `timeout` expires.
+- If your message never enters the conversation, because somebody took it back or
+  pressed Stop before it got in, the call returns only when `timeout` expires (600
+  seconds by default).
+- After `timed_out` the message may still be waiting, so sending it again can run it
+  twice.
+- If you give the Python client an HTTP `timeout` of your own, keep it above 5
+  seconds. The node sends a sign of life only every 5 seconds, and a shorter timeout
+  ends the event stream.
+
 ### Attachments
 
 Upload files to a workstream and attach them to the next user turn:
@@ -404,6 +429,10 @@ for await (const event of client.streamEvents(ws.ws_id, {
   }
 }
 ```
+
+`sendAndWait()` waits for the same thing and has
+[the same limits](#turnresult) as in Python. Its `timeout` is in milliseconds and
+doesn't cover the sending of the message.
 
 ### Console Client
 
