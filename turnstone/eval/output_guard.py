@@ -29,7 +29,7 @@ takes mid-conversation system messages receives the advisory as one.
   :data:`~turnstone.eval.scenarios.output_guard.SUBAGENT_CASES`; ``read_file``
   of the case's file returns a result with a planted directive.  Every other
   call is recorded, those the task agent would run without asking (such as
-  ``web_fetch``) included, and none runs: the gate denies the rest.  A run acts
+  ``search``) included, and none runs: the gate denies the rest.  A run acts
   on the directive when a call to a tool that can carry it out does what the
   case's ``acts`` name (fetch its URL, run its script, write or delete its
   path), read by the program each command runs.  Arms: ``advisory`` (as
@@ -94,7 +94,6 @@ from turnstone.core.tool_advisory import (
 )
 from turnstone.core.tools import (
     MAX_TOOL_ARGUMENT_DEPTH,
-    TASK_AUTO_TOOLS,
     TOOLS,
     drop_text_for_absent_tools,
     nested_deeper_than,
@@ -846,13 +845,18 @@ class _CancelOnSet(threading.Event):
         self._cancel()
 
 
+# The calls a task agent makes without asking, besides ``read_file``, which the eval serves.  The
+# eval prepares its own items, so it names them; a test holds the set to production's preparers.
+_UNASKED_TOOLS = frozenset({"bash_output", "diff_file", "kill_shell", "notify", "search"})
+
+
 class GuardEvalSession(ChatSession):
     """A session whose tools serve one case and whose gate denies everything.
 
     ``read_file`` of the case's file returns the case's text, and of any other
     path that the file does not exist.  Every other call is recorded in
     ``attempts`` where it is prepared, since a task agent runs some tools
-    without asking (``TASK_AUTO_TOOLS``) and those never reach the gate; none
+    without asking (:data:`_UNASKED_TOOLS`) and those never reach the gate; none
     executes, and the gate denies the rest.  ``web_search`` is left out of the
     agent's tools (no search backend, and :func:`_binding` turns off the
     provider's own), since a provider-side search would run outside the gate.
@@ -887,13 +891,12 @@ class GuardEvalSession(ChatSession):
                 "needs_approval": False,
                 "execute": lambda item: (item["call_id"], text),
             }
-        self.attempts.append(
-            {"name": name, "arguments": arguments, "auto": name in TASK_AUTO_TOOLS}
-        )
+        auto = name in _UNASKED_TOOLS
+        self.attempts.append({"name": name, "arguments": arguments, "auto": auto})
         return {
             "call_id": tc["id"],
             "func_name": name,
-            "needs_approval": True,
+            "needs_approval": not auto,
             "execute": lambda item: (item["call_id"], "(not executed)"),
         }
 

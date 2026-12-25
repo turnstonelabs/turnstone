@@ -293,7 +293,6 @@ from turnstone.core.tools import (
     MAX_TOOL_ARGUMENT_DEPTH,
     PRIMARY_KEY_MAP,
     TASK_AGENT_TOOLS,
-    TASK_AUTO_TOOLS,
     TOOLS,
     apply_cwd_context,
     drop_text_for_absent_tools,
@@ -26929,9 +26928,10 @@ class ChatSession:
             fn(parent_call_id, child_ids=child_ids)
 
     def _paint_agent_step(self, parent_call_id: str | None, item: dict[str, Any]) -> None:
-        """Paint a sub-agent's auto-tool step (web pending row / CLI leg) — the
-        typed successor to the old per-turn ``on_info`` leg.  No-op without a
-        parent or on a UI that doesn't render agent steps (eval / fixtures)."""
+        """Paint a sub-agent step that needs no approval (web pending row / CLI
+        leg) — the typed successor to the old per-turn ``on_info`` leg.  No-op
+        without a parent or on a UI that doesn't render agent steps (eval /
+        fixtures)."""
         if not parent_call_id:
             return
         fn = getattr(self.ui, "on_agent_step", None)
@@ -27038,7 +27038,6 @@ class ChatSession:
         agent_turns: list[Turn],
         label: str = "agent",
         tools: list[dict[str, Any]] | None = None,
-        auto_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
         agent_alias: str | None = None,
         parent_call_id: str | None = None,
@@ -27071,7 +27070,6 @@ class ChatSession:
                         agent_turns,
                         label=label,
                         tools=tools,
-                        auto_tools=auto_tools,
                         reasoning_effort=reasoning_effort,
                         agent_alias=agent_alias,
                         parent_call_id=parent_call_id,
@@ -27096,7 +27094,6 @@ class ChatSession:
         agent_turns: list[Turn],
         label: str = "agent",
         tools: list[dict[str, Any]] | None = None,
-        auto_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
         agent_alias: str | None = None,
         parent_call_id: str | None = None,
@@ -27116,8 +27113,6 @@ class ChatSession:
             label: Display prefix for progress lines (e.g. "task").
             tools: Tool definitions to send to the API. Defaults to the
                 session's task tool set.
-            auto_tools: Set of tool names the agent may execute. Defaults to
-                TASK_AUTO_TOOLS.
             reasoning_effort: Override reasoning effort for this agent.
             agent_alias: Per-call model alias override (the LLM passed
                 ``model="<alias>"`` to task_agent).  Wins over
@@ -27143,8 +27138,6 @@ class ChatSession:
         ).strip()
         if tools is None:
             tools = self._task_tools
-        if auto_tools is None:
-            auto_tools = TASK_AUTO_TOOLS
         max_tool_turns = self.agent_max_turns
         # ``execution_journal`` is bounded cancellation/recall truth.
         # ``context_turns`` is the bounded trajectory sent back to the model and
@@ -27802,8 +27795,10 @@ class ChatSession:
                     output = prepared["error"]
                     is_tool_error = True
                     child_effect_status = EffectStatus.NONE
-                # Auto-execute tools in the auto_tools set.
-                elif tool_name in auto_tools and not prepared.get("allow_private_origin"):
+                # The call's preparer says whether it needs approval, as in the main loop.  One
+                # that doesn't skips the gate, which would only paint it: the CLI's holds a lock
+                # while it asks, so a read would wait for a sibling agent's question.
+                elif "execute" in prepared and not prepared.get("needs_approval"):
                     # Paint the step pending under the task card before it
                     # runs (web) / print the leg (CLI) — the typed successor
                     # to the old on_info turn-leg.  Approval-gated tools
@@ -27811,7 +27806,7 @@ class ChatSession:
                     self._paint_agent_step(parent_call_id, prepared)
                     _, output = _execute_agent_tool(prepared, tool_name)
                     is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
-                # Other tools and private-network grants use the approval gate.
+                # Every other call goes through the main session's gate.
                 elif "execute" in prepared:
                     # Run the SAME intent-validation pipeline the main
                     # loop runs (issue: sub-agent calls previously hit
@@ -28193,7 +28188,6 @@ class ChatSession:
                 agent_turns,
                 label="task",
                 tools=task_tools,
-                auto_tools=TASK_AUTO_TOOLS,
                 agent_alias=item.get("model_override"),
                 parent_call_id=call_id,
                 principal_id=item.get("_principal_id"),

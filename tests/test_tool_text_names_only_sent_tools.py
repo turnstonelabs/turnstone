@@ -241,7 +241,6 @@ class TestAnAgentsRequest:
             [Turn.system("task identity"), Turn.user("look it up")],
             label="task",
             tools=own_list,
-            auto_tools={"read_file"},
             parent_call_id="task-parent",
             principal_id="user-a",
         )

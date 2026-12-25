@@ -11,6 +11,35 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-25]
+
+> **Before upgrading:** task agents now ask before they fetch a page or search
+> the web (#1296). A run that nobody watches stops at that question and waits,
+> by default without end: a scheduled run, a Discord or Slack conversation whose
+> person has left, a coordinator's child. It keeps its place on the node while
+> it waits, so a schedule can fill the node (see [Approvals in a scheduled
+> run](docs/console.md#approvals-in-a-scheduled-run)). If you approve
+> `task_agent` by name so that such runs go on (an `allow` policy,
+> `auto_approve_tools` on a schedule or workstream, a skill's allowed tools),
+> add `web_fetch` and `web_search` there. With `tools.allow_private_network` on,
+> approving `web_fetch` beforehand also covers addresses inside your network,
+> which agents asked about until now. A run that approves every tool call
+> doesn't stop.
+
+### Security
+
+- **A task agent's `web_fetch` and `web_search` go through the approval gate
+  (#1296).** They ran without a question, so an admin's `deny` policy held in a
+  conversation but not in its agents, and a page that an agent read could steer
+  it to any public URL. Admin policies, auto-approve lists, "Always", Smart
+  Approvals and then a person now decide on them, as on the conversation's own
+  calls. "Always" on one question covers the conversation and its agents. The
+  intent judge, on by default, rates each of these calls, approved beforehand or
+  not. That is one to five requests to its model per call, since it may look at
+  files first. Calls that never ask, such as reading or searching files, still
+  run at once. A search that the model's provider runs itself, as with Claude
+  models, still asks nobody, in a conversation or in an agent.
+
 ## [2026-12-24]
 
 ### Security
