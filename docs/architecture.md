@@ -39,6 +39,7 @@ turnstone/
     session_manager.py Workstream lifecycle, deferred create, state publication
     session_ui_base.py Shared SSE state, concurrent approval cycles, verdict bookkeeping
     trajectory.py     Canonical provider-neutral Turn trajectory and effect metadata
+    child_report.py   What a child workstream answered or did, read from its stored rows
     model_turn.py     ModelLane binding + the single lower/sample/re-ingest boundary
     model_backend_auth.py Per-call static/dynamic model-backend credential policy
     model_oauth.py    Model token mints, alias cache keys, memoization, and refusal causes
@@ -1967,7 +1968,7 @@ conversations
   event_id      BIGINT               -- per-workstream SSE resume cursor
   is_error      BOOLEAN
   attachments   TEXT                 -- ordered content-addressed refs
-  meta          TEXT                 -- source/effect/preview/time/model provenance
+  meta          TEXT                 -- source/effect/preview/time/early finish/model provenance
   commit_key    TEXT                 -- nullable idempotent live-row identity
 
   UNIQUE (ws_id, commit_key) WHERE commit_key IS NOT NULL

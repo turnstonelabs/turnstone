@@ -9,6 +9,7 @@ storage-call path.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -34,6 +35,7 @@ from turnstone.core.auth import JWT_AUD_CONSOLE, validate_jwt
 from turnstone.core.child_event_bus import ChildEventBus
 from turnstone.core.http_failures import UPSTREAM_NO_REPLY_CODE
 from turnstone.core.storage._schema import workstreams
+from turnstone.core.trajectory import EarlyFinish
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1636,6 +1638,97 @@ def test_inspect_raises_when_a_terminal_childs_config_cannot_be_read(
     assert str(excinfo.value.__cause__) == "storage down"
 
 
+@pytest.mark.parametrize("state", ["idle", "error", "closed"])
+def test_inspect_says_when_a_terminal_childs_last_reply_is_no_answer(populated_storage, state):
+    """A cut reply reads like an answer, and the mark on its row stays private."""
+    populated_storage.update_workstream_state("child-a", state)
+    populated_storage.save_message("child-a", "user", "what's the answer?")
+    _save_reply(populated_storage, "the answer is", finish=EarlyFinish.LENGTH)
+    result = _make_read_client(populated_storage).inspect("child-a")
+    assert result["outcome"] == (
+        "did not finish: its last reply was cut at the model's length limit"
+    )
+    assert result["messages"][-1] == {"role": "assistant", "content": "the answer is"}
+
+
+def test_inspect_gives_a_failed_child_one_reason(populated_storage):
+    """Its rows end with the Stop of the run before, which isn't why this one failed."""
+    populated_storage.update_workstream_state("child-a", "error")
+    populated_storage.save_workstream_config("child-a", {"last_error": "RateLimitError: 429"})
+    populated_storage.save_message("child-a", "user", "do the task")
+    _save_reply(populated_storage, "Half", finish=EarlyFinish.STOPPED)
+    populated_storage.save_message("child-a", "user", "go on")
+    result = _make_read_client(populated_storage).inspect("child-a")
+    assert (result["last_error"], result["outcome"]) == ("RateLimitError: 429", "did not finish")
+
+
+def test_inspect_says_nothing_of_a_child_that_finished_or_still_works(populated_storage):
+    client = _make_read_client(populated_storage)
+    populated_storage.save_message("child-a", "user", "what's the answer?")
+    populated_storage.save_message("child-a", "assistant", "the answer is 42")
+    assert "outcome" not in client.inspect("child-a")
+    populated_storage.save_message("child-b", "assistant", "on it")
+    populated_storage.save_message("child-b", "user", "and hurry")
+    assert "outcome" not in client.inspect("child-b")
+
+
+@pytest.mark.parametrize("message_limit", [0, 1, 20])
+def test_inspect_says_that_a_child_without_a_word_did_not_finish(populated_storage, message_limit):
+    """A Stop or a failure before its first word leaves only the task."""
+    populated_storage.save_message("child-a", "user", "do the task")
+    result = _make_read_client(populated_storage).inspect("child-a", message_limit=message_limit)
+    assert result["outcome"] == "did not finish: its record ends without an answer"
+
+
+def test_inspect_judges_by_more_rows_than_it_returns(populated_storage):
+    """``message_limit=1`` returns only the note behind the last of twelve
+    parallel calls, and none of the rows it reads is the reply that made them."""
+    populated_storage.save_message("child-a", "user", "do the task")
+    _save_reply(populated_storage, "I run them.", *["bash"] * 12)
+    for n in range(12):
+        populated_storage.save_message(
+            "child-a",
+            "tool",
+            "Cancelled by user.",
+            tool_call_id=f"c{n}",
+            is_error=True,
+            meta=json.dumps({"effect_status": "unknown", "finish": "cancelled"}),
+        )
+    populated_storage.save_message("child-a", "system", "it exited", source="watch_triggered")
+    result = _make_read_client(populated_storage).inspect("child-a", message_limit=1)
+    assert [m["role"] for m in result["messages"]] == ["system"]
+    assert result["outcome"] == "did not finish: it was stopped"
+
+
+def test_inspect_does_not_judge_by_notes_and_wakes_alone(populated_storage):
+    """The answer is out of reach of ``message_limit=1`` here, behind notes, a
+    wake and a compaction's row, which the read counts but doesn't return."""
+    populated_storage.save_message("child-a", "user", "what's the answer?")
+    populated_storage.save_message("child-a", "assistant", "the answer is 42")
+    roles = {"compaction": "assistant", "system_nudge": "user"}
+    for source in [*["watch_triggered"] * 5, "compaction", "system_nudge", *["cron"] * 4]:
+        populated_storage.save_message(
+            "child-a", roles.get(source, "system"), "it exited", source=source
+        )
+    client = _make_read_client(populated_storage)
+    assert "outcome" not in client.inspect("child-a", message_limit=1)
+    assert "outcome" not in client.inspect("child-a")
+
+
+def test_inspect_does_not_judge_a_child_that_has_new_work(dispatch_storage):
+    """Its row still reads ``idle`` until the turn for the new message begins."""
+    dispatch_storage.save_message(DISPATCHED_HEX, "user", "do the task")
+    dispatch_storage.save_message(
+        DISPATCHED_HEX, "assistant", "Half", meta=json.dumps({"finish": "cancelled"})
+    )
+    client = _dispatch_client(dispatch_storage)
+    assert client.inspect(DISPATCHED_HEX)["outcome"] == "did not finish: it was stopped"
+    assert client.send(DISPATCHED_HEX, "go on")["status"] == "ok"
+    result = client.inspect(DISPATCHED_HEX)
+    assert result["state"] == "starting"
+    assert "outcome" not in result
+
+
 def test_inspect_live_falls_back_to_persisted_tokens(populated_storage):
     """live block carries tokens=0 for an idle child whose node hasn't
     published a fresh tick — fall back to SUM(usage_events) so the
@@ -2724,10 +2817,64 @@ def test_wait_ends_with_the_read_error_when_a_tick_cannot_read(
 # wait_for_workstream — last-message bundling
 # ---------------------------------------------------------------------------
 #
-# Each terminal child's last assistant turn (or a status sentinel) is
-# bundled inline so the coord LLM doesn't need a follow-up
+# Each terminal child's answer (or what it did without one, or a status
+# sentinel) is bundled inline so the coord LLM doesn't need a follow-up
 # inspect_workstream round-trip per ws.  The fields are additive
 # (``message`` / ``truncated``), so existing wait tests stay green.
+
+UNREADABLE = (
+    "(this workstream's record could not be read, so its outcome is UNKNOWN; "
+    "try inspect_workstream)"
+)
+
+
+def _save_reply(
+    storage: SQLiteBackend, text: str, *tools: str, finish: EarlyFinish | None = None
+) -> None:
+    """Store a reply of ``child-a`` as its session does, calling *tools* as ``c0``, ``c1``, …"""
+    calls = [
+        {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+        for i, name in enumerate(tools)
+    ]
+    storage.save_message(
+        "child-a",
+        "assistant",
+        text,
+        tool_calls=json.dumps(calls) if calls else None,
+        meta=json.dumps({"finish": finish.value}) if finish else None,
+    )
+
+
+def _wait_entry(storage: SQLiteBackend) -> dict[str, Any]:
+    """What a completed wait on ``child-a`` returns for it."""
+    result = _make_read_client(storage).wait_for_workstream(["child-a"], timeout=5, mode="any")
+    assert result["complete"] is True  # an incomplete wait nulls every message anyway
+    entry: dict[str, Any] = result["results"]["child-a"]
+    assert entry["truncated"] is False
+    return entry
+
+
+def _wait_message(storage: SQLiteBackend) -> str | None:
+    message: str | None = _wait_entry(storage)["message"]
+    return message
+
+
+def test_wait_for_workstream_says_apart_from_the_message_that_a_child_did_not_finish(
+    populated_storage,
+):
+    """A child writes its answer itself, and can put the framework's own words
+    into it.  Only the entry's ``outcome`` says how it ended, and a finished
+    child's entry has none."""
+    populated_storage.save_message("child-a", "user", "deploy it")
+    _save_reply(populated_storage, "Deploying.", finish=EarlyFinish.STOPPED)
+    stopped = _wait_entry(populated_storage)
+    assert stopped["outcome"] == "did not finish"
+
+    populated_storage.save_message("child-a", "user", "go on")
+    _save_reply(populated_storage, stopped["message"])
+    finished = _wait_entry(populated_storage)
+    assert finished["message"] == stopped["message"]
+    assert set(finished) == {"state", "tokens", "updated", "name", "message", "truncated"}
 
 
 def test_wait_for_workstream_idle_returns_last_assistant_message(populated_storage):
@@ -2743,55 +2890,96 @@ def test_wait_for_workstream_idle_returns_last_assistant_message(populated_stora
     assert snap["truncated"] is False
 
 
-def test_wait_for_workstream_idle_walks_past_trailing_tool_messages(populated_storage):
-    """The most recent assistant turn often sits behind a few tool
-    messages (assistant emits tool_calls → tool results land → final
-    assistant content follows).  The walk must skip non-assistant
-    rows when picking the last assistant content."""
+def test_wait_for_workstream_reports_a_child_stopped_during_a_command(populated_storage):
+    """A stopped child is ``idle`` like a finished one.  What it said before
+    the command reads like success, so the message says first that it did not
+    finish, and then what it did."""
     populated_storage.save_message("child-a", "user", "do the thing")
-    populated_storage.save_message("child-a", "assistant", "calling tool")
-    populated_storage.save_message("child-a", "tool", "tool output", tool_call_id="t1")
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    # The assistant message above is the most recent assistant turn —
-    # the trailing tool row must not block extraction.
-    assert result["results"]["child-a"]["message"] == "calling tool"
-
-
-def test_wait_for_workstream_idle_skips_empty_assistant_with_tool_calls(populated_storage):
-    """An assistant message with empty content + only tool_calls isn't
-    a final answer — walk further back for the last assistant message
-    that actually has text."""
-    populated_storage.save_message("child-a", "user", "first turn")
-    populated_storage.save_message("child-a", "assistant", "first assistant reply")
-    populated_storage.save_message("child-a", "user", "second turn")
+    _save_reply(populated_storage, "I write it.", "write_file")
+    populated_storage.save_message("child-a", "tool", "ok", tool_call_id="c0")
+    _save_reply(populated_storage, "Now the tests; all looks good.", "bash")
     populated_storage.save_message(
-        "child-a", "assistant", "", tool_calls='[{"id": "t1", "name": "x"}]'
+        "child-a",
+        "tool",
+        "Cancelled by user.",
+        tool_call_id="c0",
+        is_error=True,
+        meta=json.dumps({"effect_status": "unknown", "finish": "cancelled"}),
     )
-    populated_storage.save_message("child-a", "tool", "tool result", tool_call_id="t1")
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    # Last assistant with non-empty content is the FIRST assistant message
-    # — the empty-content tool-calls assistant must be skipped.
-    assert result["results"]["child-a"]["message"] == "first assistant reply"
+    assert _wait_message(populated_storage) == (
+        "(this workstream did not finish: it was stopped)\n"
+        "Completed: write_file.\n"
+        "Outcome UNKNOWN: bash. Those actions may have completed, partially executed, or caused "
+        "side effects; reconcile before re-running.\n"
+        "Its last words: Now the tests; all looks good."
+    )
 
 
-def test_wait_for_workstream_idle_no_assistant_returns_sentinel(populated_storage):
-    """A workstream that reaches idle without an assistant turn in the
-    tail (rare but possible for a freshly registered ws closed before
-    generation, or a long-running ws whose final assistant message is
-    buried beyond the tail window) gets a hedged sentinel rather than
-    null — the model can distinguish 'no recent output' from 'still
-    running'."""
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    snap = result["results"]["child-a"]
-    assert snap["state"] == "idle"
-    # No messages were saved for child-a in this test — sentinel kicks in.
-    # Wording is hedged ("recent") because the tail-only walk can't
-    # actually prove no assistant output exists in the full history.
-    assert snap["message"] == "(no recent assistant output)"
-    assert snap["truncated"] is False
+@pytest.mark.parametrize(
+    ("finish", "why"),
+    [
+        (EarlyFinish.LENGTH, "its last reply was cut at the model's length limit"),
+        (EarlyFinish.FILTERED, "its last reply was stopped by a content filter"),
+        (EarlyFinish.STOPPED, "it was stopped"),
+    ],
+)
+def test_wait_for_workstream_reports_a_reply_that_ended_early(populated_storage, finish, why):
+    populated_storage.save_message("child-a", "user", "what's the answer?")
+    _save_reply(populated_storage, "the answer is", finish=finish)
+    assert _wait_message(populated_storage) == (
+        f"(this workstream did not finish: {why})\n"
+        "Its record shows no tool call.\n"
+        "Its last words: the answer is"
+    )
+
+
+@pytest.mark.parametrize(
+    "last_words", ["The port is 8080.", "I stop here. Still to do: ask the server."]
+)
+def test_wait_for_workstream_quotes_a_reply_that_may_only_be_a_pause(populated_storage, last_words):
+    """The child was told that a compaction was near, and to answer now if it
+    could or else to say where to resume.  No compaction came, so nothing
+    shows which of the two it did: a real final answer and an interim state
+    read the same."""
+    populated_storage.save_message("child-a", "user", "which port is it?")
+    _save_reply(populated_storage, "I look.", "bash")
+    populated_storage.save_message("child-a", "tool", "PORT=8080", tool_call_id="c0")
+    populated_storage.save_message("child-a", "system", "wrap up", source="compaction_pending")
+    _save_reply(populated_storage, last_words, finish=EarlyFinish.PAUSED)
+    entry = _wait_entry(populated_storage)
+    assert entry["outcome"] == "may not have finished"
+    assert entry["message"] == (
+        "(this workstream may not have finished: it was asked to pause so that its context could "
+        "be compacted, and did not go on, so its last words may be its answer or only an interim "
+        "state)\n"
+        "Completed: bash.\n"
+        f"Its last words: {last_words}"
+    )
+
+
+def test_wait_for_workstream_says_that_unfinished_work_followed_an_answer(populated_storage):
+    """Somebody else's message can start more work before the coordinator has
+    read the first answer, and a Stop then ends it without another one."""
+    populated_storage.save_message("child-a", "user", "first turn")
+    _save_reply(populated_storage, "first assistant reply")
+    populated_storage.save_message("child-a", "user", "second turn")
+    _save_reply(populated_storage, "", "bash")
+    populated_storage.save_message("child-a", "tool", "ok", tool_call_id="c0")
+    assert _wait_message(populated_storage) == (
+        "(this workstream did not finish: its record ends without an answer)\n"
+        "It had answered before; inspect_workstream may show that reply.\n"
+        "Completed: bash."
+    )
+
+
+@pytest.mark.parametrize("state", ["idle", "error"])
+def test_wait_for_workstream_without_a_record_is_an_unknown_outcome(populated_storage, state):
+    """No stored messages don't mean that the child did nothing."""
+    populated_storage.update_workstream_state("child-a", state)
+    assert _wait_message(populated_storage) == (
+        "(this workstream did not finish: no messages are stored for it)\n"
+        "What it did, if anything, is UNKNOWN."
+    )
 
 
 def test_wait_for_workstream_error_returns_last_assistant_message(populated_storage):
@@ -2808,40 +2996,36 @@ def test_wait_for_workstream_error_returns_last_assistant_message(populated_stor
     assert snap["message"] == "partial output before crash"
 
 
-def test_wait_for_workstream_error_with_no_output_returns_sentinel(populated_storage):
-    """When error fires with no assistant content in the tail (e.g. a
-    pre-flight provider auth failure that crashes before the model
-    speaks, or a >18-parallel-tool-call burst whose only assistant
-    row carries empty content), the same hedged sentinel applies.
-    The wording deliberately doesn't claim 'before producing output'
-    — the tail-only walk can't prove that.
-    """
-    populated_storage.update_workstream_state("child-a", "error")
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    snap = result["results"]["child-a"]
-    assert snap["state"] == "error"
-    assert snap["message"] == "(no recent assistant output)"
-    assert snap["truncated"] is False
-
-
-def test_wait_for_workstream_error_prefers_persisted_last_error(populated_storage):
+def test_wait_for_workstream_error_puts_the_persisted_last_error_first(populated_storage):
     """When the worker thread persists ``last_error`` on a crash (e.g.
-    provider 429 after retry exhaustion, model misconfig), the error
-    text wins over the assistant tail — the actual cause is more
-    actionable than a half-finished prior turn."""
+    provider 429 after retry exhaustion, model misconfig), the message
+    starts with the actual cause and goes on with what the child did."""
     populated_storage.update_workstream_state("child-a", "error")
-    populated_storage.save_message("child-a", "assistant", "partial output before crash")
+    populated_storage.save_message("child-a", "user", "do the thing")
+    _save_reply(populated_storage, "I write it.", "write_file")
+    populated_storage.save_message("child-a", "tool", "ok", tool_call_id="c0")
     populated_storage.save_workstream_config(
         "child-a",
         {"last_error": "RateLimitError: 429 too many requests after 5 retries"},
     )
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    snap = result["results"]["child-a"]
-    assert snap["state"] == "error"
-    assert snap["message"] == "RateLimitError: 429 too many requests after 5 retries"
-    assert snap["truncated"] is False
+    assert _wait_message(populated_storage) == (
+        "RateLimitError: 429 too many requests after 5 retries\n"
+        "Completed: write_file.\n"
+        "Its last words: I write it."
+    )
+
+
+def test_wait_for_workstream_error_says_that_it_followed_an_answer(populated_storage):
+    """A wake that fails puts the child in ``error`` behind an answer that
+    still stands and that the coordinator may not have read."""
+    populated_storage.update_workstream_state("child-a", "error")
+    populated_storage.save_message("child-a", "user", "what's the answer?")
+    _save_reply(populated_storage, "the answer is 42")
+    populated_storage.save_message("child-a", "user", "", source="system_nudge")
+    populated_storage.save_workstream_config("child-a", {"last_error": "RateLimitError: 429"})
+    assert _wait_message(populated_storage) == (
+        "RateLimitError: 429\nIt had answered before; inspect_workstream may show that reply."
+    )
 
 
 def test_wait_for_workstream_error_falls_back_to_assistant_when_no_last_error(populated_storage):
@@ -2858,23 +3042,17 @@ def test_wait_for_workstream_error_falls_back_to_assistant_when_no_last_error(po
     assert snap["message"] == "partial output before crash"
 
 
-def test_wait_for_workstream_error_whose_last_error_cannot_be_read_has_no_message(
+def test_wait_for_workstream_error_whose_last_error_cannot_be_read_says_so(
     populated_storage, monkeypatch
 ):
-    """A failed last-error read is ``message: null``, the wait's mark for
-    a message it couldn't read.  The assistant tail would report the
-    child's last turn as if no error text were stored."""
+    """The child's last text would pass for its result if the failed read of
+    its error were taken for "no error stored"."""
     populated_storage.update_workstream_state("child-a", "error")
     populated_storage.save_message("child-a", "assistant", "partial output before crash")
     populated_storage.save_workstream_config("child-a", {"last_error": "RateLimitError: 429"})
     _fail_config_reads(monkeypatch, populated_storage)
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    assert result["complete"] is True  # an incomplete wait nulls every message anyway
-    snap = result["results"]["child-a"]
-    assert snap["state"] == "error"
-    assert snap["message"] is None
-    assert snap["truncated"] is False
+    entry = _wait_entry(populated_storage)
+    assert (entry["message"], entry["outcome"]) == (UNREADABLE, "UNKNOWN")
 
 
 def test_wait_for_workstream_closed_returns_sentinel(populated_storage):
@@ -2940,23 +3118,28 @@ def test_wait_for_workstream_returns_a_long_message_whole(populated_storage):
     assert snap["truncated"] is False
 
 
-def test_wait_for_workstream_storage_failure_leaves_message_null(populated_storage, monkeypatch):
+@pytest.mark.parametrize(
+    ("last_error", "message"),
+    [("", UNREADABLE), ("RateLimitError: 429", f"RateLimitError: 429\n{UNREADABLE}")],
+    ids=["idle", "error"],
+)
+def test_wait_for_workstream_whose_rows_cannot_be_read_says_so(
+    populated_storage, monkeypatch, caplog, last_error, message
+):
     """A transient storage error during the message read must not
     fail the wait — the coord still gets state/tokens/updated, and
-    the per-ws ``message`` collapses to None so the model can fall
-    back to inspect."""
-    populated_storage.update_workstream_state("child-a", "idle")
+    the per-ws ``message`` says that nobody knows how it went."""
+    populated_storage.update_workstream_state("child-a", "error" if last_error else "idle")
+    populated_storage.save_workstream_config("child-a", {"last_error": last_error})
+    populated_storage.save_message("child-a", "assistant", "the answer is 42")
 
     def _broken_load(*_a, **_kw):
         raise RuntimeError("simulated storage outage")
 
     monkeypatch.setattr(populated_storage, "load_messages", _broken_load)
-    client = _make_read_client(populated_storage)
-    result = client.wait_for_workstream(["child-a"], timeout=5, mode="any")
-    snap = result["results"]["child-a"]
-    assert snap["state"] == "idle"
-    assert snap["message"] is None
-    assert snap["truncated"] is False
+    with caplog.at_level(logging.WARNING):
+        assert _wait_message(populated_storage) == message
+    assert any("read=child_report" in record.getMessage() for record in caplog.records)
 
 
 def test_wait_for_workstream_does_not_pollute_progress_callback(populated_storage):
@@ -3138,7 +3321,9 @@ def test_a_spawn_that_dispatched_no_message_records_nothing(
     result = client.wait_for_workstream([DISPATCHED_HEX], timeout=5, mode="any")
     assert result["complete"] is True
     assert result["results"][DISPATCHED_HEX]["state"] == "idle"
-    assert result["results"][DISPATCHED_HEX]["message"] == "(no recent assistant output)"
+    assert result["results"][DISPATCHED_HEX]["message"].startswith(
+        "(this workstream did not finish: no messages are stored for it)"
+    )
 
 
 def test_a_send_that_starts_a_fresh_turn_reports_the_child_starting(dispatch_storage):
@@ -3818,29 +4003,19 @@ def test_fit_wait_result_stays_within_budget_for_odd_entry_shapes():
     assert _fit_wait_result(marked, budget=10) == _wait_result_json(marked)
 
 
-def test_fit_wait_result_keeps_status_texts_whole_first():
-    """A closed child's, an unknown id's or a silent child's status text stays whole before any
-    other message, so it never reads as a cut message while anything can stay whole."""
-    from turnstone.console.coordinator_client import (
-        _WAIT_SENTINEL_CLOSED,
-        _WAIT_SENTINEL_NO_RECENT_ASSISTANT,
-        _WAIT_SENTINEL_NOT_FOUND,
-        _fit_wait_result,
-        _wait_result_json,
-    )
+@pytest.mark.parametrize("name", ["NOT_FOUND", "NO_RECORD", "UNREADABLE"])
+def test_fit_wait_result_keeps_a_status_text_whole_before_a_shorter_answer(name):
+    """With room for one of the two, the smallest-first rule alone would cut the status text, which
+    would then read as a message to read again.  (A closed child's is shorter than the mark of a
+    cut, so it is never cut.)"""
+    from turnstone.console import coordinator_client
 
-    statuses = {
-        "closed": _WAIT_SENTINEL_CLOSED,
-        "gone": _WAIT_SENTINEL_NOT_FOUND,
-        "quiet": _WAIT_SENTINEL_NO_RECENT_ASSISTANT,
-    }
-    result = _wait_result_with({**statuses, "long": "z" * 10_000})
-    long_cut = {**result["results"]["long"], "message": "", "truncated": True}
-    expected = {**result, "results": {**result["results"], "long": long_cut}}
-    expected["results"]["long"]["message_chars"] = 10_000
-    budget = len(_wait_result_json(expected)) + 50
-    expected["results"]["long"]["message"] = "z" * 50
-    assert _fit_wait_result(result, budget=budget) == _wait_result_json(expected)
+    status = getattr(coordinator_client, f"_WAIT_SENTINEL_{name}")
+    result = _wait_result_with({"status": status, "done": "z" * (len(status) - 1)})
+    budget = len(coordinator_client._wait_result_json(result)) - 1
+    entries = json.loads(coordinator_client._fit_wait_result(result, budget=budget))["results"]
+    assert entries["status"] == result["results"]["status"]
+    assert entries["done"]["truncated"] is True
 
 
 def test_json_text_chars_measures_with_the_serializer_the_result_uses():
@@ -3864,6 +4039,7 @@ def test_wait_states_leave_out_the_message_fields():
             "message": "x",
             "truncated": True,
             "message_chars": 9,
+            "outcome": "did not finish",
         },
         "b": {"state": "starting", "tokens": 0, "dispatch_age_s": 4, "message": None},
     }
@@ -3893,35 +4069,6 @@ def test_json_text_prefix_stops_before_an_escape_that_would_overflow():
     assert _json_text_prefix(astral, 12) == "x"
     assert _json_text_prefix(astral, 13) == astral
     assert _json_text_prefix("anything", 0) == ""
-
-
-def test_last_assistant_text_returns_content_when_present(populated_storage):
-    """Pins the third leg of the tri-state contract: a populated tail
-    returns the actual assistant content string (not ``""``, not
-    ``None``).  Integration tests cover this through enrichment, but a
-    direct unit test makes the contract harder to break in a refactor."""
-    from turnstone.console.coordinator_client import _last_assistant_text
-
-    populated_storage.save_message("child-a", "user", "hello")
-    populated_storage.save_message("child-a", "assistant", "hi back")
-    assert _last_assistant_text(populated_storage, "child-a") == "hi back"
-
-
-def test_last_assistant_text_returns_empty_when_no_messages(populated_storage):
-    from turnstone.console.coordinator_client import _last_assistant_text
-
-    # child-a has no messages saved.
-    assert _last_assistant_text(populated_storage, "child-a") == ""
-
-
-def test_last_assistant_text_returns_none_on_storage_failure(populated_storage, monkeypatch):
-    from turnstone.console.coordinator_client import _last_assistant_text
-
-    def _broken(*_a, **_kw):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(populated_storage, "load_messages", _broken)
-    assert _last_assistant_text(populated_storage, "child-a") is None
 
 
 # ---------------------------------------------------------------------------
@@ -4671,12 +4818,14 @@ def test_format_inspect_tiered_skeleton_keeps_terminal_state_fields():
         "skill_id": "researcher",
         "messages": [{"role": "user", "content": [fat_block] * 10} for _ in range(50)],
         "close_reason": "task complete: report attached",
+        "outcome": "did not finish: it was stopped",
         "live": None,  # filtered by truthy check
     }
     out = _format_inspect_tiered(result)
     parsed = json.loads(out)
     assert parsed["_tier"] == "skeleton"
     assert parsed["close_reason"] == "task complete: report attached"
+    assert parsed["outcome"] == "did not finish: it was stopped"
     # Falsy ``live`` doesn't bleed through.
     assert "live" not in parsed
     assert len(out) <= _INSPECT_OUTPUT_BUDGET

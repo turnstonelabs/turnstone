@@ -53,6 +53,7 @@ from turnstone.core.storage._schema import (
     workstreams,
 )
 from turnstone.core.trajectory import (
+    FINISH_META_KEY,
     NATIVE_TOKENS_META_KEY,
     PROVENANCE_META_KEY,
     TURN_TIME_META_KEY,
@@ -68,6 +69,7 @@ from turnstone.core.trajectory import (
     TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
+    early_finish_from,
     native_tokens_from,
     resolve_attachment_parts,
     sanitize_client_send_ids,
@@ -2192,6 +2194,13 @@ def _restore_turn_time(meta: TurnMeta, raw: Any) -> None:
         meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
 
 
+def _restore_early_finish(meta: TurnMeta, raw: Any) -> None:
+    """Put what ended a row's turn early on its turn, when it decodes."""
+    early_finish = early_finish_from(raw)
+    if early_finish is not None:
+        meta.extra[FINISH_META_KEY] = early_finish.value
+
+
 def _source_meta_from_json(meta_json: str | None) -> dict[str, Any] | None:
     """Decode the stored ``meta`` column into a conversation metadata object.
 
@@ -2258,8 +2267,8 @@ def reconstruct_turns(
         raw_meta = _source_meta_from_json(row[10]) if len(row) > 10 else None
         if raw_meta is not None:
             # The ``meta`` column is role-exclusive: a TOOL row carries the
-            # typed ``{"effect_status": ..., "preview": ...,
-            # "acting_principal": ..., "time": ...}`` envelope (each key optional); a SYSTEM
+            # typed ``{"effect_status": ..., "preview": ..., "acting_principal": ...,
+            # "time": ..., "finish": ...}`` envelope (each key optional); a SYSTEM
             # row carries operator-context ``source_meta``. Route so a tool's
             # disposition doesn't land under source_meta (and vice versa) —
             # ``source_meta`` IS a public projection, so an unrouted tool key
@@ -2275,6 +2284,8 @@ def reconstruct_turns(
                 native_tokens = native_tokens_from(assistant_meta.pop(NATIVE_TOKENS_META_KEY, None))
                 if native_tokens:
                     meta.extra[NATIVE_TOKENS_META_KEY] = native_tokens
+                # What ended the reply early is for the child report, not for display.
+                _restore_early_finish(meta, assistant_meta.pop(FINISH_META_KEY, None))
                 # A compaction marker carries checkpoint metadata beside the
                 # producing model's provenance. Preserve both envelopes.
                 if assistant_meta:
@@ -2284,8 +2295,10 @@ def reconstruct_turns(
                 or "preview" in raw_meta
                 or "acting_principal" in raw_meta
                 or TURN_TIME_META_KEY in raw_meta
+                or FINISH_META_KEY in raw_meta
             ):
                 _restore_turn_time(meta, raw_meta.get(TURN_TIME_META_KEY))
+                _restore_early_finish(meta, raw_meta.get(FINISH_META_KEY))
                 if "effect_status" in raw_meta:
                     meta.extra["effect_status"] = raw_meta["effect_status"]
                 if "preview" in raw_meta:
@@ -2891,6 +2904,8 @@ def _fork_turn_insert_row(
         acting_principal = turn.meta.extra.get("acting_principal")
         if isinstance(acting_principal, str) and acting_principal:
             meta_envelope["acting_principal"] = acting_principal
+        if turn.early_finish is not None:
+            meta_envelope[FINISH_META_KEY] = turn.early_finish.value
     else:
         source_meta = turn.meta.extra.get("source_meta")
         sender = turn.meta.extra.get("sender")

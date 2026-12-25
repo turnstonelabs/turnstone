@@ -711,7 +711,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             conn.commit()
 
     def _conversation_rows(
-        self, ws_id: str, limit: int | None
+        self, ws_id: str, limit: int | None, *, attachments: bool = True
     ) -> tuple[list[tuple[Any, ...]], dict[int, list[dict[str, Any]]] | None]:
         """Fetch a ws's conversation rows + resolved attachment map.
 
@@ -754,13 +754,13 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                     .order_by(conversations.c.id)
                 ).fetchall()
 
-        attachments = self._resolve_row_attachments(rows)
+        resolved = self._resolve_row_attachments(rows) if attachments else None
         # Keep the trailing raw ref-list on canonical Turn loads. The
         # reconstruction layer stores it in wire-invisible TurnMeta so a fork
         # can retain the exact source refs even if source deletion wins before
         # the separate blob-materialization query.
         msg_rows = [tuple(r) for r in rows]
-        return msg_rows, (attachments or None)
+        return msg_rows, (resolved or None)
 
     def load_messages(
         self,
@@ -769,10 +769,11 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
-        msg_rows, attachments = self._conversation_rows(ws_id, limit)
+        msg_rows, resolved = self._conversation_rows(ws_id, limit, attachments=attachments)
         return _reconstruct_messages(
-            msg_rows, ws_id, attachments, repair=repair, include_compaction=include_compaction
+            msg_rows, ws_id, resolved, repair=repair, include_compaction=include_compaction
         )
 
     def load_message_turns(self, ws_id: str, *, checkpointed: bool = True) -> list[Turn]:

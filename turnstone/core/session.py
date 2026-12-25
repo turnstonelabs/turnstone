@@ -302,9 +302,12 @@ from turnstone.core.tools import (
     salvage_tool_arguments,
 )
 from turnstone.core.trajectory import (
+    FINISH_META_KEY,
     PROVENANCE_META_KEY,
+    STOPPED_REPLY_NOTE,
     TURN_TIME_META_KEY,
     AttachmentRef,
+    EarlyFinish,
     EffectStatus,
     ProviderNative,
     Role,
@@ -314,6 +317,7 @@ from turnstone.core.trajectory import (
     TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
+    early_finish_from,
     last_assistant_text,
     native_tokens_from,
     turn_from_dict,
@@ -3056,13 +3060,14 @@ def _tool_turn_meta(
     *,
     acting_principal: str = "",
     turn_time: TurnTime | None = None,
+    early_finish: EarlyFinish | None = None,
 ) -> str | None:
     """Serialize a tool turn's typed side-channels to the ``conversations.meta``
     JSON envelope: the effect disposition, the preview-pane descriptor, the
-    principal the turn executed under, and/or the time its result arrived with
-    how long the call ran.  Role-exclusive with ``source_meta`` (which rides
-    SYSTEM turns); the decode + role routing lives in ``reconstruct_turns``.
-    No channels → no meta.
+    principal the turn executed under, the time its result arrived with how
+    long the call ran, and/or the Stop that broke the call off.  Role-exclusive
+    with ``source_meta`` (which rides SYSTEM turns); the decode + role routing
+    lives in ``reconstruct_turns``.  No channels → no meta.
 
     ``acting_principal`` is the generation's bound acting principal — the same
     identity the accepted ASSISTANT row records as its provenance
@@ -3084,6 +3089,8 @@ def _tool_turn_meta(
         envelope["acting_principal"] = acting_principal
     if turn_time is not None:
         envelope[TURN_TIME_META_KEY] = turn_time.to_meta()
+    if early_finish is not None:
+        envelope[FINISH_META_KEY] = early_finish.value
     return json.dumps(envelope) if envelope else None
 
 
@@ -11985,6 +11992,7 @@ class ChatSession:
                         "Force-cancelled before the tool outcome could be observed.",
                         deferred_persistence=durable,
                         structural_generation=debt.generation,
+                        stopped=True,
                     )
                 except BaseException:
                     # Force installed a fresh generation event above. If its
@@ -13506,6 +13514,19 @@ class ChatSession:
                         measure=bound.measure,
                         chars_per_token=self._chars_per_token,
                     )
+                    # A reply that ended early, or with which the model stops for
+                    # a compaction, looks like any other once it is stored, so it
+                    # carries what ended it.
+                    early_finish = early_finish_from(completed_result.finish_reason)
+                    if (
+                        early_finish is None
+                        and self._compaction_advised
+                        and not completed_tool_calls
+                        and completed_content.strip()
+                    ):
+                        early_finish = EarlyFinish.PAUSED
+                    if early_finish is not None:
+                        completed_result.turn.meta.extra[FINISH_META_KEY] = early_finish.value
                     # Save assistant message atomically (content + tool_calls
                     # in one row).  The persisted mirror and executed call list
                     # are derived from the same completed result above.
@@ -13517,9 +13538,10 @@ class ChatSession:
                         persist_ws_id = self._ws_id
                         persist_fence = self.write_fence()
                         persist_producer = completed_result.producer or None
-                        # Provenance and the native lane's replay cost ride the
-                        # row together (one builder, shared with the fork clone),
-                        # so a resumed session charges the lane without the usage.
+                        # Provenance, the native lane's replay cost and an early
+                        # finish ride the row together (one builder, shared with
+                        # the fork clone), so a resumed session charges the lane
+                        # without the usage.
                         persist_meta_envelope = assistant_meta_envelope(completed_result.turn)
                         persist_meta = (
                             json.dumps(persist_meta_envelope) if persist_meta_envelope else None
@@ -14416,21 +14438,17 @@ class ChatSession:
                     msg = self._cancelled_partial_msg
                     self._cancelled_partial_msg = None
                     content = msg.get("content", "")
-                    if content:
-                        msg["content"] = content + "\n\n[generation cancelled before completion]"
-                    else:
-                        msg["content"] = "[generation cancelled before completion]"
+                    msg["content"] = (
+                        f"{content}\n\n{STOPPED_REPLY_NOTE}" if content else STOPPED_REPLY_NOTE
+                    )
+                    msg["_finish"] = EarlyFinish.STOPPED.value
+                    partial_turn = turn_from_dict(msg)
                     persist_ws_id = self._ws_id
                     persist_fence = self.write_fence()
                     commit_key = uuid.uuid4().hex
                     persist_event_id: int | None = None
                     persist_content = msg["content"]
-                    partial_provenance = TurnProvenance.from_meta(msg.get("_provenance"))
-                    persist_meta = (
-                        json.dumps({PROVENANCE_META_KEY: partial_provenance.to_meta()})
-                        if partial_provenance is not None
-                        else None
-                    )
+                    persist_meta = json.dumps(assistant_meta_envelope(partial_turn))
 
                     def _persist_cancelled_partial() -> int:
                         return save_message(
@@ -14448,7 +14466,7 @@ class ChatSession:
                         int(self._msg_char_count(msg) / self._chars_per_token),
                     )
                     with self._history_handoff_lock:
-                        self.messages.append(turn_from_dict(msg))
+                        self.messages.append(partial_turn)
                         self._msg_tokens.append(tok_est)
                         self._request_history_resync_locked("cancelled_assistant_turn_accepted")
                         persist_event_id = self._ui_event_id()
@@ -14467,6 +14485,7 @@ class ChatSession:
                     self._synthesize_cancelled_results(
                         "Cancelled by user.",
                         deferred_persistence=durable,
+                        stopped=True,
                     )
                 # Drain any queued user messages so they appear in the
                 # conversation and are visible on the next send().
@@ -14644,6 +14663,7 @@ class ChatSession:
         deferred_persistence: list[Callable[[], None]] | None = None,
         definitely_unstarted: bool = False,
         structural_generation: int | None = None,
+        stopped: bool = False,
     ) -> None:
         """Synthesize tool_result messages for orphaned tool_calls after cancel.
 
@@ -14657,6 +14677,9 @@ class ChatSession:
         failure seam, which runs before tool execution is reachable. It records
         a definitive ``NONE`` disposition instead of the ordinary conservative
         ``UNKNOWN`` cancellation outcome.
+
+        ``stopped`` marks the results as those of a Stop, which their effect alone doesn't
+        say: a call that timed out is UNKNOWN too.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -14666,6 +14689,7 @@ class ChatSession:
                     deferred_persistence=durable,
                     definitely_unstarted=definitely_unstarted,
                     structural_generation=structural_generation,
+                    stopped=stopped,
                 ),
             )
             return
@@ -14760,6 +14784,8 @@ class ChatSession:
                 )
                 if preview_entry is not None:
                     cancelled_turn.meta.extra["preview"] = preview_entry[0]
+                if stopped:
+                    cancelled_turn.meta.extra[FINISH_META_KEY] = EarlyFinish.STOPPED.value
                 persist_ws_id = self._ws_id
                 persist_fence = self.write_fence()
                 commit_key = uuid.uuid4().hex
@@ -14769,6 +14795,7 @@ class ChatSession:
                     preview_entry[0] if preview_entry else None,
                     acting_principal=acting_principal,
                     turn_time=turn_time,
+                    early_finish=cancelled_turn.early_finish,
                 )
                 attachment_writes = _attachment_writes(
                     () if preview_entry is None else (preview_entry[1],)
