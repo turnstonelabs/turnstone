@@ -130,7 +130,6 @@ from turnstone.core.session_ui_base import (
     fire_judge_verdict_metric,
 )
 from turnstone.core.tools import TOOLS  # noqa: F401 — available for introspection
-from turnstone.core.trajectory import final_assistant_text
 from turnstone.core.web_helpers import RevalidatingStaticFiles
 from turnstone.core.web_helpers import version_html as _version_html
 from turnstone.core.workstream import (
@@ -3255,7 +3254,7 @@ async def _interactive_create_post_install(
                     # THE final-say read: no walk-back, whitespace-only
                     # says report empty — so the notify fallback fires
                     # instead of sending raw whitespace.
-                    last_content = final_assistant_text(session.messages)
+                    last_content = session.final_answer_text()
                     _fire_notify_targets(ws, last_content)
                 except Exception:
                     log.warning("notify_completion.hook_error", ws_id=ws.id, exc_info=True)
