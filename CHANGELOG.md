@@ -6,9 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) for
 version numbers (`X.Y.Z`, with `X.Y.ZaN` / `bN` / `rcN` for pre-releases).
 
-All development now integrates on `main`. Supported release lines are maintained
-on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
-The separate `dev` branch is retired. See [the release process](docs/releasing.md).
+All development now integrates on `main`. The `stable/X.Y` branches are historical
+artifacts of past releases and don't receive changes unless that work is funded;
+`stable/1.8` preserves the former stable branch. The separate `dev` branch is
+retired. See [the release process](docs/releasing.md).
 
 ## [2026-12-24]
 
