@@ -431,7 +431,8 @@ def test_a_created_workstream_keeps_its_start(tmp_db: str, clock: Any) -> None:
     started = f"- **Started:** {created.session._started_at}. "
     assert started in _prompt(created.session)
     clock.ahead = real_datetime.timedelta(days=3)
-    assert started in _prompt(_host(get_storage())[0].open(created.id).session)
+    reopened = _host(get_storage())[0].open(created.id)
+    assert started in _prompt(reopened.session)
 
 
 def test_a_fork_keeps_its_source_start_and_times(tmp_db: str, native: None, clock: Any) -> None:

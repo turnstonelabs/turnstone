@@ -130,7 +130,8 @@ _RESULT_LINE = re.compile(rf"(?:\A|\n\n)\[received {_AT}(?:, ran [<\w.]+)?\]\Z")
 def untimed_meta(raw: str | None) -> dict[str, Any]:
     """A saved row's ``meta`` without its time, once it is shown to hold one that decodes."""
     meta = json.loads(raw or "{}")
-    assert TurnTime.from_meta(meta.pop(TURN_TIME_META_KEY, None)) is not None, raw
+    stored = meta.pop(TURN_TIME_META_KEY, None)
+    assert TurnTime.from_meta(stored) is not None, raw
     return meta
 
 
