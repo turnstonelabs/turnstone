@@ -437,6 +437,18 @@ class TestFoldSystemTurns:
         # Original list/text part untouched.
         assert msgs[0]["content"][0]["text"] == "look"
 
+    def test_two_notes_after_an_attachment_are_both_sent(self) -> None:
+        image = {"type": "image", "attachment_id": "sha256:abc"}
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "look"}, image]},
+            {"role": "system", "_source": "time", "content": "first note"},
+            {"role": "system", "_source": "participant_joined", "content": "second note"},
+        ]
+        (sent,) = fold_system_turns(msgs, supports_mid_conversation_system=False, nonce="n0nce")
+        own, attached, notes = sent["content"]
+        assert (own["text"], attached) == ("look", image)
+        assert 0 < notes["text"].index("first note") < notes["text"].index("second note")
+
 
 class TestEmptyUserTurnDrop:
     """Empty-content user turns are dropped at the wire boundary (known #3)."""

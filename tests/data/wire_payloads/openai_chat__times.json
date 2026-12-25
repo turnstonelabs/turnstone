@@ -1,0 +1,69 @@
+{
+  "max_completion_tokens": 4096,
+  "messages": [
+    {
+      "content": "Weather in Paris?\n\n[start system-reminder_0123456789abcdef]\nEnvironment update: the current time is now 2026-12-24T09:00:00-08:00.\n[end system-reminder_0123456789abcdef]",
+      "role": "user"
+    },
+    {
+      "content": "",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"city\": \"Paris\"}",
+            "name": "get_weather"
+          },
+          "id": "call_1",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "18C, clear.\n\n[received 2026-12-24T09:00:04-08:00, ran 3.2s]",
+      "role": "tool",
+      "tool_call_id": "call_1"
+    },
+    {
+      "content": "It's 18C and clear in Paris.",
+      "role": "assistant"
+    },
+    {
+      "content": "Thanks.",
+      "role": "user"
+    },
+    {
+      "content": "You're welcome.",
+      "role": "assistant"
+    },
+    {
+      "content": "And now?\n\n[start system-reminder_0123456789abcdef]\nEnvironment update: the current time is now 2026-12-24T16:30:00-08:00.\n[end system-reminder_0123456789abcdef]",
+      "role": "user"
+    }
+  ],
+  "model": "gpt-4o-mini",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Look up the weather for a city.",
+        "name": "get_weather",
+        "parameters": {
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "city"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

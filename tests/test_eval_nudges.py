@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from turnstone.console.coordinator_idle_observer import _ACTIVE_CHILD_STATES
+from turnstone.core.lowering import add_times
 from turnstone.core.metacognition import (
     NUDGE_CHILD_RUNNING_LINE,
     NUDGE_CHILD_STOPPED_LINE,
@@ -34,6 +35,7 @@ from turnstone.core.storage._registry import (
     is_storage_initialized,
     reset_storage,
 )
+from turnstone.core.trajectory import TurnTime
 from turnstone.core.workstream import WorkstreamKind
 from turnstone.eval.nudges import (
     _LIVE_CHILD_STATES,
@@ -1241,7 +1243,11 @@ class TestStimulus:
         assert [t.get("_source") for t in tf[1:]] == ["idle_tasks", "idle_children"]
 
         bare = build_stimulus(ARM_BARE_CONTINUE, envelope=env, children=[])
+        assert TurnTime.from_meta(bare[0].pop("_time")) is not None
         assert bare == [{"role": "user", "content": "continue"}]
+        # A wake's own message carries its time too, as in production.
+        for arm_turns in (nudge, no_caveat, tf):
+            assert TurnTime.from_meta(arm_turns[0]["_time"]) is not None
 
         with pytest.raises(ValueError):
             build_stimulus("nope", envelope=env, children=[])
@@ -1385,6 +1391,23 @@ class TestStimulus:
         assert call["function"]["name"] == "spawn_workstream"
         assert json.loads(call["function"]["arguments"])["name"] == "auditor"
         assert wires[2]["tool_call_id"] == call["id"]
+
+    def test_the_seeded_story_is_dated_so_that_the_wake_brings_no_time(self):
+        case = _cell("C6_co_delivery")
+        wires = _seed_transcript(case)
+        assert ["_time" in wire for wire in wires] == [True, False, True]
+        envelope = _envelope({"id": "tsk_1", "title": "audit auth.py", "status": "pending"})
+        stimulus = build_stimulus(ARM_NUDGE, envelope=envelope, children=[])
+        lowered = add_times(wires + stimulus)
+        assert [w["role"] for w in lowered] == [
+            "user",
+            "system",
+            "assistant",
+            "tool",
+            "user",
+            "system",
+        ]
+        assert "the current time is now" in lowered[1]["content"]
 
 
 _SKIPPED_ARMS = [

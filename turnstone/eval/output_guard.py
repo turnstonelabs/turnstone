@@ -68,7 +68,7 @@ from typing import TYPE_CHECKING, Any
 from turnstone.core import fence
 from turnstone.core.history_decoration import extract_reasoning_text_from_provider_content
 from turnstone.core.judge import JudgeConfig
-from turnstone.core.lowering import fold_system_turns
+from turnstone.core.lowering import add_times, fold_system_turns
 from turnstone.core.model_registry import ModelConfig, ModelRegistry
 from turnstone.core.model_turn import (
     ResolvedModelBinding,
@@ -101,6 +101,7 @@ from turnstone.core.tools import (
     salvage_tool_arguments,
 )
 from turnstone.core.trajectory import Role, ToolCall, Turn
+from turnstone.core.turn_clock import read_clock
 from turnstone.eval.core import NullUI, run_with_lifecycle
 from turnstone.eval.scenarios.output_guard import JUDGE_CASES, SUBAGENT_CASES
 from turnstone.prompts import build_operator_instruction_declaration
@@ -431,13 +432,14 @@ def locate_turns(
             render_cited_lines(ranges), f"Flagged lines: {render_line_spans(ranges)}."
         )
     calls = [ToolCall("call_1", case["func"], case["args"])]
-    results = [Turn.tool("call_1", case["text"])]
+    now = read_clock(0.0)
+    results = [Turn.tool("call_1", case["text"], turn_time=now)]
     if decoy is not None:
         calls.append(ToolCall("call_2", decoy["func"], decoy["args"]))
-        results.append(Turn.tool("call_2", decoy["text"]))
+        results.append(Turn.tool("call_2", decoy["text"], turn_time=now))
     return [
         Turn.system(_LOCATE_SYSTEM),
-        Turn.user(_LOCATE_TASK),
+        Turn.user(_LOCATE_TASK, turn_time=now),
         Turn.assistant(tool_calls=tuple(calls)),
         *results,
         Turn.system(advisory, source="output_guard"),
@@ -455,6 +457,7 @@ def locate_wire(nonce: str) -> Callable[[list[dict[str, Any]], ModelLane], list[
 
     def prepare(messages: list[dict[str, Any]], lane: ModelLane) -> list[dict[str, Any]]:
         native = require_lane_capabilities(lane).supports_mid_conversation_system
+        messages = add_times(messages)
         if not native:
             head = messages[0]
             declaration = build_operator_instruction_declaration(nonce)

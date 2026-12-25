@@ -40,7 +40,13 @@ from turnstone.core.providers import (
 from turnstone.core.providers._protocol import ProviderRequestMetrics, serialized_tool_chars
 from turnstone.core.session import ChatSession
 from turnstone.core.session_ui_base import SessionUIBase
-from turnstone.core.trajectory import ProviderNative, ToolCall, Turn
+from turnstone.core.trajectory import (
+    TURN_TIME_META_KEY,
+    ProviderNative,
+    ToolCall,
+    Turn,
+    TurnTime,
+)
 from turnstone.core.workstream import WorkstreamKind
 
 if TYPE_CHECKING:
@@ -115,6 +121,24 @@ def log_has_field(record: logging.LogRecord, key: str, value: str | int | float)
             f'"{key}": {json.dumps(value)}',
         )
     )
+
+
+_AT = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}"
+_RESULT_LINE = re.compile(rf"(?:\A|\n\n)\[received {_AT}(?:, ran [<\w.]+)?\]\Z")
+
+
+def untimed_meta(raw: str | None) -> dict[str, Any]:
+    """A saved row's ``meta`` without its time, once it is shown to hold one that decodes."""
+    meta = json.loads(raw or "{}")
+    assert TurnTime.from_meta(meta.pop(TURN_TIME_META_KEY, None)) is not None, raw
+    return meta
+
+
+def untimed_result(text: str) -> str:
+    """A tool result as a request carries it, without the one line that closes it."""
+    match = _RESULT_LINE.search(text)
+    assert match is not None, text
+    return text[: match.start()]
 
 
 def make_session(**kwargs: Any) -> ChatSession:

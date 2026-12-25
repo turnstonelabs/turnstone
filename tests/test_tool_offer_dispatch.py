@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import functools
 import json
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -32,6 +33,7 @@ from tests._session_helpers import (
     replace_session_lane,
     session_offer,
     tool_offer,
+    untimed_result,
 )
 from turnstone.core.log import ctx_node_id, ctx_request_id, ctx_user_id, ctx_ws_id
 from turnstone.core.model_turn import ModelLane, ModelTurnResult, ToolOffer, model_turn
@@ -42,6 +44,7 @@ from turnstone.core.session import ChatSession
 from turnstone.core.tools import BUILTIN_TOOL_NAMES, TASK_AGENT_TOOLS
 from turnstone.core.trajectory import Role, Turn, turn_from_dict
 from turnstone.core.workstream import WorkstreamKind
+from turnstone.prompts import build_operator_instruction_declaration
 
 # What a model reads when it calls a tool its request did not offer: the words for a name no
 # tool has, whatever the tool is. The names of the tools it was offered follow.
@@ -988,7 +991,24 @@ class TestAdvertisedIsDispatchable:
 def _agent_results(provider: MagicMock, request: int = 1) -> dict[str, str]:
     """The tool results a task agent sent back to its model on *request*, by call id."""
     messages = provider.create_streaming.call_args_list[request].kwargs["messages"]
-    return {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    return {
+        m["tool_call_id"]: untimed_result(m["content"]) for m in messages if m["role"] == "tool"
+    }
+
+
+def _calls_with_a_run_time(provider: MagicMock, words: str) -> set[str]:
+    """The calls whose results show how long they ran, in a second request that opens with
+    *words* and the time."""
+    messages = provider.create_streaming.call_args_list[1].kwargs["messages"]
+    opening = next(m["content"] for m in messages if m["role"] == "user")
+    said, _, note = opening.partition("\n\n[start system-reminder_")
+    assert said == words and "the current time is now" in note
+    results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    return {
+        call_id
+        for call_id, text in results.items()
+        if ", ran " in text[len(untimed_result(text)) :]
+    }
 
 
 class TestTaskAgent:
@@ -1077,6 +1097,19 @@ class TestTaskAgent:
         # Tools the session's own request sends, and the agent's does not.
         assert (session_offer(session).names - sent) & refused
 
+    def test_an_agent_is_told_the_time(self, tmp_db) -> None:
+        session = _session()
+        provider = arm_session(
+            session, _reply(_call("read_file", {"path": "/x"}), _call("rm_everything")), _answer()
+        )
+        contents = ("call-read_file", "contents")
+        with (
+            patch.object(session, "_exec_read_file", return_value=contents),
+            patch.object(session, "_evaluate_intent", return_value=None),
+        ):
+            session._exec_task({"call_id": "task-1", "prompt": "look it up"})
+        assert _calls_with_a_run_time(provider, "look it up") == {"call-read_file"}
+
     def test_an_agent_is_sent_its_mcp_tools_outright_and_no_search_tool(self, tmp_db) -> None:
         """With tool search on, the session's own request holds MCP tools back behind the
         search tool. An agent's request sends them all and has no search tool, so no call of
@@ -1114,6 +1147,53 @@ class TestTaskAgent:
 
 
 class TestEvalHarness:
+    def test_the_headless_loop_tells_the_model_the_time(self, tmp_db) -> None:
+        """As the send path does, so that a score describes what production sends."""
+        from turnstone.eval.core import HeadlessSession
+
+        session = HeadlessSession(client=MagicMock(), model="eval-model")
+        try:
+            provider = arm_session(
+                session, _reply(_call("bash", {"command": "id"}), _call("rm_everything")), _answer()
+            )
+            with patch.object(session, "_exec_bash", return_value=("call-bash", "uid=1000")):
+                session.send_headless("go", max_turns=2)
+        finally:
+            session.close()
+        assert _calls_with_a_run_time(provider, "go") == {"call-bash"}
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [build_operator_instruction_declaration("0123456789abcdef"), "Answer in French."],
+        ids=["from-another-session", "from-a-file"],
+    )
+    def test_a_run_marks_operator_turns_as_its_prompt_declares(self, tmp_db, prompt: str) -> None:
+        """A prompt under test was not composed by the session that runs it.  A marker it does not
+        declare is one it tells the model to distrust.  Every run of a prompt sends the same one,
+        so a server can keep it cached."""
+        from turnstone.eval.core import HeadlessSession
+
+        session, other_run = (
+            HeadlessSession(client=MagicMock(), model="eval-model", system_prompt_override=prompt)
+            for _ in range(2)
+        )
+        assert session.system_messages == other_run.system_messages
+        other_run.close()
+        try:
+            provider = arm_session(
+                session, _reply(_call("task_agent", {"prompt": "look"})), _answer(), _answer()
+            )
+            with patch.object(session, "_evaluate_intent", return_value=None):
+                session.send_headless("go", max_turns=2)
+        finally:
+            session.close()
+        requests = [c.kwargs["messages"][:2] for c in provider.create_streaming.call_args_list]
+        assert [user["content"].split("\n")[0] for _, user in requests] == ["go", "look", "go"]
+        assert requests[0][0]["content"].startswith(prompt)
+        for system, user in requests:  # the task agent's prompt too, which the session composed
+            (declared,) = re.findall(r"`\[start system-reminder_(\w+)\]`", system["content"])
+            assert re.findall(r"\[start system-reminder_(\w+)\]", user["content"]) == [declared]
+
     @pytest.mark.parametrize(
         "backend", [None, "http://searxng.example.com"], ids=["no-backend", "backend"]
     )

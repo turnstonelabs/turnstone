@@ -1864,7 +1864,20 @@ from `turnstone.core.trajectory`. It is flat and role-discriminated: portable
 text and content-addressed `AttachmentRef` values form `content`; assistant
 turns may carry byte-exact `ToolCall` arguments; tool turns link back by call
 ID; and provenance, SSE cursors, effect records, and display-only facts live in
-wire-invisible `TurnMeta`.
+wire-invisible `TurnMeta`. Lowering tells the model two of its facts in words:
+who sent a message in a shared workstream, and the time.
+
+**Time.** The clock is read once, when a user message or a tool result enters
+the conversation, and the time is stored with that turn. A message sent while
+tools run goes in with their results as an operator turn, which stores none.
+Lowering (`add_times`) renders it: a tool result closes with when it was
+received and how long the call ran, and the first message, or one that comes ten
+minutes or more after the last time the model was given, is followed by an
+operator turn with the current time. A turn's rendering depends only on the
+turns before it, so nothing already sent changes. The system prompt holds the
+time the workstream started and the names of the server's time zone, never the
+current time, which would change the cached prefix.
+`turnstone/core/turn_clock.py` has the wording.
 
 `ProviderNative` is the one opaque lane for reasoning and server-side tool
 blocks that cannot be normalized safely. It replays only to its producing
@@ -1954,7 +1967,7 @@ conversations
   event_id      BIGINT               -- per-workstream SSE resume cursor
   is_error      BOOLEAN
   attachments   TEXT                 -- ordered content-addressed refs
-  meta          TEXT                 -- source/effect/preview/model provenance
+  meta          TEXT                 -- source/effect/preview/time/model provenance
   commit_key    TEXT                 -- nullable idempotent live-row identity
 
   UNIQUE (ws_id, commit_key) WHERE commit_key IS NOT NULL
@@ -2091,7 +2104,10 @@ calls `load_message_turns(checkpointed=True)` and adopts canonical Turns:
 snapshot — see `docs/personas.md`) are persisted to the
 `workstream_config` table on creation and whenever changed via slash
 commands. `rehydrate()` restores these values, with or without stored turns, so
-reopened workstreams behave identically to the original.
+reopened workstreams behave identically to the original. The time the workstream
+started (`started_at`) is saved with them, and a fork keeps its source's. An
+import has none, nor has one saved before starts were recorded, and its prompt
+leaves it out.
 
 **A model that isn't loaded holds the session (#1359):** a reopened workstream
 whose saved model isn't loaded is built on the default as a stand-in, and its

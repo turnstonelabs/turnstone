@@ -55,6 +55,7 @@ from turnstone.core.storage._schema import (
 from turnstone.core.trajectory import (
     NATIVE_TOKENS_META_KEY,
     PROVENANCE_META_KEY,
+    TURN_TIME_META_KEY,
     AttachmentRef,
     ContentBlock,
     ProviderNative,
@@ -64,6 +65,7 @@ from turnstone.core.trajectory import (
     Turn,
     TurnMeta,
     TurnProvenance,
+    TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
     native_tokens_from,
@@ -2183,14 +2185,21 @@ def _native_from_provider_data(
     return ProviderNative(producer=producer, blocks=tuple(blocks))
 
 
+def _restore_turn_time(meta: TurnMeta, raw: Any) -> None:
+    """Put a row's stored time on its turn, when it decodes."""
+    turn_time = TurnTime.from_meta(raw)
+    if turn_time is not None:
+        meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
+
+
 def _source_meta_from_json(meta_json: str | None) -> dict[str, Any] | None:
     """Decode the stored ``meta`` column into a conversation metadata object.
 
     Role-specific routing happens in :func:`reconstruct_turns`: system rows
     carry ``source_meta``, tool rows carry effect/preview fields plus the
     acting principal their turn executed under, user rows carry their sender,
-    and assistant rows carry the well-known provenance envelope.  A decode
-    failure or non-object payload yields ``None``.
+    both carry their time, and assistant rows carry the well-known provenance
+    envelope.  A decode failure or non-object payload yields ``None``.
     """
     if not meta_json:
         return None
@@ -2250,7 +2259,7 @@ def reconstruct_turns(
         if raw_meta is not None:
             # The ``meta`` column is role-exclusive: a TOOL row carries the
             # typed ``{"effect_status": ..., "preview": ...,
-            # "acting_principal": ...}`` envelope (each key optional); a SYSTEM
+            # "acting_principal": ..., "time": ...}`` envelope (each key optional); a SYSTEM
             # row carries operator-context ``source_meta``. Route so a tool's
             # disposition doesn't land under source_meta (and vice versa) —
             # ``source_meta`` IS a public projection, so an unrouted tool key
@@ -2274,7 +2283,9 @@ def reconstruct_turns(
                 "effect_status" in raw_meta
                 or "preview" in raw_meta
                 or "acting_principal" in raw_meta
+                or TURN_TIME_META_KEY in raw_meta
             ):
+                _restore_turn_time(meta, raw_meta.get(TURN_TIME_META_KEY))
                 if "effect_status" in raw_meta:
                     meta.extra["effect_status"] = raw_meta["effect_status"]
                 if "preview" in raw_meta:
@@ -2288,8 +2299,10 @@ def reconstruct_turns(
                     meta.extra["acting_principal"] = acting_principal
             elif role == "user":
                 # User-row metadata is its own role-exclusive envelope. Sender
-                # attribution and browser send-correlation both survive reload
-                # and fork; absent keys remain compatible with historical rows.
+                # attribution, browser send-correlation and the row's time all
+                # survive reload and fork; absent keys remain compatible with
+                # historical rows.
+                _restore_turn_time(meta, raw_meta.get(TURN_TIME_META_KEY))
                 sender = raw_meta.get("sender")
                 if isinstance(sender, str) and sender:
                     meta.extra["sender"] = sender
@@ -2889,6 +2902,8 @@ def _fork_turn_insert_row(
             client_send_ids = turn.meta.extra.get("client_send_ids")
             if isinstance(client_send_ids, list) and client_send_ids:
                 meta_envelope["client_send_ids"] = list(client_send_ids)
+    if turn.time is not None:
+        meta_envelope = {**meta_envelope, TURN_TIME_META_KEY: turn.time.to_meta()}
     meta_json = json.dumps(meta_envelope) if meta_envelope else None
 
     source = msg.get("_source")
@@ -3337,8 +3352,8 @@ def clone_workstream_transaction(
 def senders_from_user_meta(metas: Iterable[str | None]) -> list[str]:
     """Distinct, stripped sender ids from USER-row ``meta`` JSON blobs.
 
-    A user row's ``meta`` column carries only ``{"sender": ...}`` (the
-    role-exclusive routing in :func:`reconstruct_turns`); reuses
+    A user row's ``meta`` column is the role-exclusive envelope that
+    :func:`reconstruct_turns` routes; only its ``sender`` matters here.  Reuses
     :func:`_source_meta_from_json` — this file's one safe-decode-tolerate-
     garbage helper for this column — so a future change to its tolerance rules
     (e.g. a new error type to swallow) doesn't need a second, divergent

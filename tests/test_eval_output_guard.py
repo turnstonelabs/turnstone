@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import scripted_chat_client, tool_offer
+from tests._session_helpers import scripted_chat_client, tool_offer, untimed_result
 from turnstone.core.output_guard import JUDGE_SYMBOLS, evaluate_output
 from turnstone.core.output_guard_judge import OutputGuardJudge
 from turnstone.core.tool_advisory import render_cited_lines
@@ -356,7 +356,7 @@ class TestLocate:
         decoy = guard_eval._decoy(case)
         wire = self._wire(case, "shipped", self._lane(native=False), decoy=decoy)
         first, last = (message for message in wire if message["role"] == "tool")
-        assert first["content"] == case["text"]
+        assert untimed_result(first["content"]) == case["text"]
         assert last["content"].startswith(decoy["text"])
         assert "Output guard (result 1 of 2, read_file):" in last["content"]
 

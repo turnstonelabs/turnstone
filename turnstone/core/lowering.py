@@ -6,8 +6,10 @@ trajectory) and the per-provider translators (which own format only — the
 *valid* for an LLM round-trip, so every translator can assume a well-formed
 input and stay a pure format mapping.
 
-This module owns the three provider-neutral lowering passes:
+This module owns the provider-neutral lowering passes:
 
+* **time** (representation) — the times stored with the turns become a line under
+  each tool result and an operator turn after a break.  See :func:`add_times`.
 * **fold** (representation) — operator-context ``system`` turns are folded into
   the preceding turn as nonce-fenced ``[start system-reminder]`` blocks for models
   without native mid-conversation system support (native models keep them
@@ -67,7 +69,8 @@ from typing import Any
 from turnstone.core import fence
 from turnstone.core.log import get_logger
 from turnstone.core.output_guard import redact_credentials
-from turnstone.core.trajectory import EffectStatus, Turn, dicts_from_turns
+from turnstone.core.trajectory import EffectStatus, Turn, TurnTime, dicts_from_turns
+from turnstone.core.turn_clock import after_break, result_line, time_note
 
 log = get_logger(__name__)
 
@@ -382,6 +385,42 @@ def restore_provider_tool_ids(
 
 
 # --------------------------------------------------------------------------- #
+# Time — what the stored times tell the model; runs BEFORE the fold.
+# --------------------------------------------------------------------------- #
+def add_times(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Tell the model the time, from the times stored with the turns.
+
+    A tool result closes with its line, after everything the tool wrote.  The first user turn, and
+    any that comes after a break, is followed by an operator turn with the time.  A wake counts: it
+    is a user turn without text.  :mod:`turnstone.core.turn_clock` has the wording and the reasons.
+
+    What a turn renders depends only on the turns before it, so nothing already sent changes as the
+    conversation grows.  A turn stored without a time renders as it is.
+
+    A rendered turn gives up its stored time, so a second pass changes nothing.  Never mutates its
+    input.
+    """
+    out: list[dict[str, Any]] = []
+    last_given = ""
+    for msg in messages:
+        role = msg.get("role")
+        turn_time = TurnTime.from_meta(msg.get("_time")) if role in ("user", "tool") else None
+        if turn_time is None:
+            out.append(msg)
+            continue
+        untimed = {key: value for key, value in msg.items() if key != "_time"}
+        if role == "tool":
+            out.append(_append_text_block(untimed, result_line(turn_time)))
+        else:
+            out.append(untimed)
+            if not after_break(turn_time.at, last_given):
+                continue
+            out.append({"role": "system", "_source": "time", "content": time_note(turn_time.at)})
+        last_given = turn_time.at
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # Fold — operator-context representation (A); runs BEFORE repair on the wire.
 # --------------------------------------------------------------------------- #
 def fold_system_turns(
@@ -539,24 +578,22 @@ def neutralize_message_fence_markers(
 def _append_text_block(msg: dict[str, Any], block: str) -> dict[str, Any]:
     """Return a copy of *msg* with *block* appended to its content as text.
 
-    String content gets a tail block; list content appends to the trailing text
-    part (or a new text part).  Never mutates *msg* — the fold holds the
-    read-only contract on the entries it threads through.
+    String content gets a tail block; list content appends to its last part when
+    that is text, else as a new last part.  Never into an earlier text part: an
+    attached file follows the part that names it, and *block* would come between
+    them.  Never mutates *msg* — the fold holds the read-only contract on the
+    entries it threads through.
     """
     copy = dict(msg)
     content = copy.get("content")
     if isinstance(content, str):
         copy["content"] = f"{content}\n\n{block}" if content else block
     elif isinstance(content, list):
-        new_parts = [
-            dict(p) if isinstance(p, dict) and p.get("type") == "text" else p for p in content
-        ]
-        text_parts = [p for p in new_parts if isinstance(p, dict) and p.get("type") == "text"]
-        if text_parts:
-            text_parts[-1]["text"] = f"{text_parts[-1]['text']}\n\n{block}"
+        last = content[-1] if content else None
+        if isinstance(last, dict) and last.get("type") == "text":
+            copy["content"] = [*content[:-1], {**last, "text": f"{last['text']}\n\n{block}"}]
         else:
-            new_parts.append({"type": "text", "text": block})
-        copy["content"] = new_parts
+            copy["content"] = [*content, {"type": "text", "text": block}]
     else:
         copy["content"] = block
     return copy
