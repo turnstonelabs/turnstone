@@ -39,19 +39,19 @@ Named after the [Ruddy Turnstone](https://en.wikipedia.org/wiki/Ruddy_turnstone)
 
 ### Repository branches
 
-All development integrates on `main`. Stable branches preserve maintained release
-lines:
+All development integrates on `main`. Stable branches are kept as historical
+artifacts of past releases and don't receive changes unless that work is funded.
 
 | Branch | Role | Pull requests |
 |--------|------|---------------|
 | `main` | Ongoing development, default branch, and source install path | Features, refactors, and fixes |
-| `stable/X.Y` | Maintained release line | Focused backports for that supported minor |
+| `stable/X.Y` | Historical artifact of a past release line | Funded work only |
 
 The former `main` is now `stable/1.8`, and the former `dev` is now `main`.
 There is no replacement `dev` branch. Features and user escalations use the
-same development flow, with selected fixes backported to supported stable lines.
-Source downloads and the installer continue to use `main`; choose `stable/1.8`
-explicitly to remain on 1.8. Versioned release archives remain tied to their tags.
+same development flow. Source downloads and the installer continue to use `main`;
+the 1.8 code remains available on `stable/1.8`. Versioned release archives remain
+tied to their tags.
 
 See [docs/releasing.md](docs/releasing.md) for the full release process.
 
