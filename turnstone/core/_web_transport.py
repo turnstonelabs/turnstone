@@ -152,12 +152,10 @@ class PinnedTransport(httpx2.BaseTransport):
         self.close()
         self._url = parsed
         # httpcore2's own answer for the port it will dial, not a copy of its rule: 2.18.2 stopped
-        # taking port 0 for the scheme's default. Every scheme but https is asked about as http,
-        # because ``origin`` raises KeyError for one it doesn't know, and a redirect can name any.
+        # taking port 0 for the scheme's default. The guard refuses any scheme but http and https
+        # before this, so ``origin`` knows the scheme.
         port = httpcore2.URL(
-            scheme="https" if parsed.scheme == "https" else "http",
-            host=parsed.raw_host,
-            port=parsed.port,
+            scheme=parsed.raw_scheme, host=parsed.raw_host, port=parsed.port
         ).origin.port
         self._pool = httpcore2.ConnectionPool(
             ssl_context=self._ssl_context,

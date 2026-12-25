@@ -389,18 +389,42 @@ def test_redirect_to_another_scheme_with_no_host_is_a_fetch_error(monkeypatch, l
     assert net.streams[0]._closed
 
 
-def test_redirect_to_a_scheme_the_client_cannot_fetch_is_a_transport_error(monkeypatch):
+@pytest.mark.parametrize(
+    "location",
+    [
+        "ws://other.example/x",
+        "wss://other.example/x",
+        "wss://other.example:8443/x",
+        "ftp://other.example/x",
+    ],
+)
+def test_redirect_to_another_scheme_is_refused_before_its_lookup(monkeypatch, location):
+    # The client can fetch ws and wss, and HTTPS_PROXY, which refuses an https hop, misses them.
     net = _Network(
         monkeypatch,
-        {"public.example": [[_PUBLIC]], "files.example": [[_OTHER_PUBLIC]]},
-        [[_response(302, [("Location", "ftp://files.example/x")])]],
+        {"public.example": [[_PUBLIC]], "other.example": [[_OTHER_PUBLIC]]},
+        [[_response(302, [("Location", location)])], [_response()]],
     )
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
 
-    with pytest.raises(httpx2.UnsupportedProtocol):
+    with pytest.raises(ValueError, match="only http and https URLs can be fetched") as error:
         fetch_with_ssrf_guard("http://public.example/start", timeout=5)
 
-    assert [attempt[0] for attempt in net.attempts] == [_PUBLIC]
+    assert not isinstance(error.value, UrlBlockedError)
+    assert net.lookups == ["public.example"]
+    assert len(net.attempts) == 1
     assert net.streams[0]._closed
+
+
+@pytest.mark.parametrize("scheme", ["ws", "wss", "ftp"])
+def test_first_url_of_another_scheme_is_refused_before_its_lookup(monkeypatch, scheme):
+    net = _Network(monkeypatch, {"service.example": [[_PUBLIC]]}, [[_response()]])
+
+    with pytest.raises(ValueError, match="only http and https URLs can be fetched"):
+        fetch_with_ssrf_guard(f"{scheme}://service.example/x", timeout=5)
+
+    assert net.lookups == []
+    assert net.attempts == []
 
 
 def test_redirect_with_a_scheme_and_no_host_stays_on_the_host_and_is_screened_again(monkeypatch):

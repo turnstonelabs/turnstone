@@ -14,6 +14,11 @@ The separate `dev` branch is retired. See [the release process](docs/releasing.m
 
 ### Security
 
+- **`web_fetch` and `open_preview` follow redirects only to http and https URLs.**
+  A redirect to `ws://`, or to `wss://` on a port other than 443, was followed
+  too, and connected directly even where `HTTP_PROXY` or `HTTPS_PROXY` is set
+  and an http or https URL is refused. It is now refused before its host is
+  looked up. The address checks always applied to it.
 - **Pillow 13.0 or later is required (CVE-2026-112403).** Earlier releases can
   write past a heap buffer when they decode a lossless JPEG at reduced scale,
   which is how thumbnails and avatars decode an upload. Images built from the
