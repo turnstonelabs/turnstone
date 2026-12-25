@@ -20,7 +20,11 @@ import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-from tests._session_helpers import make_fork_destination, make_session
+from tests._session_helpers import (
+    make_fork_destination,
+    make_session,
+    untimed_meta,
+)
 from turnstone.core import fence
 from turnstone.core.compaction import SummaryResult
 from turnstone.core.providers._anthropic import AnthropicProvider
@@ -78,7 +82,7 @@ def test_append_stamps_and_persists_acting_user():
     s._acting_user_id = "alice"  # a member drives this turn (bind_acting_user result)
     with patch("turnstone.core.session.save_message", return_value=1) as sm:
         s._append_user_turn("hello", ())
-    assert sm.call_args.kwargs["meta"] == json.dumps({"sender": "alice"})
+    assert untimed_meta(sm.call_args.kwargs["meta"]) == {"sender": "alice"}
     assert s.messages[-1].meta.extra.get("sender") == "alice"
 
 
@@ -86,7 +90,7 @@ def test_append_owner_turn_stamps_owner():
     s = make_session(user_id="owner")  # acting id empty -> effective = owner
     with patch("turnstone.core.session.save_message", return_value=1) as sm:
         s._append_user_turn("hello", ())
-    assert sm.call_args.kwargs["meta"] == json.dumps({"sender": "owner"})
+    assert untimed_meta(sm.call_args.kwargs["meta"]) == {"sender": "owner"}
 
 
 def test_append_synthetic_turn_is_unstamped():
@@ -94,7 +98,7 @@ def test_append_synthetic_turn_is_unstamped():
     s._acting_user_id = "alice"
     with patch("turnstone.core.session.save_message", return_value=1) as sm:
         s._append_user_turn("resuming", (), source="compaction_resume")
-    assert sm.call_args.kwargs["meta"] is None
+    assert untimed_meta(sm.call_args.kwargs["meta"]) == {}
     assert "sender" not in s.messages[-1].meta.extra
 
 
@@ -622,11 +626,11 @@ def test_shared_banner_is_terse_owner_plus_flag():
     from turnstone.prompts import SessionContext, WorkstreamKind, _build_context
 
     shared = _build_context(
-        SessionContext(current_datetime="t", timezone="UTC", username="owner@x", shared=True),
+        SessionContext(timezone="UTC", username="owner@x", shared=True),
         WorkstreamKind.INTERACTIVE,
     )
     solo = _build_context(
-        SessionContext(current_datetime="t", timezone="UTC", username="owner@x", shared=False),
+        SessionContext(timezone="UTC", username="owner@x", shared=False),
         WorkstreamKind.INTERACTIVE,
     )
     assert "- **Owner:** owner@x" in shared
@@ -663,7 +667,6 @@ def test_context_surfaces_workstream_and_project_ids():
 
     out = _build_context(
         SessionContext(
-            current_datetime="t",
             timezone="UTC",
             username="owner@x",
             project="My Project",
@@ -682,7 +685,7 @@ def test_context_omits_ids_when_absent():
     from turnstone.prompts import SessionContext, WorkstreamKind, _build_context
 
     out = _build_context(
-        SessionContext(current_datetime="t", timezone="UTC", username="owner@x"),
+        SessionContext(timezone="UTC", username="owner@x"),
         WorkstreamKind.INTERACTIVE,
     )
     # no ws_id line and no project line at all when neither is set

@@ -26,6 +26,40 @@ retired. See [the release process](docs/releasing.md).
   lock have had 13.0.0 since 1.9.0; an install from PyPI could keep an older
   Pillow.
 
+### Changed
+
+- **Agents can tell how much time has passed, and the system prompt no longer
+  changes with the clock.** The prompt gave the hour it was composed as the
+  "Current date/time". That hour went stale while a workstream stayed loaded,
+  and it changed when the prompt was composed again in a later hour: on a
+  reopen, on a message from another participant, or on an MCP resource refresh
+  that found nothing new. Each such change lost the prompt cache for the whole
+  conversation, and with reasoning replay on, Claude models that bind their
+  thinking to the prompt lost the earlier thinking too. The prompt now gives the
+  time the workstream started, which is saved with it and which its forks keep,
+  and the names of the server's time zone. Workstreams saved earlier, and
+  imports, have no start, and their prompt leaves it out. Each tool result
+  closes with the time it was received and how long the call ran; a task agent's
+  time includes any approvals its steps waited for. The first message, and any
+  that comes ten minutes or more after the last time the model was given, is
+  followed by an operator note with the current time. User messages and tool
+  results store their time (a message sent while tools run goes in with their
+  results and stores none), and what the model is told about it is added only to
+  requests, so transcripts, search and exports don't show it. A reopen still
+  changes the prompt on models without native mid-conversation system messages,
+  and that of a shared workstream on any model, because the markers that
+  authenticate operator instructions and sender labels are new on every load. A
+  node that still runs an older release leaves stored times out of its requests,
+  though its API can show them in a tool result's metadata, and a fork made on
+  one doesn't copy them.
+- **On models without native mid-conversation system messages, an operator note
+  now comes after the files and images of the message it follows.** It went into
+  the text in front of them. A tool's images still come after the note on Chat
+  Completions and Google models, which take them in a message of their own.
+  Saved conversations send the new order too.
+- **`recall` says that the times of the messages it finds are UTC.** They were
+  printed without a zone.
+
 ### Fixed
 
 - **Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2, 5.1 and 5 have their
@@ -59,6 +93,12 @@ retired. See [the release process](docs/releasing.md).
   and nothing said so. When the models load, one warning per model name now says
   which row it runs on. Gateway names that match no row are named, too. With
   replay on, such a model can still need `{"thinking_prefix_bound": true}`.
+- **An imported workstream that stores its source's ids keeps the model and
+  settings it was first opened with.** The import guide advises keeping those
+  ids in `workstream_config`. Any key there counted as saved settings, so the
+  workstream's own were never saved, and each reopen used the defaults of the
+  day. A workstream that failed or was closed before its first open had the
+  same problem.
 
 ## [2026-12-20]
 

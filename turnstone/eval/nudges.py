@@ -93,6 +93,7 @@ from turnstone.core.storage._registry import get_storage, init_storage, reset_st
 from turnstone.core.tool_advisory import make_system_turn
 from turnstone.core.tools import COORDINATOR_TOOLS, PRIMARY_KEY_MAP
 from turnstone.core.trajectory import turn_from_dict
+from turnstone.core.turn_clock import read_clock
 from turnstone.core.workstream import WorkstreamKind
 from turnstone.eval.core import (
     BOLD,
@@ -770,13 +771,13 @@ def build_stimulus(
 ) -> list[dict[str, Any]]:
     """Wire dicts to append after the seeded transcript, in order."""
     if arm == ARM_BARE_CONTINUE:
-        return [{"role": "user", "content": "continue"}]
+        return [{"role": "user", "content": "continue", "_time": read_clock().to_meta()}]
 
     tasks_text = render_tasks_body(
         envelope,
         children=_body_children(arm, children=children),
     )
-    turns: list[dict[str, Any]] = [dict(_WAKE_TURN)]
+    turns: list[dict[str, Any]] = [{**_WAKE_TURN, "_time": read_clock().to_meta()}]
     if arm in (ARM_NUDGE, ARM_NO_CAVEAT):
         turns.append(make_system_turn("idle_tasks", tasks_text))
     elif arm == ARM_PAIR_TF:
@@ -799,11 +800,15 @@ def _seed_transcript(case: dict[str, Any]) -> list[dict[str, Any]]:
     "tool_calls": [{"name", "args", "result"}]?}`` — each tool call
     expands into the assistant-turn entry plus its paired tool-result
     turn, in order, so the transcript parses as a legal trajectory.
+    Rows are stamped as in production, moments before the stimulus, so a
+    wake brings no time note of its own.
     """
     out: list[dict[str, Any]] = []
     for i, row in enumerate(case.get("transcript", [])):
         calls = row.get("tool_calls") or []
         entry: dict[str, Any] = {"role": row["role"], "content": row.get("content", "")}
+        if row["role"] == "user":
+            entry["_time"] = read_clock().to_meta()
         if calls:
             entry["tool_calls"] = [
                 {
@@ -823,6 +828,7 @@ def _seed_transcript(case: dict[str, Any]) -> list[dict[str, Any]]:
                     "role": "tool",
                     "tool_call_id": f"call_seed_{i}_{j}",
                     "content": str(c.get("result", "ok")),
+                    "_time": read_clock(0.0).to_meta(),
                 }
             )
     return out

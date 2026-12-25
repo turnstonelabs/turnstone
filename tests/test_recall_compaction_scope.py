@@ -187,6 +187,19 @@ class TestRecallExecScope:
         assert "(earlier in this conversation, compacted)" in own_line
         assert "(earlier in this conversation, compacted)" not in other_line
 
+    def test_times_say_their_zone(self):
+        """Storage writes UTC and leaves that out.  An importer may have kept a zone."""
+        stored = ("2026-12-24T09:00:00", "2026-12-24T09:00:00Z", "2026-12-24T09:00:00+02:00", "?")
+        rows = [(at, "ws-other", "user", "quillfeather", None) for at in stored]
+        _, output = self._run_recall(make_session(ws_id="ws-self"), rows)
+        shown = [line.split(" ")[0] for line in output.splitlines() if "quillfeather" in line]
+        assert shown == [
+            "[2026-12-24T09:00:00Z",
+            "[2026-12-24T09:00:00Z",
+            "[2026-12-24T09:00:00+02:00",
+            "[?",
+        ]
+
     def test_long_history_hit_has_honest_exact_cap(self):
         session = make_session(user_id="owner")
         content = "x" * 5000

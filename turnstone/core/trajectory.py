@@ -18,7 +18,9 @@ inline part by point-lookup against the blob store, via :func:`resolve_attachmen
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -173,6 +175,65 @@ class TurnProvenance:
         )
 
 
+TURN_TIME_META_KEY = "time"
+# Longer than any call can run, so a corrupt stored value is dropped instead of rendered.
+_RAN_MS_CAP = 10**12
+# The one shape a stored time may have.  It is rendered into requests, so a value that does not
+# match, whatever put it there, is dropped rather than sent.  A hand-written TZ can have seconds in
+# its offset.
+_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?[+-]\d{2}:\d{2}(?::\d{2})?")
+
+
+def iso_time_or_empty(raw: object) -> str:
+    """*raw* when it is a real ISO 8601 time with a numeric offset, else ``""``."""
+    if not isinstance(raw, str) or not _ISO_TIME.fullmatch(raw):
+        return ""
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError:  # the right shape, but no such day or hour
+        return ""
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class TurnTime:
+    """When a turn entered the conversation, read once and stored with it.
+
+    ``at`` is the wall-clock time with its offset, kept as text: a request renders the stored
+    text, so it sends the same bytes on any node and in any time zone.  ``ran_ms`` is how long a
+    tool call executed, without the wait for its own approval or for a worker (a task agent's
+    includes the approvals its steps waited for); ``None`` when nothing measured it.
+    Rides ``TurnMeta.extra[TURN_TIME_META_KEY]``; :mod:`turnstone.core.turn_clock` reads the
+    clock and says what a request shows.
+    """
+
+    at: str
+    ran_ms: int | None = None
+
+    def to_meta(self) -> dict[str, str | int]:
+        """Return the JSON-safe metadata object."""
+        meta: dict[str, str | int] = {"at": self.at}
+        if self.ran_ms is not None:
+            meta["ran_ms"] = self.ran_ms
+        return meta
+
+    @classmethod
+    def from_meta(cls, raw: Any) -> TurnTime | None:
+        """Decode a stored time; ``None`` for anything this class did not write.
+
+        A run time that does not decode is dropped alone: the time itself still holds.
+        """
+        if not isinstance(raw, dict):
+            return None
+        at = iso_time_or_empty(raw.get("at"))
+        if not at:
+            return None
+        ran_ms = raw.get("ran_ms")
+        if isinstance(ran_ms, int) and not isinstance(ran_ms, bool) and 0 <= ran_ms <= _RAN_MS_CAP:
+            return cls(at=at, ran_ms=ran_ms)
+        return cls(at=at)
+
+
 @dataclass(slots=True)
 class ToolCall:
     """A client (locally-executed) tool call.  Server-side tool calls live in
@@ -202,7 +263,10 @@ class ProviderNative:
 
 @dataclass(slots=True)
 class TurnMeta:
-    """Sidecar metadata: never reaches the wire, never read by the lowering layer.
+    """Sidecar metadata: the object itself never reaches the wire.
+
+    Lowering tells the model two of its values: a shared workstream's ``"sender"`` and the turn's
+    ``"time"`` (:data:`TURN_TIME_META_KEY`).  Nothing else here is model-visible.
 
     ``event_id`` is the per-ws SSE ``Last-Event-ID`` resume cursor;
     ``commit_key`` is the storage idempotency identity used only to reconcile a
@@ -279,6 +343,11 @@ class Turn:
             return None
 
     @property
+    def time(self) -> TurnTime | None:
+        """When this turn entered the conversation, or ``None`` for one stored without a time."""
+        return TurnTime.from_meta(self.meta.extra.get(TURN_TIME_META_KEY))
+
+    @property
     def native_tokens(self) -> int:
         """Tokens the provider-native lane costs when replayed to its producer, or 0.
 
@@ -293,8 +362,11 @@ class Turn:
 
     # -- construction helpers (blunt the wrapping cost of uniform block content) --
     @classmethod
-    def user(cls, text: str) -> Turn:
-        return cls(Role.USER, (TextBlock(text),))
+    def user(cls, text: str, *, turn_time: TurnTime | None = None) -> Turn:
+        meta = TurnMeta()
+        if turn_time is not None:
+            meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
+        return cls(Role.USER, (TextBlock(text),), meta=meta)
 
     @classmethod
     def assistant(
@@ -319,10 +391,13 @@ class Turn:
         *,
         is_error: bool = False,
         effect_status: EffectStatus | None = None,
+        turn_time: TurnTime | None = None,
     ) -> Turn:
         meta = TurnMeta()
         if effect_status is not None:
             meta.extra["effect_status"] = effect_status.value
+        if turn_time is not None:
+            meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
         return cls(
             Role.TOOL,
             (TextBlock(text),) if text else (),
@@ -459,6 +534,9 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
     sndr = msg.get("_sender")
     if sndr:
         meta.extra["sender"] = sndr
+    turn_time = TurnTime.from_meta(msg.get("_time"))
+    if turn_time is not None:
+        meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
     stable_client_send_ids = sanitize_client_send_ids(msg.get("_client_send_ids"))
     if stable_client_send_ids:
         meta.extra["client_send_ids"] = stable_client_send_ids
@@ -540,6 +618,9 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
     sndr = turn.meta.extra.get("sender")
     if sndr:
         msg["_sender"] = sndr
+    turn_time = turn.meta.extra.get(TURN_TIME_META_KEY)
+    if turn_time:
+        msg["_time"] = turn_time
     client_send_ids = turn.meta.extra.get("client_send_ids")
     if isinstance(client_send_ids, list) and client_send_ids:
         msg["_client_send_ids"] = list(client_send_ids)

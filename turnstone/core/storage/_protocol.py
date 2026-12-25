@@ -467,8 +467,9 @@ class StorageBackend(Protocol):
 
         ``meta`` is pre-serialized role-specific conversation metadata
         (operator context, tool disposition/preview plus the tool turn's acting
-        principal, shared-workstream sender, or accepted-assistant model
-        provenance); opaque to storage and NULL when a row has no metadata.
+        principal, shared-workstream sender, the time of a user or tool turn, or
+        accepted-assistant model provenance); opaque to storage and NULL when a
+        row has no metadata.
 
         ``commit_key`` is a caller-generated, non-empty idempotency identity scoped to
         ``ws_id``.  The first save inserts the row; subsequent saves with the

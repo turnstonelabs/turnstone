@@ -33,6 +33,7 @@ from tests._session_helpers import (
     scripted_chat_client,
     seam_provider,
     tool_offer,
+    untimed_result,
 )
 from turnstone.core.model_turn import (
     ModelTurnResult,
@@ -316,6 +317,7 @@ class TestSkillCommand:
         session.messages = [turn_from_dict({"role": "user", "content": "prior work"})]
         session._msg_tokens = [2]
         session._chars_per_token = 4.0
+        session._started_at = "2026-12-24T14:05-08:00"
         session._ws_id = "test-workstream"
         session.ui = MagicMock()
         session.ui.on_system_turn.return_value = None
@@ -4927,7 +4929,7 @@ class TestAgentOutputGuard:
 
         messages = create.calls[1]["messages"]
         assert messages[-1]["role"] == "tool"
-        assert messages[-1]["content"] == f"Denied by user: {feedback}"
+        assert untimed_result(messages[-1]["content"]) == f"Denied by user: {feedback}"
         # Only the agent's own synthesis is guarded, never the denial.
         assert [call.args[0] for call in evaluate.call_args_list if call.args[0] == "call_w"] == []
 
@@ -4970,7 +4972,9 @@ class TestAgentOutputGuard:
                 label="test",
             )
 
-        results = [m["content"] for m in create.calls[1]["messages"] if m["role"] == "tool"]
+        results = [
+            untimed_result(m["content"]) for m in create.calls[1]["messages"] if m["role"] == "tool"
+        ]
         assert results[0].startswith("Tool 'task_agent' is not available now.")
         assert results[1].startswith("Tool 'rm_everything' is not available now.")
         # The agent's own offer, through the path the main loop uses.
@@ -12375,7 +12379,7 @@ class TestPostExecuteBoundary:
             wire_results = [msg for msg in requests[1]["messages"] if msg["role"] == "tool"]
             assert len(wire_results) == 1
             assert wire_results[0]["tool_call_id"] == result.tool_call_id
-            assert wire_results[0]["content"] == result.text
+            assert untimed_result(wire_results[0]["content"]) == result.text
             assert all(turn.source != "tool_error" for turn in session.messages)
             assert all(call.args[1] != "tool_error" for call in system_turn.call_args_list)
 

@@ -155,7 +155,9 @@ but emitted JSON as text instead of using the function-calling interface.
 ## HeadlessSession
 
 `HeadlessSession` extends `ChatSession` for headless evaluation. It provides
-deterministic, non-interactive execution suitable for automated testing.
+non-interactive execution suitable for automated testing. As in real use, the
+model is given the time of the first message and of each tool result, so the
+requests of two runs differ even at temperature 0.
 
 ### Differences from ChatSession
 
@@ -622,7 +624,7 @@ Accepted by **both** commands.
 | `test_file`             | (positional, required)     | Path to test cases JSON file. |
 | `--base-url`            | `http://localhost:8000/v1` | API base URL for the test model. |
 | `--model`               | auto-detect                | Model name. Auto-detected from the API if not specified. |
-| `--prompt`              | turnstone built-in prompt  | Path to initial prompt text file. |
+| `--prompt`              | turnstone built-in prompt  | Path to initial prompt text file. A run adds the operator instructions section to a prompt that has none. |
 | `--n-runs`              | from tests.json or 3       | Number of runs per test case. |
 | `--temperature`         | 0.7                        | Sampling temperature. |
 | `--max-tokens`          | 32768                      | Max completion tokens. |

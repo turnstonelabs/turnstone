@@ -110,6 +110,7 @@ from turnstone.core.lowering import (
     SHUTDOWN_OUTCOME_CLAUSE,
     TIMEOUT_OUTCOME_CLAUSE,
     UNOBSERVED_OUTCOME_CLAUSE,
+    add_times,
     drop_empty_user_turns,
     fold_system_turns,
     neutralize_message_fence_markers,
@@ -231,6 +232,7 @@ from turnstone.core.nudge_queue import (
 from turnstone.core.output_guard import ControllerJSON, ControllerText
 from turnstone.core.pdf import PDF_TEXT_CHAR_CAP
 from turnstone.core.personas import (
+    PERSONA_CONFIG_KEYS,
     PersonaSnapshot,
     resolve_persona_for_kind,
     snapshot_from_config,
@@ -301,6 +303,7 @@ from turnstone.core.tools import (
 )
 from turnstone.core.trajectory import (
     PROVENANCE_META_KEY,
+    TURN_TIME_META_KEY,
     AttachmentRef,
     EffectStatus,
     ProviderNative,
@@ -308,6 +311,7 @@ from turnstone.core.trajectory import (
     TextBlock,
     Turn,
     TurnProvenance,
+    TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
     last_assistant_text,
@@ -328,6 +332,7 @@ from turnstone.core.truncation import (
     truncate_edges,
     truncate_text,
 )
+from turnstone.core.turn_clock import now_iso, read_clock, result_line, with_zone, zone_names
 from turnstone.core.watch import WATCH_REMINDER_OPTIONAL_KEYS
 from turnstone.core.web import (
     LINK_TARGET_CHAR_CAP,
@@ -3050,12 +3055,14 @@ def _tool_turn_meta(
     preview: dict[str, Any] | None = None,
     *,
     acting_principal: str = "",
+    turn_time: TurnTime | None = None,
 ) -> str | None:
     """Serialize a tool turn's typed side-channels to the ``conversations.meta``
-    JSON envelope: the effect disposition, the preview-pane descriptor, and/or
-    the principal the turn executed under.  Role-exclusive with ``source_meta``
-    (which rides SYSTEM turns); the decode + role routing lives in
-    ``reconstruct_turns``. No channels → no meta.
+    JSON envelope: the effect disposition, the preview-pane descriptor, the
+    principal the turn executed under, and/or the time its result arrived with
+    how long the call ran.  Role-exclusive with ``source_meta`` (which rides
+    SYSTEM turns); the decode + role routing lives in ``reconstruct_turns``.
+    No channels → no meta.
 
     ``acting_principal`` is the generation's bound acting principal — the same
     identity the accepted ASSISTANT row records as its provenance
@@ -3075,6 +3082,8 @@ def _tool_turn_meta(
         envelope["preview"] = preview
     if acting_principal:
         envelope["acting_principal"] = acting_principal
+    if turn_time is not None:
+        envelope[TURN_TIME_META_KEY] = turn_time.to_meta()
     return json.dumps(envelope) if envelope else None
 
 
@@ -3498,18 +3507,24 @@ class ChatSession:
         # here: a session's workstream never changes.
         self._workstream_lease = workstream_lease
         self._workstream_lease_lost = False
-        # Whether settings are saved, for the save at the end of construction.  A session the
+        # What is saved, for the settings save at the end of construction.  A session the
         # manager builds (it holds the owner lease) reads strictly: a failed read raises rather
         # than answer "nothing saved", which would save the constructor's defaults over the
         # settings.  It reads here, before anything registers this object with shared state (the
         # MCP listeners below), so that raise leaves nothing to undo.  One built without a lease
         # (an eval or optimizer run's throwaway session) loads nothing a save could overwrite, so
         # storage trouble must not stop it.
-        settings_saved = bool(
+        saved_keys = (
             self._read_workstream_config(self._ws_id)
             if workstream_lease is not None
             else load_workstream_config(self._ws_id)
-        )
+        ).keys()
+        # When this workstream began: now, for one that is being created.  Saved with the settings,
+        # and like them replaced by the saved one on a load.  One that the manager opens (it holds
+        # the lease, but no create's token) began earlier.  If no start was saved, as for an import,
+        # nobody knows when, and its prompt leaves it out.
+        opened = workstream_lease is not None and not fork_reservation_token
+        self._started_at = "" if opened else now_iso(timespec="minutes")
         self._memory_index_snapshot: dict[str, Any] | None = None
         # Generation whose accepted input contains at least one genuine human
         # USER turn.  Snapshot admission consults this witness at the provider
@@ -3663,6 +3678,10 @@ class ChatSession:
         # (only for non-ordinary outcomes — e.g. UNKNOWN on a timeout/cancel)
         # and popped at the fold; same lifecycle as ``_tool_error_flags``.
         self._tool_status: dict[str, EffectStatus] = {}
+        # How many seconds each call ran: written as the call returns (``_execute_timed``) and
+        # popped with the maps above.  A call with no entry never reached its executor, or is
+        # still running there.
+        self._tool_run_s: dict[str, float] = {}
         # Exact receipts retained until the normal result fold consumes them or
         # cancellation synthesis repairs the provider-issued tool-call block.
         # This includes task-agent dispositions, definitely-unstarted NONE
@@ -4026,8 +4045,11 @@ class ChatSession:
         # persisted row is what :meth:`rehydrate` is about to read back.  Pairs with
         # ``SessionManager.open``'s saved-alias threading; together they keep reopened
         # workstreams on their original model and settings instead of silently resetting
-        # to constructor defaults.  ``settings_saved`` was read before any registration.
-        if not settings_saved:
+        # to constructor defaults.  ``saved_keys`` was read before any registration.  Only a key
+        # that a settings save writes says there was one: an import stores its source's ids in the
+        # same table, and a workstream that failed or was closed first a reason.  The persona's keys
+        # are named because a session built without its stamp must not save settings beside one.
+        if not saved_keys & {*self._config_for_save(), *PERSONA_CONFIG_KEYS}:
             if self._fork_reservation_token:
                 # A refusal or failure here leaves no session to close, so undo the MCP
                 # registrations: the client would hold this half-built object for good.
@@ -4579,6 +4601,7 @@ class ChatSession:
             # up to 32KB per active workstream — acceptable trade-off for correctness.
             "applied_skill_content": self._applied_skill_content,
             "notify_on_complete": self._notify_on_complete,
+            "started_at": self._started_at,
         }
         # Persona stamp: written only when a persona was resolved at
         # creation.  Legacy pre-persona workstreams must never get
@@ -7475,6 +7498,10 @@ class ChatSession:
         )
         # Restore persisted config (loaded and stamp-parsed above, before
         # any session state was touched; the persona already matches it).
+        # The start is the workstream's own and not a setting: read here and not in
+        # ``_apply_persisted_config``, which CLI ``/new`` also uses to copy another tab's settings.
+        # A fork's clone holds its source's, so a fork keeps it, or has none if its source has none.
+        self._started_at = config.get("started_at") or ""
         if config:
             self._apply_persisted_config(config, scalars)
         # An operator's tool restriction belongs to the saved workstream: every rebuild (a
@@ -8231,15 +8258,12 @@ class ChatSession:
             db_policies = get_storage().list_prompt_policies()
         except Exception:
             log.debug("Failed to load prompt policies from storage", exc_info=True)
-        now = datetime.now().astimezone()
-        # Round to the top of the hour. Anthropic and OpenAI both cache the
-        # system prefix; minute-precision time stamps invalidated the cache
-        # on every turn that crossed a minute boundary. Hour-precision still
-        # gives the model time-of-day awareness without paying for a full
-        # prefix recompute every ~60 seconds.
+        # The current time stays out.  A prefix that changes with the clock costs the prompt cache
+        # and, on models that bind their thinking to it, the thinking; the time reaches the model
+        # as the conversation grows (``turn_clock``).
         ctx = SessionContext(
-            current_datetime=now.strftime("%Y-%m-%dT%H:00"),
-            timezone=now.tzname() or "UTC",
+            timezone=zone_names(),
+            started_at=self._started_at,
             username=self._username or self._user_id or "unknown",
             project=(
                 str(context_snapshot.get("project_name") or "")
@@ -9118,8 +9142,7 @@ class ChatSession:
         cannot re-trigger the one-time join note. ``_shared_workstream`` flips
         True once any non-owner (``_mcp_user_id``) has spoken and then latches:
         reverting would misattribute a known-multi-user conversation AND flip
-        the banner bytes, invalidating the provider prompt-prefix cache that
-        the hour-rounded timestamp above exists to protect.
+        the banner bytes, invalidating the provider prompt-prefix cache.
         """
         owner = (self._mcp_user_id or "").strip()
         live_senders = {
@@ -9199,10 +9222,9 @@ class ChatSession:
         compaction narrows the retained wire slice to a single participant on a
         known-shared workstream, reintroducing the misattribution the banner tells
         the model these labels prevent. A single-user workstream returns the input
-        unchanged (same object reference — the allocation-free common case
-        ``_prepare_wire_messages`` relies on). The label rides the model-visible
-        ``content``; the wire-invisible ``_sender`` key is stripped downstream by
-        ``sanitize_messages``. ``self.messages`` is never mutated."""
+        unchanged. The label rides the model-visible ``content``; the wire-invisible
+        ``_sender`` key is stripped downstream by ``sanitize_messages``.
+        ``self.messages`` is never mutated."""
         if not self._shared_workstream:
             senders = {
                 s
@@ -9268,8 +9290,11 @@ class ChatSession:
         keep them inline for the provider converter to emit as real
         ``system`` messages.
 
-        Messages without a foldable system turn pass through unchanged
-        (same object reference) so the common case is allocation-free.
+        Stored times come first (:func:`turnstone.core.lowering.add_times`): a
+        line under each tool result, and an operator turn after a break, which
+        the fold then treats like any other.
+
+        A message none of these passes changes goes through as the same object.
         ``self.messages`` is never mutated.
 
         After folding, empty-content user turns are dropped: the wake pipeline
@@ -9289,7 +9314,9 @@ class ChatSession:
         # threads the dicts ``_full_messages`` already produced straight through —
         # no Turn round-trip per send (``self.messages`` stays the canonical Turn
         # truth; only this transient wire copy is dict-native).
-        # Per-user attribution first: label user turns by sender on shared
+        # Times first: they add operator turns, which the fold below carries.
+        messages = add_times(messages)
+        # Then per-user attribution: label user turns by sender on shared
         # workstreams (no-op / same-ref on single-user) BEFORE folding so the
         # label is part of the content the fold + repair passes carry through.
         messages = self._inject_sender_labels(messages)
@@ -9330,9 +9357,9 @@ class ChatSession:
         """Prepare ``model_turn``-lowered messages without re-sanitizing.
 
         ``model_turn`` has already projected Turn IR, legalized arguments, and
-        restored provider ids before calling this hook.  Sender labels, folding,
-        and empty-user dropping cannot alter tool arguments; orphan repair is the
-        only remaining call/result pass.
+        restored provider ids before calling this hook.  Times, sender labels,
+        folding, and empty-user dropping cannot alter tool arguments; orphan repair
+        is the only remaining call/result pass.
         """
         structured = self._prepare_wire_structure(messages, caps=caps)
         return repair_wire_messages(structured)
@@ -10921,6 +10948,7 @@ class ChatSession:
             # successor result.
             self._tool_error_flags.clear()
             self._tool_status.clear()
+            self._tool_run_s.clear()
             self._tool_previews.clear()
             self._cancelled_tool_results.clear()
             if principal_id is not None:
@@ -12360,6 +12388,7 @@ class ChatSession:
                 ),
             )
             return
+        turn_time = read_clock()
         user_content: str | list[dict[str, Any]]
         if attachments:
             # Attachments ride by reference (``{type: kind, attachment_id}`` →
@@ -12423,6 +12452,7 @@ class ChatSession:
         sender = "" if (from_wake or source) else effective_sender.strip()
         if sender:
             user_msg["_sender"] = sender
+        user_msg["_time"] = turn_time.to_meta()
         stable_client_send_ids = tuple(
             client_send_id for client_send_id in client_send_ids if client_send_id
         )
@@ -12467,12 +12497,12 @@ class ChatSession:
         # column already carries opaque per-row metadata). ``reconstruct_turns``
         # restores it to ``Turn.meta.extra["sender"]`` so a worker rehydrating a
         # shared workstream re-attributes each user turn.
-        meta_envelope: dict[str, Any] = {}
+        meta_envelope: dict[str, Any] = {TURN_TIME_META_KEY: turn_time.to_meta()}
         if sender:
             meta_envelope["sender"] = sender
         if stable_client_send_ids:
             meta_envelope["client_send_ids"] = list(stable_client_send_ids)
-        meta_json = json.dumps(meta_envelope) if meta_envelope else None
+        meta_json = json.dumps(meta_envelope)
         persist_ws_id = self._ws_id
         persist_fence = self.write_fence()
         persist_user_id = self._user_id
@@ -13797,6 +13827,7 @@ class ChatSession:
                         self._cancelled_tool_results.pop(unexpected_id, None)
                         self._tool_error_flags.pop(unexpected_id, None)
                         self._tool_status.pop(unexpected_id, None)
+                        self._tool_run_s.pop(unexpected_id, None)
                         self._tool_previews.pop(unexpected_id, None)
                     unexpected_ids = ", ".join(sorted(unexpected_results.elements()))
                     raise RuntimeError(
@@ -14152,6 +14183,9 @@ class ChatSession:
                         tool_status = self._tool_status.pop(tc_id, None)
                         if tool_status is not None:
                             tool_msg["_effect_status"] = tool_status.value
+                        run_s = self._tool_run_s.pop(tc_id, None)
+                        tool_time = read_clock(run_s)
+                        tool_msg["_time"] = tool_time.to_meta()
                         tool_preview = self._tool_previews.pop(tc_id, None)
                         if tool_preview is not None:
                             tool_msg["_preview"] = tool_preview[0]
@@ -14163,19 +14197,9 @@ class ChatSession:
                         staged_result = self._cancelled_tool_results.pop(tc_id, None)
                         tool_turn = turn_from_dict(tool_msg)
 
-                        # Token estimation — image content uses a fixed
-                        # heuristic while text follows the calibrated ratio.
-                        if isinstance(output, list):
-                            text_chars = sum(
-                                len(p.get("text", "")) for p in output if p.get("type") == "text"
-                            )
-                            image_count = sum(1 for p in output if p.get("type") == "image_url")
-                            tok_est = max(
-                                1,
-                                int(text_chars / self._chars_per_token) + image_count * 1000,
-                            )
-                        else:
-                            tok_est = max(1, int(len(output) / self._chars_per_token))
+                        tok_est = max(
+                            1, int(self._msg_char_count(tool_msg) / self._chars_per_token)
+                        )
                         # One scalar is shared by pending /history, accepted SSE, and storage.
                         store_text = (
                             "\n".join(p.get("text", "") for p in output if p.get("type") == "text")
@@ -14193,6 +14217,7 @@ class ChatSession:
                             tool_status,
                             tool_preview[0] if tool_preview else None,
                             acting_principal=self._generation_principals.get(my_generation, ""),
+                            turn_time=tool_time,
                         )
                         attachment_writes = _attachment_writes(tool_atts)
 
@@ -14202,6 +14227,7 @@ class ChatSession:
                             staged=staged_result,
                             was_error=tool_is_error,
                             status=tool_status,
+                            run_s=run_s,
                             preview=tool_preview,
                         )
 
@@ -14714,6 +14740,8 @@ class ChatSession:
                 # would stamp it onto a later generation's unrelated result.
                 prior_error_flag = self._tool_error_flags.pop(tc_id, False)
                 prior_tool_status = self._tool_status.pop(tc_id, None)
+                run_s = self._tool_run_s.pop(tc_id, None)
+                turn_time = read_clock(run_s)
                 # A staged preview means _exec_open_preview COMPLETED and its
                 # descriptor already reached the frontend (live SSE at exec
                 # time) — the pane is open on it.  Discarding the blob here
@@ -14728,6 +14756,7 @@ class ChatSession:
                     detail,
                     is_error=result_is_error,
                     effect_status=effect_status,
+                    turn_time=turn_time,
                 )
                 if preview_entry is not None:
                     cancelled_turn.meta.extra["preview"] = preview_entry[0]
@@ -14739,6 +14768,7 @@ class ChatSession:
                     effect_status,
                     preview_entry[0] if preview_entry else None,
                     acting_principal=acting_principal,
+                    turn_time=turn_time,
                 )
                 attachment_writes = _attachment_writes(
                     () if preview_entry is None else (preview_entry[1],)
@@ -14750,6 +14780,7 @@ class ChatSession:
                     staged=staged_cancel,
                     was_error=prior_error_flag,
                     status=prior_tool_status,
+                    run_s=run_s,
                     preview=preview_entry,
                 )
 
@@ -14836,11 +14867,12 @@ class ChatSession:
         staged: _CancelledToolResult | None,
         was_error: bool,
         status: EffectStatus | None,
+        run_s: float | None,
         preview: tuple[dict[str, Any], Attachment] | None,
     ) -> None:
         """Re-stage one call's popped side channels after a rolled-back row.
 
-        Both accepted-TOOL-row paths pop the same four per-call maps while
+        Both accepted-TOOL-row paths pop the same five per-call maps while
         building their row, so a failed journal admission has to put back
         exactly what the fold consumed.  Shared so the two rollbacks cannot
         drift.
@@ -14851,6 +14883,8 @@ class ChatSession:
             self._tool_error_flags[call_id] = True
         if status is not None:
             self._tool_status[call_id] = status
+        if run_s is not None:
+            self._tool_run_s[call_id] = run_s
         if preview is not None:
             self._tool_previews[call_id] = preview
 
@@ -15915,6 +15949,9 @@ class ChatSession:
         # Structural overhead: role, tool_call_id
         n += len(msg.get("role", ""))
         n += len(msg.get("tool_call_id", ""))
+        # A stored result still holds its time; a prepared one holds the line made of it.
+        if msg.get("role") == "tool" and (turn_time := TurnTime.from_meta(msg.get("_time"))):
+            n += len(result_line(turn_time))
         fixed_tokens = images * ChatSession._IMAGE_TOKENS
         fixed_tokens += ChatSession._lane_tokens(msg, replay_producer=replay_producer)
         return n, fixed_tokens, doc_chars
@@ -19763,8 +19800,7 @@ class ChatSession:
                         principal_id=str(item.get("_principal_id") or "").strip(),
                         origin_generation=my_generation,
                     )
-                result: tuple[str, str | list[dict[str, Any]]] = item["execute"](execute_item)
-                return result
+                return self._execute_timed(execute_item, my_generation)
             except (KeyboardInterrupt, GenerationCancelled):
                 raise
             except Exception as e:
@@ -19852,6 +19888,23 @@ class ChatSession:
                 self._tool_batch_gate_holds.pop(my_generation, None)
 
         return results, user_feedback
+
+    def _execute_timed(self, item: dict[str, Any], my_generation: int) -> tuple[str, Any]:
+        """Run one prepared call and keep how long it ran for the row its result becomes.
+
+        Timed around the executor alone: the call's own approval and its wait for a pool slot are
+        not run time.  Only the generation that ran the call may keep it: one abandoned by a forced
+        stop can return after a successor claimed the session, and call ids repeat.
+        """
+        run_started = time.monotonic()
+        try:
+            result: tuple[str, Any] = item["execute"](item)
+            return result
+        finally:
+            run_s = time.monotonic() - run_started
+            with self._generation_lock:
+                if not _generation_superseded(self, my_generation):
+                    self._tool_run_s[str(item.get("call_id") or "")] = run_s
 
     def _safe_prepare_tool(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
         """Wrap :meth:`_prepare_tool` so a single failing preparer is
@@ -27271,8 +27324,7 @@ class ChatSession:
             # result establishes a tighter disposition.
             cancel_scope.check()
             execution_journal.mark_started(str(prepared.get("call_id") or ""))
-            result: tuple[str, Any] = prepared["execute"](execute_item)
-            return result
+            return self._execute_timed(execute_item, origin_generation)
 
         def _finish_synthesis(content: str) -> str:
             cancel_scope.check()
@@ -27455,6 +27507,7 @@ class ChatSession:
                             "role": "user",
                             "content": NUDGE_TASK_COMPACTION_RESUME,
                             "_source": "compaction_resume",
+                            "_time": read_clock().to_meta(),
                         },
                     ]
                 )
@@ -27851,6 +27904,7 @@ class ChatSession:
                 reported_effect_status = self._tool_status.pop(tc_dict["id"], None)
                 if reported_effect_status is not None:
                     child_effect_status = reported_effect_status
+                child_time = read_clock(self._tool_run_s.pop(tc_dict["id"], None))
                 result_turn_index = len(agent_turns)
                 agent_turns.append(
                     Turn.tool(
@@ -27858,6 +27912,7 @@ class ChatSession:
                         "(tool result observed; output processing was interrupted)",
                         is_error=is_tool_error,
                         effect_status=child_effect_status,
+                        turn_time=child_time,
                     )
                 )
                 journal_step = execution_journal.record_result(
@@ -27976,6 +28031,7 @@ class ChatSession:
                     output,
                     is_error=is_tool_error,
                     effect_status=child_effect_status,
+                    turn_time=child_time,
                 )
                 execution_journal.update_step(
                     journal_step, output, is_error=is_tool_error, original_chars=original_chars
@@ -28118,7 +28174,7 @@ class ChatSession:
                 )
                 skill_body = _clip_skill_content(skill_body)
             agent_turns.append(Turn.user(self._TASK_SKILL_CAPABILITY_PREAMBLE + skill_body))
-        agent_turns.append(Turn.user(prompt))
+        agent_turns.append(Turn.user(prompt, turn_time=read_clock()))
         execution_journal = _TaskExecutionJournal(agent_turns)
         self._begin_agent_scope()
         # Per-sub-agent file-read tracking.  COPY the parent's current set in (so
@@ -28607,7 +28663,7 @@ class ChatSession:
                 label = f"{role}({tool_name})" if tool_name else role
                 text = _clip_recall_content(content or "")
                 own = " (earlier in this conversation, compacted)" if sid == self._ws_id else ""
-                lines.append(f"[{ts} {sid}]{own} {label}: {text}")
+                lines.append(f"[{with_zone(ts)} {sid}]{own} {label}: {text}")
             header = f"Conversations ({len(conv_rows)} matches"
             if offset:
                 header += f", offset {offset}"

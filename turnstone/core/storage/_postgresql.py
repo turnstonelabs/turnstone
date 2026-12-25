@@ -590,9 +590,10 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 raise
 
     def list_message_senders(self, ws_id: str) -> list[str]:
-        # DISTINCT on the raw meta blob: a user row's meta carries only
-        # {"sender": ...}, so distinct blobs ≈ distinct senders and the JSON
-        # parse (shared, backend-neutral) runs on a handful of rows.
+        # DISTINCT on the raw meta blob folds rows stored before user rows
+        # carried a time.  Later rows are all distinct, so the JSON parse
+        # (shared, backend-neutral) reads one small blob per message; a session
+        # asks once per load.
         with self._conn() as conn:
             rows = conn.execute(
                 sa.select(conversations.c.meta)

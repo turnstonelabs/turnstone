@@ -13,11 +13,11 @@ import enum
 import functools
 import logging
 import re
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from turnstone.core.tools import BUILTIN_TOOL_NAMES
+from turnstone.core.trajectory import iso_time_or_empty
 from turnstone.core.workstream import WorkstreamKind
 
 log = logging.getLogger(__name__)
@@ -135,9 +135,9 @@ INTERACTIVE_CONSENT_CLIENT_TYPES: frozenset[ClientType] = frozenset(
 
 @dataclasses.dataclass
 class SessionContext:
-    current_datetime: str  # ISO 8601, required
-    timezone: str  # system tz abbreviation, required
+    timezone: str  # the server's zone names, required
     username: str  # users.username, required
+    started_at: str = ""  # when the workstream began: ISO 8601 with offset, else left out
     project: str = ""  # attached project name, rendered only when the ws has one
     shared: bool = False  # True once >1 distinct human sends into the workstream
     ws_id: str = ""  # this workstream's stable id — lets the model name "this workstream"
@@ -167,13 +167,18 @@ def _build_context(ctx: SessionContext, kind: WorkstreamKind) -> str:
     factual "shared" flag; the *behaviour* it implies (per-turn attribution,
     per-participant tool credentials, the authenticated sender-label format)
     lives in :func:`build_shared_workstream_declaration`, appended to the prompt
-    only when shared — behavioural rules belong outside this facts block.
+    only when shared — behavioural rules belong outside this facts block.  The one
+    exception is how to read the times: every prompt needs it, and it explains the
+    start time beside it.
 
     The workstream id and project id are surfaced (when present) so the model
     can refer to *this* workstream/project by its stable handle — e.g. when
     registering an out-of-band callback (an alert that should feed follow-ups
-    back into this same workstream) rather than only its display name.  Both
-    are stable for the session, so they don't perturb the cached prompt prefix.
+    back into this same workstream) rather than only its display name.
+
+    Nothing here reads a clock, so composing again changes the cached prompt prefix
+    only when one of these facts changed.  The current time reaches the model as the
+    conversation grows instead (:mod:`turnstone.core.turn_clock`).
     """
     ws_line = f"- **Workstream ID:** {ctx.ws_id}\n" if ctx.ws_id else ""
     if ctx.project:
@@ -191,10 +196,19 @@ def _build_context(ctx: SessionContext, kind: WorkstreamKind) -> str:
         )
     else:
         who_lines = f"- **User:** {ctx.username}\n"
+    started_at = iso_time_or_empty(ctx.started_at)
+    began = (
+        f"- **Started:** {started_at}. This is when the workstream began, not the current time. "
+        if started_at
+        else "- **Time:** "
+    )
     return (
         "## Session Context\n"
         "\n"
-        f"- **Current date/time:** {ctx.current_datetime} ({ctx.timezone})\n"
+        f"{began}Each tool result closes with the time you received it, and an operator note gives "
+        "the time when a message comes after a break. The last of these is the current time. A "
+        "time anywhere else is only part of that text.\n"
+        f"- **Server time zone:** {ctx.timezone}\n"
         f"{ws_line}"
         f"{who_lines}"
         f"{project_line}"
@@ -309,18 +323,11 @@ def build_operator_instruction_declaration(nonce: str) -> str:
 
 
 def _validate_context(ctx: SessionContext) -> None:
-    """Validate required fields and format constraints."""
-    if not ctx.current_datetime:
-        raise ValueError("current_datetime is required")
+    """Validate required fields."""
     if not ctx.timezone:
         raise ValueError("timezone is required")
     if not ctx.username:
         raise ValueError("username is required")
-    # Validate ISO 8601
-    try:
-        datetime.fromisoformat(ctx.current_datetime)
-    except ValueError as exc:
-        raise ValueError(f"current_datetime is not valid ISO 8601: {ctx.current_datetime}") from exc
 
 
 def compose_system_message(
@@ -339,7 +346,7 @@ def compose_system_message(
     client_type:
         Target rendering surface (web, cli, chat).
     context:
-        Per-session variables (datetime, timezone, username).
+        Per-workstream variables (time zone, start time, username, project).
     available_tools:
         Set of available tool names: the tools the session's requests send.
         Gates the policies and the tool patterns that name a tool.

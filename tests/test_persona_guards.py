@@ -872,7 +872,7 @@ class TestPolicyComposition:
     def test_db_policy_rides_on_top_of_override(self) -> None:
         from turnstone.prompts import ClientType, SessionContext, compose_system_message
 
-        ctx = SessionContext(current_datetime="2026-07-02T10:00", timezone="UTC", username="guard")
+        ctx = SessionContext(timezone="UTC", username="guard")
         policies = [
             {"name": "mandatory", "content": "ALWAYS-ON-POLICY", "enabled": True},
             {

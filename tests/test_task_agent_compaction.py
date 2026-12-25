@@ -408,7 +408,7 @@ def test_soft_crossing_warns_then_compacts_after_wind_down():
             session,
             ledger,
             [
-                _tool_result(prompt_tokens=82),
+                _tool_result(prompt_tokens=68),
                 make_result(
                     "Goal recorded; resume by checking the parser.",
                     usage=_usage(86),
@@ -427,6 +427,7 @@ def test_soft_crossing_warns_then_compacts_after_wind_down():
     assert "## Wind-down (verbatim)" in _texts(contexts[2])[-2]
     assert "Goal recorded; resume by checking the parser." in _texts(contexts[2])[-2]
     assert _texts(contexts[2])[-1] == NUDGE_TASK_COMPACTION_RESUME
+    assert contexts[2][-1].time is not None  # the summary replaced the results' times
 
     # The immutable delegation prefix is reattached, not summarized again.
     summarized_blocks = summarize.call_args.args[0]
@@ -466,7 +467,7 @@ def test_the_summarizer_reads_no_token_and_what_was_written_stays_as_written():
             session,
             ledger,
             [
-                _tool_result(prompt_tokens=82),
+                _tool_result(prompt_tokens=68),
                 make_result(own_words, usage=_usage(86)),
                 make_result("implemented and verified", usage=_usage(30)),
             ],
@@ -512,7 +513,7 @@ def test_wind_down_compaction_releases_replaced_native_payload_before_resume():
             session,
             ledger,
             [
-                _tool_result(prompt_tokens=82),
+                _tool_result(prompt_tokens=68),
                 wind_down_result,
                 make_result("implemented and verified", usage=_usage(30)),
             ],

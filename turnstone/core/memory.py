@@ -220,8 +220,9 @@ def save_message(
     ``meta`` is pre-serialized role-specific conversation metadata: structured
     operator context on system turns, effect/preview fields plus the acting
     principal on tool turns, sender identity on shared-workstream user turns,
-    or the immutable model provenance envelope on accepted assistant turns.
-    It is opaque to the backend and decoded only at the row-to-Turn boundary.
+    the time on user and tool turns, or the immutable model provenance envelope
+    on accepted assistant turns.  It is opaque to the backend and decoded only
+    at the row-to-Turn boundary.
 
     ``commit_key`` is the per-workstream idempotency identity for one admitted
     conversation row. Retrying the same non-NULL key returns the original row

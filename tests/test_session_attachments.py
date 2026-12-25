@@ -80,11 +80,12 @@ def _assert_plain_text_turn(d: dict) -> None:
     genuine user turn with a wire-invisible ``_sender`` attribution key (a
     leading-underscore side channel, stripped by ``sanitize_messages`` before
     the model call), deterministically the owner id here — assert its exact
-    value so the shape stays pinned, not merely tolerated."""
+    value so the shape stays pinned, not merely tolerated.  ``_time`` is the
+    stored time that a request renders into the text; the content never holds it."""
     assert d["role"] == "user"
     assert d["content"] == "hello"  # plain string, not a multipart list
     assert "_attachments_meta" not in d
-    assert set(d) == {"role", "content", "_sender"}
+    assert set(d) == {"role", "content", "_sender", "_time"}
     assert d["_sender"] == "u1"  # owner fallback via _mcp_effective_user_id
 
 
