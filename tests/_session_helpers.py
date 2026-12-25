@@ -752,23 +752,27 @@ def native_completion_wire(family, shape):
         "unclosed": f"<think>{REASONING_SENTINEL}",
         "whitespace": " \n\t",
         "literal": "<think>literal text</think>",
+        "tool": "{}",
     }[shape]
+    call = {"id": "call-once", "name": "lookup"}
     if family == "openai":
-        output = (
-            {
+        if shape == "tool":
+            output = {"type": "function_call", "call_id": call["id"], "name": call["name"]}
+            output["arguments"] = text
+        elif shape == "separate":
+            output = {
+                "type": "reasoning",
+                "id": "reason",
+                "summary": [{"type": "summary_text", "text": text}],
+            }
+        else:
+            output = {
                 "type": "message",
                 "id": "msg",
                 "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": text, "annotations": []}],
             }
-            if shape != "separate"
-            else {
-                "type": "reasoning",
-                "id": "reason",
-                "summary": [{"type": "summary_text", "text": text}],
-            }
-        )
         events = [
             {
                 "type": "response.completed",
@@ -786,6 +790,11 @@ def native_completion_wire(family, shape):
         ]
     else:
         kind = "thinking" if shape == "separate" else "text"
+        block = {"type": kind, kind: ""}
+        delta = {"type": kind + "_delta", kind: text}
+        if shape == "tool":
+            block = {"type": "tool_use", **call, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": text}
         events = [
             {
                 "type": "message_start",
@@ -800,16 +809,15 @@ def native_completion_wire(family, shape):
                     "usage": {"input_tokens": 24038, "output_tokens": 0},
                 },
             },
-            {"type": "content_block_start", "index": 0, "content_block": {"type": kind, kind: ""}},
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": kind + "_delta", kind: text},
-            },
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
             {"type": "content_block_stop", "index": 0},
             {
                 "type": "message_delta",
-                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "delta": {
+                    "stop_reason": "tool_use" if shape == "tool" else "end_turn",
+                    "stop_sequence": None,
+                },
                 "usage": {"output_tokens": 43},
             },
             {"type": "message_stop"},
