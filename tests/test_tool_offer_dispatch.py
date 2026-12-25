@@ -1039,7 +1039,6 @@ class TestTaskAgent:
                 [Turn.system("task identity"), Turn.user("look it up")],
                 label="task",
                 tools=[_tool("read_file"), _tool("search")],
-                auto_tools={"read_file"},
                 parent_call_id="task-parent",
                 principal_id="user-a",
             )

@@ -4768,7 +4768,6 @@ class TestAgentOutputGuard:
                 session._run_agent(
                     [Turn.user("test")],
                     tools=[{"type": "function", "function": {"name": "read_file"}}],
-                    auto_tools=set(),
                     label="test",
                 )
 
@@ -4847,7 +4846,6 @@ class TestAgentOutputGuard:
             session._run_agent(
                 [Turn.system("You are a task agent."), Turn.user("Summarize the files.")],
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools={"read_file"},
                 label="test",
             )
         return create
@@ -4923,7 +4921,6 @@ class TestAgentOutputGuard:
             session._run_agent(
                 [Turn.system("You are a task agent."), Turn.user("Write the file.")],
                 tools=[{"type": "function", "function": {"name": "write_file"}}],
-                auto_tools=set(),
                 label="test",
             )
 
@@ -4968,7 +4965,6 @@ class TestAgentOutputGuard:
             session._run_agent(
                 [Turn.system("You are a task agent."), Turn.user("Read the file.")],
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools=set(),
                 label="test",
             )
 
@@ -5149,7 +5145,6 @@ class TestAgentOutputGuard:
                     {"type": "function", "function": {"name": "read_file"}},
                     {"type": "function", "function": {"name": "write_file"}},
                 ],
-                auto_tools={"read_file"},
                 label="test",
             )
 
@@ -5266,7 +5261,6 @@ class TestAgentOutputGuard:
             result = session._run_agent(
                 [Turn.user("test")],
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools=set(),
                 label="test",
             )
 
@@ -5971,7 +5965,6 @@ class TestAgentContextReporting:
             output = session._run_agent(
                 [Turn.user("test")],
                 tools=[],
-                auto_tools=set(),
                 parent_call_id="task-A",
             )
 
@@ -5994,7 +5987,6 @@ class TestAgentContextReporting:
             session._run_agent(
                 [Turn.user("test")],
                 tools=[],
-                auto_tools=set(),
                 parent_call_id="task-A",
             )
 
@@ -6014,7 +6006,7 @@ class TestAgentContextReporting:
             patch.object(session, "_context_window_for_lane", return_value=128_000) as window,
             patch("turnstone.core.session.model_turn", return_value=result),
         ):
-            session._run_agent([Turn.user("test")], tools=[], auto_tools=set())
+            session._run_agent([Turn.user("test")], tools=[])
 
         window.assert_called_once()
         assert ui.context_calls == []
@@ -6043,7 +6035,6 @@ class TestAgentContextReporting:
             session._run_agent(
                 [Turn.user("test")],
                 tools=[],
-                auto_tools=set(),
                 parent_call_id="task-A",
                 origin_generation=generation,
             )
@@ -6634,7 +6625,6 @@ class TestRunAgentDenialMessage:
             session._run_agent(
                 agent_turns,
                 tools=[{"type": "function", "function": {"name": "notify"}}],
-                auto_tools=set(),  # nothing auto -> notify routes through approval
                 label="task",
                 parent_call_id="task-1",
             )
@@ -7101,7 +7091,6 @@ class TestSubAgentErrorRecall:
                 turns,
                 tools=[{"type": "function", "function": {"name": "bash"}}],
                 label="task",
-                auto_tools={"bash"},
                 parent_call_id="t1",
             )
 
@@ -14353,7 +14342,6 @@ def test_task_agent_static_auth_fallback_never_reresolves_as_successor():
     result = session._run_agent(
         [Turn.user("finish the task")],
         tools=[],
-        auto_tools=set(),
         principal_id="user-a",
     )
 
@@ -14415,7 +14403,6 @@ def test_task_agent_defers_pinned_auth_resolution_until_model_admission():
         result = session._run_agent(
             [Turn.user("finish the task")],
             tools=[],
-            auto_tools=set(),
             principal_id="user-a",
         )
 
@@ -14450,7 +14437,6 @@ def test_already_cancelled_task_agent_does_not_resolve_backend_auth():
         session._run_agent(
             [Turn.user("finish the task")],
             tools=[],
-            auto_tools=set(),
             principal_id="user-a",
         )
 
@@ -16130,7 +16116,6 @@ class TestInlineReasoningSeamLanes:
             [Turn.system("You are a test agent."), Turn.user("Report findings.")],
             label="task",
             tools=[],
-            auto_tools=set(),
         )
         assert out == "Sub-agent findings."
 
@@ -16147,7 +16132,6 @@ class TestInlineReasoningSeamLanes:
                 [Turn.system("You are a test agent."), Turn.user("Report findings.")],
                 label="task",
                 tools=[],
-                auto_tools=set(),
             )
 
 
@@ -16165,7 +16149,6 @@ class TestWhitespaceOnlyBlanknessGates:
                 [Turn.system("You are a test agent."), Turn.user("Report findings.")],
                 label="task",
                 tools=[],
-                auto_tools=set(),
             )
 
     def test_web_fetch_whitespace_only_extraction_is_honest_error(self, monkeypatch, tmp_db):

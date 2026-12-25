@@ -555,8 +555,7 @@ def test_coordinator_read_resource_use_prompt_on_wire_and_approval(tmp_db):
     client whose counts are zero (the _without_tool gate keys on client
     presence AND per-user catalog count).  Base-list membership is
     asserted separately — both tools sit in COORDINATOR_TOOLS
-    unconditionally.  Approval: needs_approval preserved
-    (auto_approve:false)."""
+    unconditionally.  Approval: needs_approval preserved."""
     mcp_client = _mcp_client_mock()
     # Explicit integers: a bare MagicMock return is truthy, which would
     # let the present-cell pass without the count gate ever working.

@@ -313,7 +313,7 @@ class TestTaskAgents:
         prepared = {
             "call_id": "web-1",
             "func_name": "web_fetch",
-            "needs_approval": False,
+            "needs_approval": True,
             "execute": session._exec_web_fetch,
             "url": _URL,
             "question": _QUESTION,
@@ -321,6 +321,7 @@ class TestTaskAgents:
         }
         with (
             patch.object(session, "_prepare_tool", return_value=prepared),
+            patch.object(session.ui, "approve_tools", return_value=(True, None)),
             patch("turnstone.core.session.fetch_with_ssrf_guard", return_value=_page()),
             patch.object(
                 session,
@@ -332,7 +333,6 @@ class TestTaskAgents:
                 [Turn.user("fetch the page")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
                 **agent_kwargs,
             )
         return utility
