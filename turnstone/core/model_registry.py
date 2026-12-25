@@ -7,6 +7,7 @@ creation time or switch mid-session.
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
 import threading
 from collections.abc import Mapping
@@ -1636,6 +1637,30 @@ def _resolve_context_windows(
     return configs
 
 
+@functools.lru_cache(maxsize=256)
+def _warn_borrowed_row_once(model: str) -> None:
+    """Name an ``anthropic`` model that has no capability row of its own.
+
+    Such a model works, on the row of an older release or on the default row, so
+    the gap is easy to miss.  Once per name and process: the registry loads again
+    on every Sync and secret refresh.
+    """
+    from turnstone.core.providers._anthropic import borrowed_capability_row
+
+    row = borrowed_capability_row(model)
+    if row is not None:
+        log.warning(
+            "model_registry.borrowed_capability_row",
+            model=model,
+            capability_row=row,
+            hint=(
+                "this model has no capability row of its own, and the limits and request settings "
+                "of the one it borrows may not fit: check the context window and the capabilities "
+                "in its definition, or upgrade if a newer release has a row for it"
+            ),
+        )
+
+
 def load_model_registry(
     base_url: str = "",
     api_key: str = "",
@@ -2125,6 +2150,10 @@ def load_model_registry(
             skipped_aliases=skipped_aliases,
             retryable_skips=retryable_skips,
         )
+
+    for definition in configs.values():
+        if definition.provider == "anthropic":
+            _warn_borrowed_row_once(definition.model)
 
     configs = _resolve_context_windows(
         configs,

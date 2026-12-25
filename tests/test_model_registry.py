@@ -6307,6 +6307,45 @@ class TestContextWindowAutoDetect:
         )
         assert any("'gemini'" in _rendered(r) for r in caplog.records)
 
+    def test_anthropic_model_on_a_borrowed_row_is_named_once(self) -> None:
+        """A newer release runs on an older model's row without any other sign (#1679)."""
+
+        def entry(model: str, provider: str = "anthropic") -> dict[str, Any]:
+            url = "http://localhost:8000"
+            return {
+                "provider": provider,
+                "model": model,
+                "base_url": url,
+                "context_window": 200000,
+            }
+
+        fake_cfg: dict[str, Any] = {
+            "models": {
+                "listed": entry(_ANTHROPIC_ID),
+                "dated": entry("claude-haiku-4-5-20251001"),
+                "newer": entry("claude-opus-5-99"),
+                "same-model-again": entry("claude-opus-5-99"),
+                "gateway": entry("gateway/claude-opus-5"),
+                "local": entry("claude-opus-5-98", "anthropic-compatible"),
+            }
+        }
+        mr_module._warn_borrowed_row_once.cache_clear()
+        with (
+            patch("turnstone.core.model_registry.load_config", return_value=fake_cfg),
+            patch("turnstone.core.model_registry.log") as log,
+        ):
+            load_model_registry()
+            load_model_registry()  # a reload says nothing new
+        named = [
+            (call.kwargs["model"], call.kwargs["capability_row"])
+            for call in log.warning.call_args_list
+            if call.args == ("model_registry.borrowed_capability_row",)
+        ]
+        assert named == [
+            ("claude-opus-5-99", "claude-opus-5"),
+            ("gateway/claude-opus-5", "default"),
+        ]
+
     def test_explicit_value_is_taken_verbatim(self) -> None:
         with (
             patch(

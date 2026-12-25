@@ -26,6 +26,40 @@ retired. See [the release process](docs/releasing.md).
   lock have had 13.0.0 since 1.9.0; an install from PyPI could keep an older
   Pillow.
 
+### Fixed
+
+- **Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2, 5.1 and 5 have their
+  own capability rows (#1679).** Opus 5.6, Sonnet 5.6 and Fable 5.2 ran on the
+  row of an older model, and the Mythos models on the default one. With "Replay
+  reasoning to model" on, a workstream on any of them but Mythos 5 failed every
+  message with a 400 ("The block is bound to a different conversation") once
+  something in front of its earlier thinking had changed: a reopen in a later
+  hour, a skill load, an MCP server connecting or going away, a compaction in
+  the middle of a turn. Requests now ask the API to drop the thinking that no
+  longer matches, and the server log says how much it dropped.
+  - On an older release, `/compact` repairs a workstream that already fails.
+    From 1.8.2 on, `{"thinking_prefix_bound": true}` in the model's advanced
+    capabilities JSON prevents the failure; on 1.8 a Mythos model also needs
+    `"thinking_mode": "adaptive"` there.
+  - Requests to these models change, with replay off too. All but Mythos 5 are
+    sent `thinking.block_binding` and its `anthropic-beta` header. Sonnet 5.6
+    and the Mythos models get operator notes as system messages instead of
+    inside tool results and your messages, and the Mythos models use the API's
+    own tool search. If a gateway can't pass one of these on, set its switch to
+    `false` in the same JSON: `thinking_prefix_bound` (and keep replay off),
+    `supports_mid_conversation_system` or `supports_tool_search`.
+  - The Mythos models get their 1M context window and effort up to `max`, in the
+    judge too. A definition that was saved with a window of 32,768 keeps it; set
+    1,000,000, or 0 for auto-detect. On the command line, pass
+    `--context-window 1000000` beside `--model`. The small window no longer fits
+    a workstream with many MCP tools: it can be compacted early, or refuse a
+    message with a PDF.
+- **A Claude model without a capability row of its own is named in the log
+  (#1679).** A release newer than your Turnstone runs on an older model's row,
+  and nothing said so. When the models load, one warning per model name now says
+  which row it runs on. Gateway names that match no row are named, too. With
+  replay on, such a model can still need `{"thinking_prefix_bound": true}`.
+
 ## [2026-12-20]
 
 ### Changed

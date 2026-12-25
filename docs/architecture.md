@@ -1610,7 +1610,9 @@ matches gets the default row, which thinks adaptively: a model that
 takes a thinking budget needs a name its own row matches, such as
 its Anthropic id, or `thinking_mode` set to `manual` in the
 definition's capabilities, plus `supports_effort` set to `false`
-unless the model accepts `output_config` effort.
+unless the model accepts `output_config` effort. When the models
+load, the registry logs one warning per name that has no row of its
+own, including a newer release that runs on an older model's row.
 
 Verified quirks of vLLM's Anthropic endpoint:
 

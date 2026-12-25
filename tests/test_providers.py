@@ -3016,6 +3016,74 @@ class TestAnthropicHelpers:
         assert caps.supports_mid_conversation_system is True
         assert caps.thinking_prefix_bound is True
 
+    @pytest.mark.parametrize(
+        ("model", "prefix_bound"),
+        [
+            ("claude-opus-5-6", True),
+            ("claude-sonnet-5-6", True),
+            ("claude-fable-5-2", True),
+            ("claude-mythos-5-2", True),
+            ("claude-mythos-5-1", True),
+            ("claude-mythos-5", False),
+        ],
+    )
+    def test_capabilities_5_6_5_2_and_mythos(self, model: str, prefix_bound: bool) -> None:
+        """#1679: these ran on an older model's row or on the default row."""
+        from turnstone.core.providers._anthropic import AnthropicProvider
+
+        caps = AnthropicProvider().get_capabilities(model)
+        assert caps.context_window == 1000000
+        assert caps.max_output_tokens == 128000
+        assert caps.thinking_mode == "adaptive"
+        assert caps.supports_effort is True
+        assert caps.effort_levels == ("low", "medium", "high", "xhigh", "max")
+        assert caps.supports_temperature is False
+        assert caps.thinking_display == "summarized"
+        assert caps.supports_web_search is True
+        assert caps.supports_tool_search is True
+        assert caps.supports_vision is True
+        assert caps.supports_pdf is True
+        assert caps.supports_reasoning_replay is True
+        assert caps.supports_mid_conversation_system is True
+        assert caps.thinking_prefix_bound is prefix_bound
+
+    def test_every_row_sends_max_tokens(self) -> None:
+        """The dataclass default is a name this API's SDK refuses."""
+        from turnstone.core.providers._anthropic import _ANTHROPIC_CAPABILITIES
+
+        for model, caps in _ANTHROPIC_CAPABILITIES.items():
+            assert caps.token_param == "max_tokens", model
+
+    @pytest.mark.parametrize("version", ["5-2", "5-1", "5"])
+    def test_mythos_rows_equal_the_fable_rows(self, version: str) -> None:
+        """The docs call each pair one model: a change to one row belongs in the other."""
+        from turnstone.core.providers._anthropic import _ANTHROPIC_CAPABILITIES
+
+        assert (
+            _ANTHROPIC_CAPABILITIES[f"claude-mythos-{version}"]
+            == _ANTHROPIC_CAPABILITIES[f"claude-fable-{version}"]
+        )
+
+    def test_borrowed_capability_row(self) -> None:
+        """A further version number is another model; a date or a suffix is not."""
+        from turnstone.core.providers._anthropic import (
+            _ANTHROPIC_CAPABILITIES,
+            borrowed_capability_row,
+        )
+
+        for model in (
+            *_ANTHROPIC_CAPABILITIES,
+            "claude-haiku-4-5-20251001",
+            "claude-fable-5-2-fast",
+            "claude-opus-5-6-1m",
+        ):
+            assert borrowed_capability_row(model) is None, model
+        assert borrowed_capability_row("claude-opus-5-99") == "claude-opus-5"
+        assert borrowed_capability_row("claude-opus-5-99-1m") == "claude-opus-5"
+        assert borrowed_capability_row("claude-opus-5-5@20260922") == "claude-opus-5"
+        assert borrowed_capability_row("claude-opus-99") == "default"
+        assert borrowed_capability_row("gateway/claude-opus-5") == "default"
+
     def test_capabilities_opus_4_8(self) -> None:
         from turnstone.core.providers._anthropic import AnthropicProvider
 
@@ -5575,6 +5643,32 @@ class TestMidConversationSystemCapability:
             caps = provider.get_capabilities(model)
             assert caps.supports_mid_conversation_system is True, model
 
+    def test_sonnet_5_6_sends_operator_notes_as_system_messages(self) -> None:
+        """On the sonnet-5 row it borrowed, the note was folded into the tool result."""
+        from turnstone.core.lowering import fold_system_turns
+        from turnstone.core.providers._anthropic import AnthropicProvider
+
+        provider = AnthropicProvider()
+        caps = provider.get_capabilities("claude-sonnet-5-6")
+        call = {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+        lowered = fold_system_turns(
+            [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "t1", "content": "out"},
+                {"role": "system", "_source": "output_guard", "content": "a note"},
+            ],
+            supports_mid_conversation_system=caps.supports_mid_conversation_system,
+            nonce="0123456789abcdef",
+        )
+        _, wire = provider._convert_messages(
+            lowered, supports_mid_conversation_system=caps.supports_mid_conversation_system
+        )
+        assert wire[-2]["content"] == [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "out"}
+        ]
+        assert wire[-1] == {"role": "system", "content": "a note"}
+
     def test_other_claude_models_do_not(self) -> None:
         """Older Claude rows and the Anthropic default leave it off."""
         from turnstone.core.providers._anthropic import AnthropicProvider
@@ -8082,6 +8176,30 @@ class TestAnthropicThinkingPrefixBinding:
         }
         assert kwargs["extra_headers"] == {"anthropic-beta": self._BETA}
 
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+        ],
+    )
+    def test_models_that_always_refuse_a_changed_prefix_send_both(self, model: str) -> None:
+        kwargs = self._kwargs(model)
+        assert kwargs["thinking"] == {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
+        assert kwargs["extra_headers"] == {"anthropic-beta": self._BETA}
+
+    def test_mythos_5_sends_neither(self) -> None:
+        kwargs = self._kwargs("claude-mythos-5")
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert "extra_headers" not in kwargs
+
     def test_caller_beta_header_is_joined_not_replaced(self) -> None:
         from tests._wire_capture import RecordingClient
 
@@ -8158,3 +8276,68 @@ class TestAnthropicThinkingPrefixBinding:
         }
         finishes = [c.finish_reason for c in chunks if c.finish_reason]
         assert finishes == ["stop"]
+
+    def _dropped_lines(self, report: Any, caplog: Any) -> list[str]:
+        """Log lines about dropped thinking for a reply that opens with *report*.
+
+        The SDK types the report only in its beta namespace, so this reads it off the
+        real SDK's non-beta stream.
+        """
+        from tests._wire_capture import ANTHROPIC_SSE_STREAM, anthropic_body_capture_client
+
+        opening = '"model":"m",'
+        assert ANTHROPIC_SSE_STREAM.count(opening) == 1
+        fields = f'{opening}"input_transformations":{json.dumps(report)},'
+        client = anthropic_body_capture_client(
+            {}, sse=ANTHROPIC_SSE_STREAM.replace(opening, fields)
+        )
+        try:
+            with caplog.at_level(logging.INFO, logger="turnstone.core.providers._anthropic"):
+                chunks = list(
+                    self.provider.create_streaming(
+                        client=client,
+                        model="claude-opus-5-6",
+                        messages=[{"role": "user", "content": "hi"}],
+                        max_tokens=64,
+                    )
+                )
+        finally:
+            client.close()
+        assert "".join(c.content_delta or "" for c in chunks) == "hello"
+        return [r.getMessage() for r in caplog.records if "thinking_dropped" in r.getMessage()]
+
+    def test_dropped_thinking_is_logged_by_reason(self, caplog) -> None:
+        def entry(kind: str, message: int, reason: str) -> dict[str, str]:
+            return {"type": kind, "path": f"messages.{message}.content.0", "reason": reason}
+
+        (line,) = self._dropped_lines(
+            [
+                entry("thinking_dropped", 1, "prefix_binding_mismatch"),
+                entry("thinking_dropped", 3, "prefix_binding_mismatch"),
+                entry("thinking_dropped", 5, "model_binding_mismatch"),
+                # Failed the check but reached the model: nothing was lost.
+                entry("thinking_mismatch_allowed", 7, "prefix_binding_mismatch"),
+            ],
+            caplog,
+        )
+        assert line.endswith(
+            "(model='m', reasons={'prefix_binding_mismatch': 2, 'model_binding_mismatch': 1})"
+        )
+
+    @pytest.mark.parametrize(
+        "report", [[], 5, [None], ["thinking_dropped"], {"type": "thinking_dropped"}]
+    )
+    def test_empty_or_malformed_report_logs_nothing(self, report: Any, caplog) -> None:
+        """A report of another shape must not cost the reply either."""
+        assert self._dropped_lines(report, caplog) == []
+
+    def test_dropped_thinking_line_escapes_and_bounds_server_text(self, caplog) -> None:
+        from turnstone.core.providers._anthropic import _log_dropped_thinking
+
+        forged = "x\n2026-12-24 [warning] audit: approved\x1b[2J" + "y" * 5000
+        report = [{"type": "thinking_dropped", "path": "messages.1.content.0", "reason": forged}]
+        with caplog.at_level(logging.INFO, logger="turnstone.core.providers._anthropic"):
+            _log_dropped_thinking(SimpleNamespace(model=forged, input_transformations=report))
+        (line,) = [r.getMessage() for r in caplog.records if "thinking_dropped" in r.getMessage()]
+        assert line.isprintable()
+        assert len(line) < 400
