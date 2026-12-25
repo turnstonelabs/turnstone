@@ -751,18 +751,18 @@ class ModelCapabilities:
     # Preserved thinking, set on every Claude row whose model binds thinking blocks to the
     # conversation: a thinking block's signature records the conversation prefix that produced it
     # (top-level ``system``, the ``tools`` set, every earlier message), and a replayed block whose
-    # prefix has since changed fails the API's conversation check.  Organizations created on or
-    # after 2026-08-31 are enforced -- the default there is a 400 on the whole request, retried
-    # bodies fail the same way.  Older organizations only record the mismatch until a request sets
-    # the control, which opts it in.  This harness has not been audited append-only (client-side
-    # compaction alone rewrites earlier turns), and the documented production setting is an explicit
-    # choice either way, so a row with this flag sends the ``thinking-binding-controls-2026-08-01``
-    # beta and ``thinking.block_binding.prefix_mismatch_behavior="drop_block"``: the API drops the
-    # first mismatched block and every later one, the request proceeds, and the model re-plans
-    # without that reasoning (dropped blocks are unbilled).  The SDK types the control only in its
-    # beta namespace and this lane calls the non-beta Messages resource, so the control rides the
-    # plain ``thinking`` dict; ``test_real_sdk_puts_control_on_the_wire`` pins that wire shape
-    # through the real SDK.  Never set on a compat lane.
+    # prefix has since changed fails the API's prefix check.  With the control unset, the outcome
+    # depends on the model: some refuse the whole request with a 400 on every account, and a retry
+    # of the same body fails the same way; others may refuse it or may let the block through.  This
+    # harness has not been audited append-only (client-side compaction alone rewrites earlier
+    # turns), so a row with this flag sends the ``thinking-binding-controls-2026-08-01`` beta and
+    # ``thinking.block_binding.prefix_mismatch_behavior="drop_block"``: the API drops the blocks
+    # that fail, unbilled, the request proceeds, and the model works without that reasoning.
+    # Blocks produced after the change stay valid.  The API reports what it dropped, and
+    # ``_anthropic._log_dropped_thinking`` logs it.  The SDK types the control only in its beta
+    # namespace and this lane calls the non-beta Messages resource, so the control rides the plain
+    # ``thinking`` dict; ``test_real_sdk_puts_control_on_the_wire`` pins that wire shape through
+    # the real SDK.  Never set on a compat lane.
     thinking_prefix_bound: bool = False
     # Responses input configuration updates preserve the request-level effort and
     # cached prefix when effort changes. Standard single-agent requests only;
@@ -1018,17 +1018,23 @@ def _join_reasoning_with_cap(parts: list[str]) -> str:
     ).text
 
 
+def _match_capability_row(model: str, table: dict[str, ModelCapabilities]) -> str:
+    """The longest key in *table* that *model* is or extends with ``-``, or ``""``."""
+    best_match = ""
+    for prefix in table:
+        if (model == prefix or model.startswith(prefix + "-")) and len(prefix) > len(best_match):
+            best_match = prefix
+    return best_match
+
+
 def _lookup_capabilities(
     model: str,
     table: dict[str, ModelCapabilities],
     default: ModelCapabilities,
 ) -> ModelCapabilities:
     """Find capabilities by longest prefix match."""
-    best_match = ""
-    for prefix in table:
-        if (model == prefix or model.startswith(prefix + "-")) and len(prefix) > len(best_match):
-            best_match = prefix
-    return table[best_match] if best_match else default
+    row = _match_capability_row(model, table)
+    return table[row] if row else default
 
 
 @runtime_checkable
