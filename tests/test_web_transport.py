@@ -389,6 +389,20 @@ def test_redirect_to_another_scheme_with_no_host_is_a_fetch_error(monkeypatch, l
     assert net.streams[0]._closed
 
 
+def test_redirect_to_a_scheme_the_client_cannot_fetch_is_a_transport_error(monkeypatch):
+    net = _Network(
+        monkeypatch,
+        {"public.example": [[_PUBLIC]], "files.example": [[_OTHER_PUBLIC]]},
+        [[_response(302, [("Location", "ftp://files.example/x")])]],
+    )
+
+    with pytest.raises(httpx2.UnsupportedProtocol):
+        fetch_with_ssrf_guard("http://public.example/start", timeout=5)
+
+    assert [attempt[0] for attempt in net.attempts] == [_PUBLIC]
+    assert net.streams[0]._closed
+
+
 def test_redirect_with_a_scheme_and_no_host_stays_on_the_host_and_is_screened_again(monkeypatch):
     # A Location of the request's own scheme with no "//" is a relative reference, as it is to a
     # browser, so the next hop is the same host, looked up and screened like any other.
@@ -710,4 +724,17 @@ def test_first_hop_screen_must_match_the_requested_hostname(monkeypatch, hostnam
         fetch_with_ssrf_guard("http://service.example/x", timeout=5, first_hop_screen=screen)
 
     assert net.lookups == []
+    assert net.attempts == []
+
+
+@pytest.mark.parametrize(("host", "port"), [("other.example", 443), ("service.example", 8443)])
+def test_backend_refuses_a_target_other_than_the_screened_one(monkeypatch, host, port):
+    from turnstone.core._web_transport import _PinnedBackend
+
+    net = _Network(monkeypatch, {}, [])
+    backend = _PinnedBackend("service.example", 443, (ipaddress.ip_address(_PUBLIC),))
+
+    with pytest.raises(httpcore2.ConnectError, match="no matching address screen"):
+        backend.connect_tcp(host, port)
+
     assert net.attempts == []
