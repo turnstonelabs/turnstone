@@ -275,10 +275,10 @@ Key properties:
   `mode="all"` waits for every polled child to reach a real
   terminal state.
 - **Progress throttling** — the wait loop wakes on each child state
-  change and each queued user message, and at least every 2 s, but the
-  SSE emission is diff-on-state-change plus a 5-second heartbeat.  A
-  quiet 600 s wait ticks about 300 times and emits about 100 progress
-  events.
+  change, each queued user message and a Stop or close, and at least
+  every 2 s, but the SSE emission is diff-on-state-change plus a
+  5-second heartbeat.  A quiet 600 s wait ticks about 300 times and
+  emits about 100 progress events.
 - **Unresolvable ids** — ws_ids are validated up front (exactly
   32 hex chars; copy them verbatim): a malformed id fails the call
   immediately with did-you-mean suggestions and a roster of the
