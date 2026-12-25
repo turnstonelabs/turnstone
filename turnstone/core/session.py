@@ -3177,7 +3177,7 @@ class _GenuineUserTurnPlan:
 
 @dataclasses.dataclass(frozen=True)
 class _QueuedFlushPlan:
-    """Immutable, outside-lock plan for one trailing USER turn.
+    """Immutable, outside-lock plan for one USER turn.
 
     Queue rows stay in the live queue until generation admission. The commit
     consumes only rows that still match this snapshot; a retraction therefore
@@ -3185,7 +3185,7 @@ class _QueuedFlushPlan:
     relevance decision for text that was never admitted.
     """
 
-    prefix: str
+    comment: str
     items: tuple[tuple[str, _QueuedRow], ...]
     turn: _GenuineUserTurnPlan
 
@@ -3667,6 +3667,8 @@ class ChatSession:
             str, tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
         ] = collections.OrderedDict()
         self._queued_lock = threading.Lock()
+        # What was in the queue when the latest approval came with a comment: older than it.
+        self._queued_before_comment: frozenset[str] = frozenset()
         # Wake events of the ``wait_for_workstream`` calls blocked right now
         # (#1339): ``queue_message`` sets each one so a message the user sends
         # ends the wait at once instead of queuing behind it.  Registered and
@@ -14152,6 +14154,7 @@ class ChatSession:
                             received=output,
                             result_index=_ri + 1,
                             result_count=last_idx + 1,
+                            take_queued=not queued_flush.comment,
                         )
 
                         _tname = tc_names.get(tc_id, "")
@@ -14290,20 +14293,23 @@ class ChatSession:
                             **meta,
                         )
                     # Seam 2: fold approval feedback into one trailing USER
-                    # turn. Queued interjections present at admission ride the
-                    # system advisory seam immediately above; later arrivals
-                    # remain queued for the next loop boundary.
+                    # turn, with the messages that were queued when it was
+                    # planned. Without feedback those ride the system advisory
+                    # seam immediately above. Later arrivals remain queued for
+                    # the next loop boundary.
                     self._flush_queued_messages(
                         deferred_persistence=durable,
                         prepared=queued_flush,
                     )
 
-                # Existing queued interjections ride Seam 1 above. Approval
-                # feedback is a genuine USER turn, so rank it outside the
-                # generation publication and commit its pointer alongside it.
+                # Approval feedback is a genuine USER turn, so rank it outside
+                # the generation publication and commit its pointer alongside
+                # it. It takes the queue along, which otherwise rides Seam 1
+                # above: in one turn the user's words stay in the order they
+                # sent them, and Retry sends all of them again.
                 queued_flush = self._prepare_queued_flush(
                     user_feedback or "",
-                    include_queue=False,
+                    include_queue=bool(user_feedback),
                     origin_generation=my_generation,
                 )
                 fold_tool_batch = functools.partial(
@@ -18992,7 +18998,7 @@ class ChatSession:
 
     def _flush_queued_messages(
         self,
-        prefix: str = "",
+        comment: str = "",
         *,
         deferred_persistence: list[Callable[[], None]] | None = None,
         prepared: _QueuedFlushPlan | None = None,
@@ -19004,19 +19010,19 @@ class ChatSession:
         so a single combined turn avoids back-to-back user messages
         that some models handle poorly.
 
-        ``prefix`` (when non-empty) is the ``user_feedback`` string from
+        ``comment`` (when non-empty) is the ``user_feedback`` string from
         the post-tool-batch path: text the user typed alongside an
         approval prompt (e.g. "y, use full path").  Folding it into
         the same flush keeps the role sequence to exactly one trailing
         user row whether feedback alone, queued items alone, or both
-        are present.  When both are present the rendered content is
-        ``prefix + "\\n\\n" + "\\n\\n".join(parts)``.
+        are present.  When both are present they stand in the order they
+        were sent (:meth:`_words_in_order`).
 
-        Returns ``True`` when any user row was appended (prefix or
+        Returns ``True`` when any user row was appended (comment or
         items), ``False`` when both were empty.
         """
         if deferred_persistence is None:
-            plan = self._prepare_queued_flush(prefix)
+            plan = self._prepare_queued_flush(comment)
             return bool(
                 self._direct_commit_reentry(
                     "Cannot flush queued messages on a closed session",
@@ -19032,7 +19038,7 @@ class ChatSession:
 
     def _prepare_queued_flush(
         self,
-        prefix: str = "",
+        comment: str = "",
         *,
         include_queue: bool = True,
         origin_generation: int = 0,
@@ -19065,14 +19071,11 @@ class ChatSession:
                 raise RuntimeError("queued flush principal changed during planning")
             principal = item_principal
 
-        queued = collections.OrderedDict(items)
-        queued_text = self._render_queued_messages(queued)
-        content = prefix + "\n\n" + queued_text if prefix and queued_text else prefix or queued_text
         return _QueuedFlushPlan(
-            prefix=prefix,
+            comment=comment,
             items=items,
             turn=self._plan_genuine_user_turn(
-                content,
+                self._words_in_order(comment, dict(items)),
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
@@ -19097,12 +19100,7 @@ class ChatSession:
             for message_id in matched:
                 del self._queued_messages[message_id]
 
-        queued_text = self._render_queued_messages(matched)
-        content = (
-            plan.prefix + "\n\n" + queued_text
-            if plan.prefix and queued_text
-            else plan.prefix or queued_text
-        )
+        content = self._words_in_order(plan.comment, matched)
         if not content:
             return False
 
@@ -19272,6 +19270,17 @@ class ChatSession:
             if _queued_row_has_text(row)
         )
 
+    def _words_in_order(self, comment: str, queued: Mapping[str, _QueuedRow]) -> str:
+        """The text of one USER turn: queued messages, and an approval's comment where it came.
+
+        The queue keeps its own order.  The comment never was in it, so the approval notes what
+        was (``_queued_before_comment``).
+        """
+        before = {key: row for key, row in queued.items() if key in self._queued_before_comment}
+        after = {key: row for key, row in queued.items() if key not in before}
+        render = self._render_queued_messages
+        return "\n\n".join(text for text in (render(before), comment, render(after)) if text)
+
     @staticmethod
     def _client_send_ids_from_queued(
         items: Mapping[str, _QueuedRow],
@@ -19287,6 +19296,7 @@ class ChatSession:
         received: str | list[Any] | None,
         result_index: int,
         result_count: int,
+        take_queued: bool = True,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         """Gather operator context for a tool result as system-turn specs.
 
@@ -19305,8 +19315,10 @@ class ChatSession:
         - **Queued user messages** (Seam 1, ``source="user_interjection"``)
           — drained on the LAST result of a batch.  ``meta`` carries the
           ``priority`` so the UI can frame important interjections
-          distinctly.  Cancel / exception / no-tool-call paths drain the
-          queue as a real user row instead (Seams 2 and 3).
+          distinctly.  A batch that was approved with a comment (which
+          passes *take_queued* False), and the cancel / exception /
+          no-tool-call paths, drain the queue as a real user row instead
+          (Seams 2 and 3).
         - **Tool-channel advisories** (``denial`` / ``skill_hint``) and any-channel nudges
           (``watch_triggered`` / ``background_shell_exit``) — drained on the last result.
           ``meta`` carries the producer's optional fields (e.g. ``watch_triggered``'s
@@ -19347,7 +19359,7 @@ class ChatSession:
             # model side.  Silence + retention is the correct exit.  Sharing
             # the method keeps the security-relevant partition predicate and
             # the ledger/window bookkeeping single-sourced.
-            popped = self._pop_queued_messages()
+            popped = self._pop_queued_messages() if take_queued else {}
             try:
                 for row in popped.values():
                     text, priority = row[:2]
@@ -19371,7 +19383,13 @@ class ChatSession:
                     # system turn, which the wire passes leave as written:
                     # cleaned here, while the card shows them as written.
                     framed = render_user_interjection(self._clean_incoming_text(text), priority)
-                    interjection_meta = {"priority": priority, "message": text}
+                    # ``in_order``: a user turn behind this one was sent later.  Rows stored
+                    # without it can have the comment of an earlier approval there.
+                    interjection_meta: dict[str, Any] = {
+                        "priority": priority,
+                        "message": text,
+                        "in_order": True,
+                    }
                     sender = _queued_row_owner(row)
                     if sender:
                         interjection_meta["sender"] = sender
@@ -19621,6 +19639,9 @@ class ChatSession:
             item["_publish_gate_state"] = _publish_gate_state
         try:
             approved, user_feedback = self.ui.approve_tools(items)
+            if user_feedback:
+                with self._queued_lock:
+                    self._queued_before_comment = frozenset(self._queued_messages)
         except GenerationCancelled:
             _stage_unstarted_tool_calls()
             raise

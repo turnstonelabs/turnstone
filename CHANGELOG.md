@@ -11,6 +11,22 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-25]
+
+### Fixed
+
+- **After a Stop or a failed request, Claude reads your messages in the order
+  you sent them.** A message sent while tools ran was moved behind your next
+  one: after "deploy it", Stop and "wait, don't", the model read "deploy it"
+  last. This concerned the Claude models that take system messages within the
+  conversation. Conversations saved earlier are sent as before.
+- **A comment typed with an approval keeps its place among your other
+  messages.** Most models read what you sent while the approved call ran before
+  the comment, so "yes, go ahead" came after a later "stop". On the Claude
+  models above, a message sent before the approval came after the comment. They
+  now go in as one message, in the order you sent them, and Retry sends all of
+  it again.
+
 ## [2026-12-24]
 
 ### Security

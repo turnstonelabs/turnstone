@@ -1504,6 +1504,56 @@ class TestAnthropicProvider:
         assert converted[3]["content"] == "the tool failed"
         self._assert_system_placement_legal(converted)
 
+    @staticmethod
+    def _sent_while_a_tool_ran(*after: dict[str, Any], **meta: Any) -> list[dict[str, Any]]:
+        """A tool step with a finding, a message the user sent meanwhile, a notice, and *after*."""
+        call = {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}
+        sent = {"role": "system", "_source": "user_interjection", "content": "deploy it"}
+        return [
+            {"role": "user", "content": "run it"},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+            {"role": "system", "_source": "output_guard", "content": "finding"},
+            {**sent, "_source_meta": {"message": "deploy it", **meta}},
+            {"role": "system", "_source": "skill_hint", "content": "notice"},
+            *after,
+        ]
+
+    @pytest.mark.parametrize("cut_reply", [[], [{"role": "assistant", "content": ""}]])
+    def test_words_sent_while_tools_ran_stay_ahead_of_the_next_user_turn_when_native(
+        self, cut_reply: list[dict[str, Any]]
+    ) -> None:
+        # Behind it they would read as the user's last word.  The operator's own finding and
+        # notice move as before.  A reply cut off while thinking leaves nothing for the wire.
+        messages = self._sent_while_a_tool_ran(
+            *cut_reply, {"role": "user", "content": "wait, don't"}, in_order=True
+        )
+        _, converted = self.provider._convert_messages(
+            messages, supports_mid_conversation_system=True
+        )
+        *_, results, operator = converted
+        assert [part.get("text") for part in results["content"][1:]] == ["deploy it", "wait, don't"]
+        assert operator["role"] == "system"
+        assert [part["text"] for part in operator["content"]] == ["finding", "notice"]
+        self._assert_system_placement_legal(converted)
+
+    @pytest.mark.parametrize("after", [[], [{"role": "user", "content": "wait, don't"}]])
+    def test_words_sent_while_tools_ran_stay_as_they_were_sent_when_native(
+        self, after: list[dict[str, Any]]
+    ) -> None:
+        self._assert_wire_prefix_kept(self._sent_while_a_tool_ran(*after, in_order=True))
+
+    def test_a_comment_stored_behind_a_later_message_is_sent_as_it_was_when_native(self) -> None:
+        # Older releases stored an approval's comment behind what was sent while the call ran.
+        messages = self._sent_while_a_tool_ran({"role": "user", "content": "yes, go ahead"})
+        _, converted = self.provider._convert_messages(
+            messages, supports_mid_conversation_system=True
+        )
+        *_, results, operator = converted
+        assert [part.get("text") for part in results["content"][1:]] == ["yes, go ahead"]
+        assert operator["role"] == "system"
+        assert [part["text"] for part in operator["content"]] == ["finding", "deploy it", "notice"]
+
     def test_system_left_by_failed_wake_moves_after_next_user_turn_when_native(self) -> None:
         # A wake whose request failed leaves its operator turn right after the
         # assistant turn; the user's next message then lands after it.  The
@@ -1615,6 +1665,9 @@ class TestAnthropicProvider:
     def test_system_placement_keeps_wire_prefix_as_history_grows_when_native(
         self, history: list[dict[str, Any]]
     ) -> None:
+        self._assert_wire_prefix_kept(history)
+
+    def _assert_wire_prefix_kept(self, history: list[dict[str, Any]]) -> None:
         # Preserved thinking binds each thinking block to the wire prefix before
         # it, so moving system messages must not change the wire before an
         # assistant turn as later turns (the reply, then the next user message)
