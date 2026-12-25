@@ -294,8 +294,9 @@ The engine emits state changes via `_emit_state()` which calls
   (or "error"  --->  exception or KeyboardInterrupt)
 
   cancel() may be called from any state. Cooperative Stop sets the current
-  generation's event, closes registered model streams, wakes retry backoff,
-  aborts child model scopes, and denies that operation's approval cycles.
+  generation's event, closes registered model streams, wakes retry backoff and
+  a blocked wait_for_workstream, aborts child model scopes, and denies that
+  operation's approval cycles.
 
   Force Stop also releases the wedged worker slot so a successor can claim a
   new generation. The abandoned daemon thread may still unwind. Generation and

@@ -3667,10 +3667,11 @@ class ChatSession:
             str, tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
         ] = collections.OrderedDict()
         self._queued_lock = threading.Lock()
-        # Wake events of the ``wait_for_workstream`` calls blocked right now
-        # (#1339): ``queue_message`` sets each one so a message the user sends
-        # ends the wait at once instead of queuing behind it.  Registered and
-        # removed by ``_exec_wait_for_workstream``; guarded by ``_queued_lock``.
+        # Wake events of the ``wait_for_workstream`` calls blocked right now.
+        # ``_wake_blocked_waits`` sets them, so that a message the user sends
+        # (#1339), a Stop and a close end a wait at once instead of at its next
+        # heartbeat.  Registered and removed by ``_exec_wait_for_workstream``;
+        # guarded by ``_queued_lock``.
         self._wait_wakers: set[threading.Event] = set()
         # Tool error tracking: call_id → is_error for message persistence
         self._tool_error_flags: dict[str, bool] = {}
@@ -6033,10 +6034,11 @@ class ChatSession:
             self._approval_cancel_epoch += 1
             main_stream = self._cancel_stream
             self._cancel_stream = None
-        # Direct close callers do not necessarily run cancel() first.  Close
-        # the registered foreground/compaction handle now so a blocked SDK read
-        # can unwind; a late arrival observes the terminal latch in
-        # ``_CancelRef.append`` and closes itself.
+        # Direct close callers do not necessarily run cancel() first.  Wake a
+        # blocked wait, and close the registered foreground/compaction handle
+        # now so a blocked SDK read can unwind; a late arrival observes the
+        # terminal latch in ``_CancelRef.append`` and closes itself.
+        self._wake_blocked_waits()
         if main_stream is not None:
             with contextlib.suppress(Exception):
                 main_stream.close()
@@ -10746,6 +10748,10 @@ class ChatSession:
             with self._procs_lock:
                 procs = list(self._active_procs)
 
+        # A ``wait_for_workstream`` has no handle to close: woken, it finds the
+        # event set above and raises.  This needs no snapshot, as a successor's
+        # wait that it reaches only looks at its children once more.
+        self._wake_blocked_waits()
         # Parallel task agents and foreground model-backed tools own
         # independent provider streams. Abort only the fixed predecessor
         # snapshot; late registrations observe its already-set event and are
@@ -18806,11 +18812,9 @@ class ChatSession:
                 if client_send_id
                 else (cleaned, priority, owner)
             )
-            wait_wakers = tuple(self._wait_wakers)
         # After the row is visible: a woken wait re-reads the queue through
         # ``_wait_interrupt_reason`` and must find it there.
-        for waker in wait_wakers:
-            waker.set()
+        self._wake_blocked_waits()
         return cleaned, priority, msg_id
 
     def has_foreign_queued_messages(self, principal_id: str) -> bool:
@@ -19170,6 +19174,18 @@ class ChatSession:
                 # success / deliberate-discard / exception exit.
                 self._popped_in_flight.add(mid)
         return popped
+
+    def _wake_blocked_waits(self) -> None:
+        """Make every blocked ``wait_for_workstream`` look again at once.
+
+        A wake carries no reason.  The wait's next tick checks for a Stop, then
+        for a queued message, and blocks again when it finds neither, so set
+        the reason before calling this.
+        """
+        with self._queued_lock:
+            wakers = tuple(self._wait_wakers)
+        for waker in wakers:
+            waker.set()
 
     def _wait_interrupt_reason(self) -> str | None:
         """Why a blocked ``wait_for_workstream`` should end now, if it should.
@@ -25273,17 +25289,16 @@ class ChatSession:
 
         def _progress(snap: dict[str, Any], elapsed: float) -> None:
             # Cooperative cancel seam.  ``wait_for_workstream`` holds no
-            # cancel handle and its wait loop blocks on the ChildEventBus
-            # (woken by child state changes and queued user messages, never
-            # by a cancel), so without this a cancelled coordinator parked
+            # cancel handle, so without this a cancelled coordinator parked
             # in a wait stays pinned for up to WAIT_MAX_TIMEOUT (600s).  The
-            # loop calls this callback every ~2s heartbeat and wraps it in
-            # ``except Exception`` — but ``GenerationCancelled`` is a
-            # ``BaseException``, so raising here propagates cleanly out of
-            # the wait into the send() cancel handler.  ~2s abort instead of
-            # up to 600s.  Scoped to the wait's generation: a force-cancel
-            # installs a fresh ``_cancel_event`` for the next turn, so the
-            # event alone reads an abandoned wait as still running.
+            # loop calls this callback on every tick, and a Stop or close
+            # sets ``waker`` to bring the next tick at once.  The loop wraps
+            # the call in ``except Exception`` — but ``GenerationCancelled``
+            # is a ``BaseException``, so raising here propagates cleanly out
+            # of the wait into the send() cancel handler.  Scoped to the
+            # wait's generation: a force-cancel installs a fresh
+            # ``_cancel_event`` for the next turn, so the event alone reads
+            # an abandoned wait as still running.
             self._check_cancelled(origin_generation)
             now = time.monotonic()
             # A starting or stalled child's ``dispatch_age_s`` grows every
@@ -25315,8 +25330,9 @@ class ChatSession:
         # (#1339): ``queue_message`` sets ``waker``, the client's loop wakes,
         # finds ``_wait_interrupt_reason`` non-empty and returns the current
         # snapshot marked ``interrupted``; the message then drains at the
-        # tool-result seam like any interjection.  Registered for this call
-        # only and removed on every exit, a cancel's raise included.
+        # tool-result seam like any interjection.  A Stop or close sets it
+        # too, and ``_progress`` raises on that tick.  Registered for this
+        # call only and removed on every exit, a cancel's raise included.
         waker = threading.Event()
         with self._queued_lock:
             self._wait_wakers.add(waker)

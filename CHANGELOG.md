@@ -11,6 +11,18 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-25]
+
+### Fixed
+
+- **Stop and Close act at once on a coordinator that is waiting for its
+  children.** A coordinator in `wait_for_workstream` noticed a Stop only the
+  next time it looked at its children, up to 2 seconds later. Close gives a
+  running turn one second to end, so it was often refused with "workstream
+  cleanup is still in progress; try again shortly". Both now wake the wait. The
+  children are treated as before: a Stop goes on to them, and a Close leaves
+  them running.
+
 ## [2026-12-24]
 
 ### Security

@@ -11,16 +11,26 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import prepare_call, session_offer
+from tests._coord_test_helpers import _build_mgr_with_factory
+from tests._session_helpers import make_result, make_session, prepare_call, session_offer
+from tests.test_coordinator_client import _make_read_client
 from turnstone.core.http_failures import UPSTREAM_NO_REPLY_CODE
 from turnstone.core.metacognition import TASK_NOTE_MAX, TASK_TITLE_MAX
-from turnstone.core.session import ChatSession
+from turnstone.core.session import (
+    ChatSession,
+    GenerationCancelled,
+    _active_tool_origin_generation,
+)
+from turnstone.core.session_manager import CloseOutcome
 from turnstone.prompts import ClientType
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class _StubUI:
@@ -1388,6 +1398,210 @@ def test_a_queued_message_ends_a_real_wait_and_reaches_the_model(
     assert msgs[3]["content"].endswith("User message: how far along?")
     assert sess._queued_messages == {}
     assert sess._wait_wakers == set()
+
+
+# ---------------------------------------------------------------------------
+# wait_for_workstream — Stop and close end the wait at once
+# ---------------------------------------------------------------------------
+#
+# The wait's loop checks for a Stop once per tick and then blocks, so a Stop
+# has to be there for that check or wake the block.
+
+_WAITED_CHILD = "c" * 32
+
+
+def _wait_that_never_sleeps(
+    sess: ChatSession, storage: Any, on_block: Callable[[], None] | None = None
+) -> dict[str, Any]:
+    """Prepare a wait on a running child, over a real client whose loop can't sleep.
+
+    Where the loop would block, ``on_block`` runs instead.  A wake event still
+    unset after it means the loop would sleep until its next heartbeat, and
+    fails the test on the spot, so no clock decides the outcome.
+    """
+    storage.register_workstream("coord-1", kind="coordinator", user_id="user-1")
+    storage.register_workstream(
+        _WAITED_CHILD, kind="interactive", parent_ws_id="coord-1", state="running", user_id="user-1"
+    )
+    client = _make_read_client(storage)
+    real_wait = client.wait_for_workstream
+
+    def _wait(ws_ids: list[str], *, wake_event: threading.Event, **kwargs: Any) -> dict[str, Any]:
+        def _block(_timeout: float) -> bool:
+            if on_block is not None:
+                on_block()
+            if not wake_event.is_set():
+                pytest.fail("the wait would have slept until its next heartbeat")
+            return True
+
+        wake_event.wait = _block  # type: ignore[assignment, method-assign]
+        return real_wait(ws_ids, wake_event=wake_event, **kwargs)
+
+    client.wait_for_workstream = _wait  # type: ignore[assignment, method-assign]
+    sess._coord_client = client
+    return prepare_call(sess, _tc("wait_for_workstream", {"ws_ids": [_WAITED_CHILD]}))
+
+
+@pytest.mark.parametrize("stop_method", ["cancel", "close"])
+@pytest.mark.parametrize(
+    "lands_before",
+    [
+        pytest.param("_emit_wait_event", id="before-it-registers"),
+        pytest.param("get_workstreams_batch", id="before-its-first-tick"),
+        pytest.param("sum_workstream_tokens_batch", id="during-its-storage-read"),
+        pytest.param("_wait_interrupt_reason", id="between-its-check-and-the-block"),
+        pytest.param(None, id="while-blocked"),
+    ],
+)
+def test_a_stop_ends_the_wait_wherever_it_lands(
+    coord_session, storage_backend, monkeypatch, lands_before, stop_method
+):
+    """A Stop or close raises out of the wait without another heartbeat, leaves
+    nothing registered, and leaves the child running."""
+    sess, _coord, _ui = coord_session
+    pending = [getattr(sess, stop_method)]
+
+    def _stop_once() -> None:
+        if pending:
+            pending.pop()()
+
+    item = _wait_that_never_sleeps(
+        sess, storage_backend, on_block=_stop_once if lands_before is None else None
+    )
+    if lands_before is not None:
+        owner: Any = sess if hasattr(sess, lands_before) else storage_backend
+        real_call = getattr(owner, lands_before)
+
+        def _stop_then_call(*args: Any, **kwargs: Any) -> Any:
+            _stop_once()
+            return real_call(*args, **kwargs)
+
+        monkeypatch.setattr(owner, lands_before, _stop_then_call)
+
+    with pytest.raises(GenerationCancelled):
+        sess._exec_wait_for_workstream(item)
+
+    assert sess._wait_wakers == set()
+    assert sess._coord_client._child_event_bus._waiters == {}
+    assert storage_backend.get_workstream(_WAITED_CHILD)["state"] == "running"
+
+
+@pytest.mark.parametrize(
+    ("act", "reason_is_readable"),
+    [
+        (lambda s: s.cancel(), lambda s: s._cancel_event.is_set()),
+        (lambda s: s.close(), lambda s: s._cancel_event.is_set()),
+        (lambda s: s.queue_message("done yet?"), lambda s: bool(s._wait_interrupt_reason())),
+    ],
+    ids=["stop", "close", "message"],
+)
+def test_every_blocked_wait_is_woken_after_its_reason_is_set(
+    coord_session, act, reason_is_readable
+):
+    """A wait woken before the reason can be read would find none and block
+    again until its heartbeat."""
+    sess, _coord, _ui = coord_session
+    readable_at_wake: list[bool] = []
+    for _ in range(3):
+        waker = MagicMock()
+        waker.set.side_effect = lambda: readable_at_wake.append(reason_is_readable(sess))
+        sess._wait_wakers.add(waker)
+    act(sess)
+    assert readable_at_wake == [True, True, True]
+
+
+def test_a_forced_stop_ends_the_old_wait_and_spares_the_new_one(coord_session):
+    """After a forced stop the next turn can wait while the old wait is still
+    unwinding.  The old one ends though the session's cancel event is a fresh
+    one by then, and the Stop neither wakes nor ends the new one."""
+    sess, coord, _ui = coord_session
+    item = prepare_call(sess, _tc("wait_for_workstream", {"ws_ids": ["a"]}))
+    seen: dict[str, Any] = {}
+
+    def _exec_as(generation: int) -> tuple[str, str]:
+        token = _active_tool_origin_generation.set(generation)
+        try:
+            return sess._exec_wait_for_workstream(item)
+        finally:
+            _active_tool_origin_generation.reset(token)
+
+    def _new_wait(ws_ids, *, timeout, mode, since, progress_callback, interrupt, wake_event):
+        seen["new_woken"] = wake_event.is_set()
+        progress_callback({"a": {"state": "running"}}, 0.1)  # must not raise
+        return _wait_result(complete=True)
+
+    def _old_wait(ws_ids, *, timeout, mode, since, progress_callback, interrupt, wake_event):
+        sess.cancel()
+        sess.force_abandon_generation(
+            target_is_current=lambda: True,
+            clear_target=lambda: True,
+            publish_abandoned=lambda: None,
+        )
+        coord.wait_for_workstream.side_effect = _new_wait
+        _call_id, output = _exec_as(sess._claim_generation())
+        seen["new_complete"] = json.loads(output)["complete"]
+        seen["old_woken"] = wake_event.is_set()
+        assert sess._wait_wakers == {wake_event}
+        assert not sess._cancel_event.is_set()
+        progress_callback({"a": {"state": "running"}}, 0.2)  # must raise
+        return _wait_result(complete=True)
+
+    coord.wait_for_workstream.side_effect = _old_wait
+    with pytest.raises(GenerationCancelled):
+        _exec_as(sess._claim_generation())
+    assert seen == {"new_woken": False, "new_complete": True, "old_woken": True}
+    assert sess._wait_wakers == set()
+
+
+def test_a_waiting_coordinator_closes_at_the_first_try(monkeypatch, storage_backend):
+    """End to end on a real manager, session and client: Close unloads a
+    coordinator whose turn is blocked in a wait, and its child runs on and is
+    sent nothing.  Close refuses (the 503 "workstream cleanup is still in
+    progress") when the turn takes more than a second to end.  Here it gets
+    30 s, and the heartbeat outlasts the test, so a slow machine passes and
+    only a wake can end the wait."""
+    monkeypatch.setattr("turnstone.core.session._SOFT_CLOSE_STRUCTURAL_WAIT_SECONDS", 30.0)
+    wait_args = json.dumps({"ws_ids": [_WAITED_CHILD], "timeout": 600})
+    wait_call = {
+        "id": "call_wait",
+        "type": "function",
+        "function": {"name": "wait_for_workstream", "arguments": wait_args},
+    }
+    about_to_block = threading.Event()
+    child_requests: list[str] = []
+
+    def _factory(ui, model_alias=None, ws_id=None, *, judge_model=None, **kwargs):
+        client = _make_read_client(storage_backend)
+        client._WAIT_HEARTBEAT_INTERVAL = 600.0
+        client._post_url = lambda url, *_a, **_kw: child_requests.append(url)
+        sess = make_session(ui=ui, ws_id=ws_id, user_id="user-1", coord_client=client, **kwargs)
+        sess._title_generated = True
+        sess._stream_response = lambda _gen: make_result(tool_calls=[wait_call])
+        # The loop looks for a queued message right before it blocks.
+        sess._wait_interrupt_reason = about_to_block.set
+        return sess
+
+    mgr = _build_mgr_with_factory(storage_backend, _factory)
+    ws = mgr.create(user_id="user-1", name="coord", ws_id="coord-1")
+    storage_backend.register_workstream(
+        _WAITED_CHILD, kind="interactive", parent_ws_id=ws.id, state="running", user_id="user-1"
+    )
+    sess = ws.session
+    turn = threading.Thread(target=sess.send, args=("check on the child",), daemon=True)
+    turn.start()
+    try:
+        assert about_to_block.wait(30)
+        assert mgr.close_with_outcome(ws.id) is CloseOutcome.CLOSED
+    finally:
+        # Ends the turn when the close did not.
+        sess.cancel()
+        for waker in list(sess._wait_wakers):
+            waker.set()
+        turn.join(30)
+    assert not turn.is_alive()
+    assert mgr.get(ws.id) is None
+    assert storage_backend.get_workstream(_WAITED_CHILD)["state"] == "running"
+    assert child_requests == []
 
 
 def test_delete_prepare_needs_approval(coord_session):
