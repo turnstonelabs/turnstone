@@ -424,9 +424,10 @@ Fetch a web page or PDF and extract specific information from it.
   against the operating system's trust store; `SSL_CERT_FILE` or `SSL_CERT_DIR`
   replaces it with a custom CA bundle for the whole process, so that bundle must
   also hold any public roots other connections need. A redirect gets a fresh
-  screen and connection. Requests routed through `HTTP_PROXY`, `HTTPS_PROXY`, or
-  `ALL_PROXY` are refused because a proxy could resolve the destination
-  independently. Hosts excluded by `NO_PROXY` can connect directly.
+  screen and connection, and one to a URL that is not http or https is refused.
+  Requests routed through `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` are
+  refused because a proxy could resolve the destination independently. Hosts
+  excluded by `NO_PROXY` can connect directly.
 - **Which model reads the page**: The alias set in `tools.web_fetch_alias`
   (console **Models → Roles → Web fetch**), in conversations and task agents
   alike. When it's empty, the model that called web_fetch reads: the session's

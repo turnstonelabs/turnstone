@@ -389,6 +389,44 @@ def test_redirect_to_another_scheme_with_no_host_is_a_fetch_error(monkeypatch, l
     assert net.streams[0]._closed
 
 
+@pytest.mark.parametrize(
+    "location",
+    [
+        "ws://other.example/x",
+        "wss://other.example/x",
+        "wss://other.example:8443/x",
+        "ftp://other.example/x",
+    ],
+)
+def test_redirect_to_another_scheme_is_refused_before_its_lookup(monkeypatch, location):
+    # The client can fetch ws and wss, and HTTPS_PROXY, which refuses an https hop, misses them.
+    net = _Network(
+        monkeypatch,
+        {"public.example": [[_PUBLIC]], "other.example": [[_OTHER_PUBLIC]]},
+        [[_response(302, [("Location", location)])], [_response()]],
+    )
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+
+    with pytest.raises(ValueError, match="only http and https URLs can be fetched") as error:
+        fetch_with_ssrf_guard("http://public.example/start", timeout=5)
+
+    assert not isinstance(error.value, UrlBlockedError)
+    assert net.lookups == ["public.example"]
+    assert len(net.attempts) == 1
+    assert net.streams[0]._closed
+
+
+@pytest.mark.parametrize("scheme", ["ws", "wss", "ftp"])
+def test_first_url_of_another_scheme_is_refused_before_its_lookup(monkeypatch, scheme):
+    net = _Network(monkeypatch, {"service.example": [[_PUBLIC]]}, [[_response()]])
+
+    with pytest.raises(ValueError, match="only http and https URLs can be fetched"):
+        fetch_with_ssrf_guard(f"{scheme}://service.example/x", timeout=5)
+
+    assert net.lookups == []
+    assert net.attempts == []
+
+
 def test_redirect_with_a_scheme_and_no_host_stays_on_the_host_and_is_screened_again(monkeypatch):
     # A Location of the request's own scheme with no "//" is a relative reference, as it is to a
     # browser, so the next hop is the same host, looked up and screened like any other.
@@ -710,4 +748,17 @@ def test_first_hop_screen_must_match_the_requested_hostname(monkeypatch, hostnam
         fetch_with_ssrf_guard("http://service.example/x", timeout=5, first_hop_screen=screen)
 
     assert net.lookups == []
+    assert net.attempts == []
+
+
+@pytest.mark.parametrize(("host", "port"), [("other.example", 443), ("service.example", 8443)])
+def test_backend_refuses_a_target_other_than_the_screened_one(monkeypatch, host, port):
+    from turnstone.core._web_transport import _PinnedBackend
+
+    net = _Network(monkeypatch, {}, [])
+    backend = _PinnedBackend("service.example", 443, (ipaddress.ip_address(_PUBLIC),))
+
+    with pytest.raises(httpcore2.ConnectError, match="no matching address screen"):
+        backend.connect_tcp(host, port)
+
     assert net.attempts == []

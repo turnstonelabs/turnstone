@@ -6,9 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) for
 version numbers (`X.Y.Z`, with `X.Y.ZaN` / `bN` / `rcN` for pre-releases).
 
-All development now integrates on `main`. Supported release lines are maintained
-on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
-The separate `dev` branch is retired. See [the release process](docs/releasing.md).
+All development now integrates on `main`. The `stable/X.Y` branches are historical
+artifacts of past releases and don't receive changes unless that work is funded;
+`stable/1.8` preserves the former stable branch. The separate `dev` branch is
+retired. See [the release process](docs/releasing.md).
+
+## [2026-12-24]
+
+### Security
+
+- **`web_fetch` and `open_preview` follow redirects only to http and https URLs.**
+  A redirect to `ws://`, or to `wss://` on a port other than 443, was followed
+  too, and connected directly even where `HTTP_PROXY` or `HTTPS_PROXY` is set
+  and an http or https URL is refused. It is now refused before its host is
+  looked up. The address checks always applied to it.
+- **Pillow 13.0 or later is required (CVE-2026-112403).** Earlier releases can
+  write past a heap buffer when they decode a lossless JPEG at reduced scale,
+  which is how thumbnails and avatars decode an upload. Images built from the
+  lock have had 13.0.0 since 1.9.0; an install from PyPI could keep an older
+  Pillow.
 
 ## [2026-12-20]
 
