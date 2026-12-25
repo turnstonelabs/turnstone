@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import httpx2
 
 from turnstone.core.auth import JWT_AUD_CONSOLE, create_jwt
+from turnstone.core.child_report import NO_RECORD, child_report, read_child_report
 from turnstone.core.http_failures import (
     REQUEST_FAILURES,
     UPSTREAM_NO_REPLY_CODE,
@@ -51,6 +52,7 @@ from turnstone.core.metacognition import (
     task_too_long_message,
     task_unrenderable_message,
 )
+from turnstone.core.trajectory import turns_from_dicts
 from turnstone.core.workstream import WorkstreamKind
 
 # ---------------------------------------------------------------------------
@@ -106,13 +108,6 @@ WAIT_MAX_TIMEOUT: float = 600.0
 # replaces) was already paying multi-second model-turn latency per probe.
 WAIT_HEARTBEAT_INTERVAL: float = 2.0
 
-# How many tail messages ``wait_for_workstream`` reads when extracting a
-# child's last assistant turn.  The conversation tail almost always
-# contains the final assistant message within the last few rows
-# (assistant + a handful of tool results); 20 is generous head-room
-# without scanning the full history of a long-lived workstream.
-_WAIT_MESSAGE_TAIL_LIMIT: int = 20
-
 # What a wait reports when its children's rows or token counts can't be
 # read: the wait ends with this error instead of reading the failure as
 # children that don't exist or that changed.
@@ -122,27 +117,33 @@ _WAIT_READ_FAILED = "the workstreams being waited on could not be read."
 # the storage error, which can quote SQL.
 _NODE_METADATA_READ_FAILED = "the node metadata could not be read."
 
-# Sentinel strings used when a terminal state has no usable assistant
-# content to return.  Pinned as constants so callers (and tests) can
-# rely on the exact text rather than a fuzzed message.  The
-# ``NO_RECENT_ASSISTANT`` sentinel is intentionally hedged ("recent")
-# rather than absolute — the message walk only looks at the
-# ``_WAIT_MESSAGE_TAIL_LIMIT`` row tail, so an assistant turn buried
-# beyond that window (e.g. a single burst of >18 parallel tool calls
-# followed by an error) would otherwise produce a sentinel that
-# falsely claims no output exists at all.
+# Sentinel strings used when a terminal state has nothing of the child's own to
+# return.  Pinned as constants so callers (and tests) can rely on the exact text
+# rather than a fuzzed message.  A record that couldn't be read is neither an
+# answer nor a child that did nothing, so its text says that the outcome is unknown.
 _WAIT_SENTINEL_CLOSED = "(workstream closed)"
 _WAIT_SENTINEL_NOT_FOUND = "(no workstream with this id among your children)"
-_WAIT_SENTINEL_NO_RECENT_ASSISTANT = "(no recent assistant output)"
+_WAIT_SENTINEL_UNREADABLE = (
+    "(this workstream's record could not be read, so its outcome is UNKNOWN; "
+    "try inspect_workstream)"
+)
+_WAIT_SENTINEL_NO_RECORD = f"(this workstream {NO_RECORD.outcome})\n{NO_RECORD.account}"
 # The fit keeps these whole before any other message, so a closed or unknown child never reads as
 # a cut message while anything can stay whole.
 _WAIT_SENTINELS: frozenset[str] = frozenset(
-    {_WAIT_SENTINEL_CLOSED, _WAIT_SENTINEL_NOT_FOUND, _WAIT_SENTINEL_NO_RECENT_ASSISTANT}
+    {
+        _WAIT_SENTINEL_CLOSED,
+        _WAIT_SENTINEL_NOT_FOUND,
+        _WAIT_SENTINEL_NO_RECORD,
+        _WAIT_SENTINEL_UNREADABLE,
+    }
 )
 
 # A wait result entry's message fields.  The ``wait_ended`` event leaves them out: the children's
 # text rides the tool result.
-_WAIT_MESSAGE_FIELDS: frozenset[str] = frozenset({"message", "truncated", "message_chars"})
+_WAIT_MESSAGE_FIELDS: frozenset[str] = frozenset(
+    {"outcome", "message", "truncated", "message_chars"}
+)
 
 # ---------------------------------------------------------------------------
 # Model-supplied workstream-id validation — the coordinator LLM hand-copies
@@ -1411,22 +1412,24 @@ class CoordinatorClient:
         ``since`` change ended it first (results carry whatever last
         state was observed).
 
-        ``message`` carries the child's last assistant message text for ``idle`` / ``error`` states,
-        or a short status sentinel for ``closed`` / ``not_found``.  Non-terminal entries (e.g.
-        ``running`` after a timeout) and ``deleted`` rows carry ``None`` — hard deletes cascade rows
-        out of storage so a real ``deleted`` state is never observed; the legacy/synthetic-row path
-        falls into the same null-message shape as a still-running ws.  The message comes whole, with
-        ``truncated`` False: the coordinator session fits the messages into the room it grants the
-        result when it admits it (:func:`_fit_wait_result`), cutting the longest, marking them
-        ``truncated`` and giving them ``message_chars``.  Bundled inline so the coordinator LLM
-        doesn't need an extra round-trip per child to see what came back.  Only a completed wait (or
-        a not_found abort) bundles every finished child's message; one that a ``since`` change ends
-        first bundles only the finished ``changed`` children's (see ``since`` below).  A wait that
-        times out or is interrupted returns states only, ``None`` for every entry and no storage
-        read for them (#1339).  The model waits again after either, and the wait that completes
-        carries the finished children's messages, so a re-issued wait never repeats a child's text
-        in the model's context.  A child that closed before the completing wait carries only the
-        ``closed`` sentinel there; ``inspect_workstream`` still reads its transcript.
+        ``message`` carries the child's answer for ``idle`` / ``error`` states, or what it did when
+        it ended without one, or a short status sentinel for ``closed`` / ``not_found``.  The entry
+        of a child that didn't finish has an ``outcome`` as well (:func:`_wait_message_for`).
+        Non-terminal entries (e.g. ``running`` after a timeout) and ``deleted`` rows carry ``None``
+        — hard deletes cascade rows out of storage so a real ``deleted`` state is never observed;
+        the legacy/synthetic-row path falls into the same null-message shape as a still-running ws.
+        The message comes whole, with ``truncated`` False: the coordinator session fits the messages
+        into the room it grants the result when it admits it (:func:`_fit_wait_result`), cutting the
+        longest, marking them ``truncated`` and giving them ``message_chars``.  Bundled inline so
+        the coordinator LLM doesn't need an extra round-trip per child to see what came back.  Only
+        a completed wait (or a not_found abort) bundles every finished child's message; one that a
+        ``since`` change ends first bundles only the finished ``changed`` children's (see ``since``
+        below).  A wait that times out or is interrupted returns states only, ``None`` for every
+        entry and no storage read for them (#1339).  The model waits again after either, and the
+        wait that completes carries the finished children's messages, so a re-issued wait never
+        repeats a child's text in the model's context.  A child that closed before the completing
+        wait carries only the ``closed`` sentinel there; ``inspect_workstream`` still reads its
+        transcript.
 
         ``since`` — optional prior snapshot (typically the ``results``
         dict from an earlier ``wait_for_workstream`` call).  It adds a
@@ -2519,11 +2522,12 @@ class CoordinatorClient:
             # can leave fewer messages than rows, so a read that comes back
             # short of the limit falls back to the whole history: either
             # the history is short and the second read cheap, or rare.
-            messages: list[Any] = _history(2 * message_limit + 8)[-message_limit:]
-            if len(messages) < message_limit:
-                messages = _history(None)[-message_limit:]
+            history = _history(2 * message_limit + 8)
+            if len(history) < message_limit:
+                history = _history(None)
+            messages = history[-message_limit:]
         else:
-            messages = _history(None)
+            history = messages = _history(None)
         # Intent-judge verdicts are deliberately NOT surfaced here.
         # Their fields (``recommendation="review"``, ``user_decision="policy"``
         # for auto-approved-by-policy, etc.) read as workflow status to
@@ -2574,6 +2578,21 @@ class CoordinatorClient:
                 # would couple internal storage layout to the model
                 # contract.
                 result["last_error"] = last_error
+        # A reply that was cut, or one before a tool call, reads like the
+        # child's answer, so say when it isn't.  A tail that holds only notes
+        # and wakes doesn't show it: the answer can be right before them.
+        if result.get("state") in WAIT_REAL_TERMINAL_STATES and any(
+            message["role"] in ("assistant", "tool")
+            or (message["role"] == "user" and not message.get("_source"))
+            for message in history
+        ):
+            report = child_report(turns_from_dicts(history))
+            if not report.finished:
+                # Beside a last error the reason is that one.  The rows can still
+                # hold why the run before it ended.
+                result["outcome"] = (
+                    report.outcome.partition(":")[0] if "last_error" in result else report.outcome
+                )
         live = self._fetch_cluster_live(ws_id)
         if live is not None:
             result["live"] = live
@@ -2680,7 +2699,7 @@ class CoordinatorClient:
 
 _PROVIDER_FIDELITY_KEYS: frozenset[str] = frozenset({"_provider_content", "provider_blocks"})
 _PRIVATE_MESSAGE_KEYS: frozenset[str] = frozenset(
-    {"_commit_key", "_provenance", "_native_tokens", "_time"}
+    {"_commit_key", "_provenance", "_native_tokens", "_time", "_finish"}
 )
 
 
@@ -2863,9 +2882,9 @@ def _inspect_skeleton(result: dict[str, Any]) -> dict[str, Any]:
     Drops every message, keeping only aggregate signal: state, message
     count, role distribution, and a short preview of the most recent
     assistant turn (the "what did this child last say" signal).
-    Terminal-state fields (``close_reason``, ``last_error``) and the
-    ``live`` block pass through unchanged because they're already small
-    and load-bearing.
+    Terminal-state fields (``close_reason``, ``last_error``, ``outcome``)
+    and the ``live`` block pass through unchanged because they're already
+    small and load-bearing.
     """
     messages = result.get("messages") or []
     role_counts: dict[str, int] = {}
@@ -2903,7 +2922,7 @@ def _inspect_skeleton(result: dict[str, Any]) -> dict[str, Any]:
             "the compact tier, or read individual messages via the storage admin path."
         ),
     }
-    for k in ("close_reason", "last_error", "live"):
+    for k in ("close_reason", "last_error", "outcome", "live"):
         v = result.get(k)
         if v:
             skeleton[k] = v
@@ -3149,102 +3168,43 @@ def _fit_wait_result(result: dict[str, Any], *, budget: int) -> str:
     return _wait_result_json({**result, "results": fitted})
 
 
-def _last_assistant_text(storage: Any, ws_id: str) -> str | None:
-    """Walk the conversation tail backward and return the most recent
-    assistant message's text content.
-
-    A same-named Turn-based walk with DIFFERENT deliberate semantics
-    lives in ``core/trajectory.last_assistant_text`` (flattens
-    multi-block content via ``Turn.text``, skips whitespace-only says,
-    two-state return); this dict-row walk deliberately skips
-    list-content rows and keeps its tri-state contract for the storage
-    try/except.  A substantiveness-rule change there does not reach
-    here, and vice versa; keep both docstrings pointing at each other.
-
-    Returns:
-    - The content string when the tail contains an assistant message
-      with a non-empty ``content`` field.
-    - Empty string when no qualifying assistant message exists in the
-      fetched tail (e.g. a workstream that errored before emitting any
-      assistant output, or one whose final assistant turn is buried
-      beyond the tail window).
-    - ``None`` when the storage read itself failed — distinct from the
-      empty-string case so callers can leave ``message: null`` instead
-      of substituting a sentinel.
-
-    The tail load is bounded by ``_WAIT_MESSAGE_TAIL_LIMIT`` so a
-    long-running workstream's full message log never has to be paged
-    in just to surface its final turn.
-    """
-    try:
-        # repair=False — this reads the tail for display ("waiting on" bubble).
-        # The repair pass would strip a trailing partial assistant turn,
-        # making us return the penultimate assistant message instead of the
-        # one the operator is watching.
-        rows = storage.load_messages(ws_id, limit=_WAIT_MESSAGE_TAIL_LIMIT, repair=False)
-    except Exception:
-        log.debug("coord_client.wait.load_messages_failed ws=%s", ws_id, exc_info=True)
-        return None
-    for msg in reversed(rows):
-        if not isinstance(msg, dict):
-            continue
-        if msg.get("role") != "assistant":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str) and content.strip():
-            return content
-    return ""
-
-
-def _load_last_error(storage: Any, ws_id: str) -> str | None:
-    """Return the persisted ``last_error`` for ``ws_id``: ``""`` when none is
-    stored, ``None`` when the read failed.
+def _load_last_error(storage: Any, ws_id: str) -> str:
+    """Return the persisted ``last_error`` for ``ws_id``, ``""`` when none is stored.
 
     Worker threads write the (sanitized) exception text into
     ``workstream_config`` when a child enters the ``error`` terminal
     state (see :func:`turnstone.core.memory.persist_last_error`);
     reading it back lets ``wait_for_workstream`` and
     ``inspect_workstream`` surface the actual cause (provider 4xx/5xx
-    after retries, model misconfig, etc.) instead of the assistant-tail
-    sentinel.
+    after retries, model misconfig, etc.) beside what the child did.
 
     Reads via the per-storage handle the client was constructed with
     rather than ``turnstone.core.memory.load_last_error`` (which uses
     the process-global ``get_storage()``) so the wait path participates
-    in the test harness's per-call storage isolation.  A failed read is
-    ``None``, not ``""``: an empty string sends the caller to the
-    assistant tail, which would report the child's last turn as if no
-    error text were stored.
+    in the test harness's per-call storage isolation.  A failed read
+    raises: an empty string would report a child without an error text.
     """
-    try:
-        cfg = storage.load_workstream_config(ws_id) or {}
-    except Exception:
-        log.debug("coord_client.wait.load_last_error_failed ws=%s", ws_id, exc_info=True)
-        return None
+    cfg = storage.load_workstream_config(ws_id) or {}
     raw = cfg.get(LAST_ERROR_CONFIG_KEY)
     return str(raw) if raw else ""
 
 
-def _wait_message_for(storage: Any, ws_id: str, state: str) -> str | None:
-    """Return the whole ``message`` for a wait_for_workstream result entry.
+def _wait_message_for(storage: Any, ws_id: str, state: str) -> dict[str, str | None]:
+    """Return the whole ``message`` for a wait_for_workstream result entry, and what goes with it.
 
-    The message is appended to each per-ws snapshot so the coordinator LLM doesn't need a follow-up
-    ``inspect_workstream`` round-trip to read what each child actually produced.  It is never cut
+    The fields are added to each per-ws snapshot so the coordinator LLM doesn't need a follow-up
+    ``inspect_workstream`` round-trip to read what each child actually produced.  They are never cut
     here: the coordinator session fits the result to its budget (:func:`_fit_wait_result`).
 
     Branching by ``state``:
 
-    - ``idle`` — last assistant message text from the conversation
-      tail, or a hedged sentinel when the tail has no assistant
-      content (covers both 'never emitted a turn' and 'last turn is
-      buried beyond the tail window' — the sentinel doesn't claim
-      either way).
-    - ``error`` — persisted ``last_error`` (provider exception after
-      retries, model misconfig, etc.) when present, falling back to
-      the assistant tail otherwise.  An API error after retry
-      exhaustion is more actionable than the prior assistant turn,
-      and the prior shape's "(no recent assistant output)" sentinel
-      hid that signal entirely.
+    - ``idle`` — the child's answer.  A child that was stopped, cut or filtered, or that only
+      paused, is ``idle`` too; its message says first how it ended, then what it did since the last
+      exchange it answered (:mod:`turnstone.core.child_report`).  It also says that there was such
+      an answer, which the coordinator may never have seen: a wake or a message from somebody else
+      can start more work before the wait reads the child.
+    - ``error`` — the persisted ``last_error`` (provider exception after retries, model misconfig,
+      etc.) when there is one, followed by the same.
     - ``closed`` / ``not_found`` — short status sentinel.  No
       message-history read because there's nothing meaningful to
       return — a partial last message could be misleading mid-thought.
@@ -3253,29 +3213,39 @@ def _wait_message_for(storage: Any, ws_id: str, state: str) -> str | None:
       cascade rows out of storage, so the wait poll never observes a real ``deleted`` state in
       normal operation.
 
-    Storage failures during the message or last-error read collapse to ``None`` so a transient read
-    error degrades gracefully (the wait itself already completed; the model just gets ``message:
-    null`` for the affected ws and can fall back to inspect).
+    ``outcome`` says in short that a child didn't finish, or may not have.  A child that ended with
+    a reply has none, and since that reply can hold any words, only this key tells the two apart.
+
+    A failed read doesn't fail the wait, which has already completed: the entry says that the
+    child's outcome is unknown.
     """
     if state == "not_found":
-        return _WAIT_SENTINEL_NOT_FOUND
+        return {"message": _WAIT_SENTINEL_NOT_FOUND}
     if state == "closed":
-        return _WAIT_SENTINEL_CLOSED
-    if state == "error":
-        last_error = _load_last_error(storage, ws_id)
-        if last_error is None:
-            return None
-        if last_error:
-            return last_error
-        # No persisted error — fall through to the assistant-tail walk
-        # below so a legacy / pre-fix error row still surfaces SOMETHING
-        # (the last assistant turn before the failure, if any).
-    if state in ("idle", "error"):
-        text = _last_assistant_text(storage, ws_id)
-        if text is None:
-            return None
-        return text or _WAIT_SENTINEL_NO_RECENT_ASSISTANT
-    return None
+        return {"message": _WAIT_SENTINEL_CLOSED}
+    if state not in ("idle", "error"):
+        return {"message": None}
+    last_error = ""
+    try:
+        if state == "error":
+            last_error = _load_last_error(storage, ws_id)
+        report = read_child_report(storage, ws_id)
+    except Exception:
+        log.warning("coord_client.read_failed read=child_report ws=%s", ws_id, exc_info=True)
+        message = "\n".join(filter(None, (last_error, _WAIT_SENTINEL_UNREADABLE)))
+        return {"outcome": "UNKNOWN", "message": message}
+    if report.finished and not last_error:
+        return {"message": report.answers[-1]}
+    fields: dict[str, str | None] = {}
+    if not report.finished:
+        fields["outcome"] = report.outcome.partition(":")[0]
+    lines = (
+        last_error or f"(this workstream {report.outcome})",
+        "It had answered before; inspect_workstream may show that reply." if report.answers else "",
+        report.account,
+    )
+    fields["message"] = "\n".join(filter(None, lines))
+    return fields
 
 
 def _since_entry_changed(snap: dict[str, Any], prev: dict[str, Any]) -> bool:
@@ -3297,8 +3267,9 @@ def _enrich_wait_results(
 ) -> dict[str, dict[str, Any]]:
     """Return a fresh copy of each wait snapshot with ``message`` and ``truncated``.
 
-    Each message is whole and ``truncated`` False; the coordinator session cuts the messages that
-    don't fit its budget and marks them (:func:`_fit_wait_result`).
+    An unfinished child's copy has an ``outcome`` too (:func:`_wait_message_for`).  Each message is
+    whole and ``truncated`` False; the coordinator session cuts the messages that don't fit its
+    budget and marks them (:func:`_fit_wait_result`).
 
     Only a wait that completed, or one that aborted on not_found ids, carries
     every finished child's message.  A wait that timed out or was interrupted
@@ -3329,15 +3300,15 @@ def _enrich_wait_results(
         }
     if not bundled:
         return {wid: {**snap, "message": None, "truncated": False} for wid, snap in snaps.items()}
-    # Bundle each terminal child's last assistant message inline so the
-    # coordinator LLM doesn't have to follow up with one
+    # Bundle each terminal child's answer, or what it did without one,
+    # inline so the coordinator LLM doesn't have to follow up with one
     # ``inspect_workstream`` per ws.  Only ``idle`` / ``error`` ws_ids
     # actually hit storage (``closed`` / ``not_found`` return a sentinel
     # without I/O), so split them and parallelize the storage-bound subset
-    # across a small thread pool — at the WAIT_MAX_WS_IDS=32 cap, 8 workers
-    # cuts a worst-case all-idle fan-out from 32 sequential storage
-    # round-trips down to 4 batches, which lands inside the
-    # WAIT_HEARTBEAT_INTERVAL the model already tolerates between ticks.
+    # across a small thread pool.  Three workers leave the console's other
+    # reads two of the five connections a Postgres pool has by default, and
+    # hold at most three records in memory: an unfinished child's is read
+    # back to its last answer, which can be the whole of a long one.
     # Storage backends use SQLAlchemy with ``check_same_thread=False``
     # (SQLite) / a connection pool (Postgres), so concurrent reads from the
     # worker pool are safe.
@@ -3346,28 +3317,28 @@ def _enrich_wait_results(
         for wid, snap in snaps.items()
         if wid in bundled and str(snap.get("state") or "") in ("idle", "error")
     ]
-    io_messages: dict[str, str | None] = {}
+    io_messages: dict[str, dict[str, str | None]] = {}
     if io_wids:
 
-        def _enrich(wid: str) -> tuple[str, str | None]:
+        def _enrich(wid: str) -> tuple[str, dict[str, str | None]]:
             state = str(snaps[wid].get("state") or "")
             return wid, _wait_message_for(storage, wid, state)
 
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(8, len(io_wids)),
+            max_workers=min(3, len(io_wids)),
             thread_name_prefix="coord-wait-enrich",
         ) as ex:
-            for wid, msg in ex.map(_enrich, io_wids):
-                io_messages[wid] = msg
+            for wid, fields in ex.map(_enrich, io_wids):
+                io_messages[wid] = fields
 
     enriched: dict[str, dict[str, Any]] = {}
     for wid, snap in snaps.items():
         state = str(snap.get("state") or "")
         if wid in io_messages:
-            message = io_messages[wid]
+            fields = io_messages[wid]
         elif wid in bundled and state in WAIT_TERMINAL_STATES:
-            message = _wait_message_for(storage, wid, state)
+            fields = _wait_message_for(storage, wid, state)
         else:
-            message = None
-        enriched[wid] = {**snap, "message": message, "truncated": False}
+            fields = {"message": None}
+        enriched[wid] = {**snap, **fields, "truncated": False}
     return enriched

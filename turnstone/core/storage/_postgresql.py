@@ -681,7 +681,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             raise RuntimeError("legacy conversation append crossed workstream deletion")
 
     def _conversation_rows(
-        self, ws_id: str, limit: int | None
+        self, ws_id: str, limit: int | None, *, attachments: bool = True
     ) -> tuple[list[tuple[Any, ...]], dict[int, list[dict[str, Any]]] | None]:
         """Fetch a ws's conversation rows + resolved attachment map (shared by
         :meth:`load_messages` and :meth:`load_message_turns`). The trailing
@@ -717,11 +717,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                     .where(conversations.c.ws_id == ws_id)
                     .order_by(conversations.c.id)
                 ).fetchall()
-        attachments = self._resolve_row_attachments(rows)
+        resolved = self._resolve_row_attachments(rows) if attachments else None
         # Preserve the raw ref-list for canonical Turn/fork durability; see
         # the SQLite twin for the source-delete race this closes.
         msg_rows = [tuple(r) for r in rows]
-        return msg_rows, (attachments or None)
+        return msg_rows, (resolved or None)
 
     def load_messages(
         self,
@@ -730,10 +730,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
-        msg_rows, attachments = self._conversation_rows(ws_id, limit)
+        msg_rows, resolved = self._conversation_rows(ws_id, limit, attachments=attachments)
         return _reconstruct_messages(
-            msg_rows, ws_id, attachments, repair=repair, include_compaction=include_compaction
+            msg_rows, ws_id, resolved, repair=repair, include_compaction=include_compaction
         )
 
     def load_message_turns(self, ws_id: str, *, checkpointed: bool = True) -> list[Turn]:

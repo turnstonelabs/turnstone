@@ -613,8 +613,8 @@ def get_workstream_reservation_token(ws_id: str) -> str:
 # Worker-thread exception text persisted under workstream_config so the
 # coordinator's ``inspect_workstream`` and ``wait_for_workstream`` tools
 # can surface the actual cause (provider 4xx/5xx after retries, model
-# misconfig, MCP outage, etc.) instead of falling back to the
-# assistant-tail "(no recent assistant output)" sentinel.
+# misconfig, MCP outage, etc.), which the child's stored messages don't
+# show.
 
 # Single source of truth for the workstream_config key — readers in
 # ``turnstone.console.coordinator_client`` import this so a future rename

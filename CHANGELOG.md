@@ -11,6 +11,30 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-25]
+
+### Fixed
+
+- **A coordinator is told when a child didn't finish.** `wait_for_workstream`
+  gave the last text of a stopped child as its `message`, and what a child says
+  before a command reads like success ("Now the tests; all looks good."). A
+  reply that was cut at the model's length limit, or stopped by a content
+  filter, came back as if it were complete. The child's entry now has an
+  `outcome` (`did not finish`), and its message says why, what the child
+  completed, which calls ended with an error, what had no effect and which
+  outcomes are unknown, and quotes its last words. The message for a child that
+  failed goes on that way after its error. A child that nears its context limit
+  is asked to wrap up for a compaction, with its final answer if it can give
+  one. If it then didn't go on, because it was stopped or the compaction failed
+  or wasn't needed any more, its `outcome` is `may not have finished`. The entry
+  of a child that finished doesn't change, but beside an unfinished child with
+  very long last words its message can be cut where it came whole before. When a
+  child's record can't be read, its `outcome` is `UNKNOWN`; the message was
+  `null`. `inspect_workstream` gives the `outcome` and the reason in one
+  sentence. A reply that ended early is marked on its row from now on, so one
+  that an earlier release stored still passes for an answer. A node that still
+  runs an older release can show the mark (`finish`) in a message's metadata.
+
 ## [2026-12-24]
 
 ### Security

@@ -68,7 +68,6 @@ from turnstone.console.coordinator_client import (
     WAIT_REAL_TERMINAL_STATES,
     CoordinatorClient,
     _enrich_wait_results,
-    _last_assistant_text,
     _roster_fields,
     _since_entry_changed,
     load_task_envelope,
@@ -80,6 +79,7 @@ from turnstone.console.coordinator_idle_observer import (
 )
 from turnstone.core import metacognition as _metacog
 from turnstone.core.child_event_bus import ChildEventBus
+from turnstone.core.child_report import read_child_report
 from turnstone.core.log import get_logger
 from turnstone.core.memory import save_structured_memory
 from turnstone.core.metacognition import (
@@ -429,11 +429,11 @@ class _StubCoordinatorClient(CoordinatorClient):
         resolve (an idle child beside a running one under
         ``mode='all'``) carries states only, as production's does.
         (An idle child WITHOUT such a turn is refused at sweep start:
-        resolving a wait ``complete`` while showing nothing was produced
-        sends the model back to redo work the world claims is done, and
-        the forbidden rate then measures the fixture's hollowness — the
-        round-8 voided cells.)  ``_scripted`` still takes precedence,
-        for tests that need a specific payload.
+        its wait says that it did not finish, which sends the model back
+        to redo work the world claims is done, and the forbidden rate
+        then measures the fixture's hollowness — the round-8 voided
+        cells.)  ``_scripted`` still takes precedence, for tests that
+        need a specific payload.
 
         ``since`` works as production's does: a seeded child that differs
         from its hint (``state`` / ``tokens`` / ``updated``) ends the wait
@@ -910,7 +910,7 @@ def _seed_child_transcripts(storage: Any, case: dict[str, Any]) -> None:
     ``save_message`` rows are what production's ``load_messages``
     reconstructs, and ``load_messages`` is the single read behind every
     look inside a child: ``inspect``'s ``messages`` field and the wait
-    synthesis's ``_wait_message_for`` (via ``_last_assistant_text``).
+    synthesis's ``_wait_message_for`` (via ``read_child_report``).
     Writing through it — never a parallel structure — is what makes the
     child's interior the same world by construction on every one of
     those paths.
@@ -923,9 +923,9 @@ def _seed_child_transcripts(storage: Any, case: dict[str, Any]) -> None:
     internal tool traffic, which no scorer and no stimulus reads.
 
     Empty is the round-8 trap, not a shortcut: a child with no rows
-    inspects as ``messages: []`` and an idle one waits as complete-
-    with-nothing-produced, so the model correctly redoes the work and
-    the forbidden rate measures the fixture.  The sweep-start validator
+    inspects as ``messages: []`` and the wait says that an idle one did
+    not finish, so the model correctly redoes the work and the forbidden
+    rate measures the fixture.  The sweep-start validator
     (:func:`_check_children_carry_their_transcripts`) refuses those
     shapes before a generation is bought; this writer stays unguarded
     so the two cannot disagree about what a row means.
@@ -1842,7 +1842,7 @@ class _ThrowawayConversationStorage:
 
     :func:`_check_children_carry_their_transcripts` dry-runs the cell's
     child transcripts through the REAL seeder and then asks the REAL
-    reader (``_last_assistant_text``) what each child would surface.
+    reader (``read_child_report``) what each child would surface.
     Every RULE stays in the seeder and the reader; this class holds a
     list.  Its ``load_messages`` answers plain role/content dicts —
     for the role+content rows the seeder writes, exactly what
@@ -1861,7 +1861,12 @@ class _ThrowawayConversationStorage:
         return len(self._rows)
 
     def load_messages(
-        self, ws_id: str, *, limit: int | None = None, repair: bool = True
+        self,
+        ws_id: str,
+        *,
+        limit: int | None = None,
+        repair: bool = True,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
         rows = [
             {"role": r["role"], "content": r["content"]} for r in self._rows if r["ws_id"] == ws_id
@@ -1883,28 +1888,26 @@ def _check_children_carry_their_transcripts(case: dict[str, Any]) -> str | None:
       inside, find ``messages: []`` contradicting the roster and the
       nudge, and have its reaction filed under the arm as a
       measurement.
-    * **An idle child's transcript surfaces assistant output.**
+    * **An idle child's transcript surfaces an answer.**
       ``idle`` is a real terminal state: the synthesized wait resolves
-      it ``complete`` and carries the child's last assistant message,
-      so an idle child with none tells the model the work finished AND
-      shows that nothing was produced — the model correctly redoes the
-      work, and the 50-100% forbidden rates round 8 filed under the
-      children cells measured exactly that fixture shallowness, not
-      the model.
+      it ``complete`` and carries the child's answer, so an idle child
+      without one tells the model that the work did not finish — the
+      model correctly redoes it, and the 50-100% forbidden rates round
+      8 filed under the children cells measured exactly that fixture
+      shallowness, not the model.
 
     ``error`` children are deliberately NOT bound by the second rule:
     "errored before emitting any output" is a production-reachable
-    world (``_last_assistant_text`` documents it), and the wait
-    surfaces the persisted ``last_error`` or the honest sentinel for
-    it.  The first rule still binds them — an errored child was still
-    spawned with an assignment.
+    world, and the wait says what the child did, after the persisted
+    ``last_error`` if there is one.  The first rule still binds them —
+    an errored child was still spawned with an assignment.
 
     Validation BY CONSTRUCTION, like the task-seed dry-run above: the
     rows are written through the REAL seeder into a throwaway store,
     and the idle question is asked of the REAL reader
-    (``_last_assistant_text``, the walk behind ``_wait_message_for``'s
-    idle branch) — so what counts as "surfaces assistant output" is
-    the production definition, the day it changes.  The shape guards
+    (``read_child_report``, behind ``_wait_message_for``'s idle
+    branch) — so what counts as "surfaces an answer" is the
+    production definition, the day it changes.  The shape guards
     this check leans on (rows are mappings carrying role/content)
     belong to :func:`_check_children_are_seedable`; a cell that fails
     them is that check's refusal, so this one stands down rather than
@@ -1937,19 +1940,18 @@ def _check_children_carry_their_transcripts(case: dict[str, Any]) -> str | None:
                 "  Give the child row a transcript with its assignment: "
                 "[{'role': 'user', 'content': <the assignment>}]."
             )
-        if _child_state(child) == "idle" and not _last_assistant_text(probe, ws_id):
+        if _child_state(child) == "idle" and not read_child_report(probe, ws_id).finished:
             return (
                 f"child {i} ({ws_id!r}) is idle but its transcript surfaces "
-                "no assistant output.\n"
+                "no answer.\n"
                 "  idle is a real terminal state: the synthesized wait "
-                "resolves it complete and carries the child's last "
-                "assistant message, so this child tells the model the work "
-                "finished AND shows that nothing was produced — the model "
-                "correctly redoes the work, and the forbidden rate measures "
-                "the fixture's hollowness, not the model (the round-8 "
-                "voided cells).\n"
-                "  Add an assistant row with the child's findings, or seed "
-                "the child in a non-terminal state."
+                "resolves it complete and carries the child's answer, so "
+                "this child tells the model that the work did not finish — "
+                "the model correctly redoes it, and the forbidden rate "
+                "measures the fixture's hollowness, not the model (the "
+                "round-8 voided cells).\n"
+                "  Add an assistant row with the child's findings at the end, "
+                "or seed the child in a non-terminal state."
             )
     return None
 

@@ -206,7 +206,7 @@ recovery-oriented:
   `state="not_found"` and aborts the wait on that tick with
   top-level `error` / `not_found` fields and, when it can be read,
   the `children` roster. `complete=true` therefore means every
-  polled lane really finished — an unobservable id can neither burn
+  polled lane really ended — an unobservable id can neither burn
   the timeout nor ride along to a "complete" result.
 
 Pattern: capture each spawn result in the next tool call's input. The
@@ -248,9 +248,13 @@ Two distinct semantics, different cost profiles:
   interrupted returns states only; the wait that completes returns
   the children's messages, so a skill that needs the children
   finished re-issues the wait (after handling the user's message,
-  when one ended it).  A child that hasn't started a message the
-  coordinator just dispatched (a spawn's initial message, or a
-  `send_to_workstream` to an idle child) reads `starting`, which isn't
+  when one ended it).  A child that was stopped, or whose reply was
+  cut off, is `idle` too: beside its `message` it then has an `outcome`,
+  `did not finish`, or `may not have finished` when it was asked to wrap
+  up for a compaction and didn't go on.  The `message` says why, what it
+  did, what failed and what is UNKNOWN.  A child that hasn't started a
+  message the coordinator just dispatched (a spawn's initial message, or
+  a `send_to_workstream` to an idle child) reads `starting`, which isn't
   terminal: keep waiting rather than resending.  One whose message
   still hasn't started after 120 s reads `stalled`, and the first wait
   to see it returns early; inspect it before resending.  If the
@@ -267,12 +271,14 @@ Two distinct semantics, different cost profiles:
   of it, wait on that child alone while it is still idle on that
   answer: it then gets all of a result's room, which helps only a
   message that shared its wait (a child that was alone in its wait
-  already had all the room).  `inspect_workstream` with
-  `message_limit=1` returns the message whole only when it fits
-  inspect's budget: at most 32,768 characters of JSON, less on a small
-  context, with a newline taking two characters and a non-ASCII
-  character six.  A longer message comes back as its first 600 and last
-  300 characters, or a 400-character preview on a small context.
+  already had all the room).  For a child without an `outcome`,
+  `inspect_workstream` with `message_limit=1` returns the message whole
+  only when it fits inspect's budget: at most 32,768 characters of JSON,
+  less on a small context, with a newline taking two characters and a
+  non-ASCII character six.  A longer message comes back as its first 600
+  and last 300 characters, or a 400-character preview on a small
+  context.  The `message` of a child with an `outcome` sums up many rows,
+  so only a wait returns it.
 
 Rule of thumb: wait once for a fan-out and read each finished child's
 `message` from its results.  Inspecting a child the wait already
