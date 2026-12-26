@@ -40,6 +40,15 @@ retired. See [the release process](docs/releasing.md).
   run at once. A search that the model's provider runs itself, as with Claude
   models, still asks nobody, in a conversation or in an agent.
 
+### Fixed
+
+- **`send_and_wait()` in the Python SDK and `sendAndWait()` in the TypeScript SDK
+  return when the turn is over.** They waited for an event that a workstream's
+  stream never carries, so every call ran into its timeout, ten minutes by
+  default, and said that it had timed out. The result now holds the turn that the
+  message started, and a turn that fails or is stopped returns with an error.
+  [The SDK docs](docs/sdk.md#turnresult) name the limits.
+
 ## [2026-12-24]
 
 ### Security

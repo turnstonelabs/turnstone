@@ -18,6 +18,8 @@ import secrets
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+import httpx2
+
 from turnstone.api.schemas import (
     AuthLoginResponse,
     AuthSetupResponse,
@@ -49,16 +51,16 @@ from turnstone.sdk.events import (
     ClusterEvent,
     ContentEvent,
     ErrorEvent,
+    InfoEvent,
     ReasoningEvent,
     ServerEvent,
+    StateChangeEvent,
     ToolResultEvent,
-    WsStateEvent,
+    UserTurnEvent,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
-
-    import httpx2
 
 
 class AsyncTurnstoneServer(_BaseClient):
@@ -448,25 +450,56 @@ class AsyncTurnstoneServer(_BaseClient):
         timeout: float = 600,
         on_event: Callable[[ServerEvent], None] | None = None,
     ) -> TurnResult:
-        """Send a message and wait for the turn to complete via SSE.
+        """Send a message and wait until its turn is over.
 
-        Opens the per-workstream SSE stream *before* sending the message
-        to avoid missing early events, then accumulates content / reasoning /
-        tool results / errors until a ``ws_state`` event with
-        ``state="idle"`` arrives, or the timeout expires.
+        Opens the workstream's event stream, sends the message, and
+        accumulates content / reasoning / tool results / errors from the
+        event that brings the message into the conversation until the
+        workstream next goes idle, fails or goes on to another message, or
+        the timeout expires.  If the turn is stopped or the stream ends
+        first, ``errors`` says so.
+
+        Raises what :meth:`send` raises, and :class:`TurnstoneAPIError` if the
+        node refuses the stream; the message isn't sent then.
         """
         result = TurnResult(ws_id=ws_id)
+        send_id = secrets.token_hex(16)
+        opened = asyncio.Event()
+        stream = self._stream_sse(
+            f"/v1/api/workstreams/{ws_id}/events",
+            params={"user_turn": 1},
+            check_status=True,
+        )
+
+        async def _events() -> AsyncIterator[dict[str, Any]]:
+            try:
+                async for data in stream:
+                    yield data
+            except httpx2.TransportError:
+                # A connection that breaks later ends the events like a closed one.
+                if not opened.is_set():
+                    raise
 
         async def _consume() -> None:
-            async for data in self._stream_sse(
-                f"/v1/api/workstreams/{ws_id}/events",
-                params={"user_turn": 1},
-            ):
+            begun = overtaken = stopped = answered = over = False
+            kept = (0, 0)
+            state = ""
+            async for data in _events():
+                opened.set()
                 event = ServerEvent.from_dict(data)
                 if on_event:
                     on_event(event)
 
-                if isinstance(event, ContentEvent):
+                if event.type in ("content", "reasoning", "stream_end"):
+                    if over:  # the node asked again, and only the last attempt at a step counts
+                        del result.content_parts[kept[0] :], result.reasoning_parts[kept[1] :]
+                    over = event.type == "stream_end"
+
+                if not begun:
+                    # The message enters as a user turn, or between two steps of a running one.
+                    meta = data.get("meta") or {}
+                    begun = send_id in (data.get("client_send_ids") or [meta.get("client_send_id")])
+                elif isinstance(event, ContentEvent):
                     result.content_parts.append(event.text)
                 elif isinstance(event, ReasoningEvent):
                     result.reasoning_parts.append(event.text)
@@ -474,20 +507,47 @@ class AsyncTurnstoneServer(_BaseClient):
                     result.tool_results.append((event.name, event.output))
                 elif isinstance(event, ErrorEvent):
                     result.errors.append(event.message)
-                elif isinstance(event, WsStateEvent) and event.state == "idle":
-                    return
+                elif isinstance(event, InfoEvent):
+                    # Precedes a stopped turn's idle state.  ``cancelled`` can come after it.
+                    stopped = stopped or event.message == "[Generation cancelled]"
+                elif isinstance(event, UserTurnEvent):
+                    # No tool ran since the model began, so the answer was complete and the run
+                    # goes on to a message that waited.  The next state says how the turn ended.
+                    overtaken = state == "thinking" and not event.source
+                elif event.type in ("stream_end", "thinking_stop"):
+                    # A model call that finishes sends both, one stopped by force only the first.
+                    answered = event.type == "thinking_stop"
+                elif isinstance(event, StateChangeEvent):
+                    # The answer is complete only if the model finished and had the last word.
+                    complete = answered and state == "thinking"
+                    stopped = stopped or (event.state == "idle" and not complete)
+                    state = event.state
+                    kept = (len(result.content_parts), len(result.reasoning_parts))
+                    if overtaken or state in ("idle", "error"):
+                        if stopped:
+                            result.errors.append(
+                                "The turn stopped early; its answer may be incomplete"
+                            )
+                        return
+            result.errors.append(
+                "The event stream ended before the turn did; read the answer from the history"
+            )
 
-        # Start SSE consumer BEFORE sending to avoid missing early events
         consume_task = asyncio.create_task(_consume())
-        await asyncio.sleep(0)  # yield to let SSE connection establish
+        consume_task.add_done_callback(lambda _: opened.set())
 
         try:
-            send_resp = await self.send(message, ws_id)
-            if send_resp.status == "busy":
-                result.errors.append("Workstream is busy")
-                return result
-
-            await asyncio.wait_for(consume_task, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await opened.wait()  # from here on nothing of the turn can be missed
+                if consume_task.done():
+                    await consume_task  # raises what kept the stream from opening
+                    result.errors = ["The event stream ended before the message was sent"]
+                    return result
+                send_resp = await self.send(message, ws_id, client_send_id=send_id)
+                if send_resp.status not in ("ok", "queued"):
+                    result.errors.append(f"The message was not taken: {send_resp.status}")
+                    return result
+                await consume_task
         except TimeoutError:
             result.timed_out = True
         finally:
@@ -496,6 +556,7 @@ class AsyncTurnstoneServer(_BaseClient):
                 consume_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await consume_task
+            await stream.aclose()
         return result
 
     # -- saved workstreams ----------------------------------------------------
