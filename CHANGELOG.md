@@ -13,6 +13,24 @@ retired. See [the release process](docs/releasing.md).
 
 ## [2026-12-26]
 
+### Security
+
+- **The approval judge knows what the user asked for and ruled out, and takes
+  only the user's word for it.** It read the conversation from the last user
+  message on. After an approval with a comment ("Yes, go ahead."), a notice that
+  woke the agent or a very large tool result, it didn't see the request, nor a
+  condition such as "don't push until I say so". A task agent's judge never did.
+  And a line "USER:" in a tool result, a notice or the agent's own reply read like
+  the user. That matters most with Smart Approvals (off by default), where a
+  confident judge approves a call by itself. The judge now gets a list of what the
+  user said since the last compaction: messages, comments on approvals and reasons
+  for not approving a call. Everything else stands apart from it in a fence. The
+  judge can't approve a call when it hasn't read all that the user said, in a
+  shared workstream, or when a message was queued or taken back since it
+  started. Two limits remain, as before: after a compaction the judge has only
+  the summary for what the user said earlier, and it doesn't read attachments,
+  which include a paste of 2,000 characters or more in the web client.
+
 ### Fixed
 
 - **Model calls that the framework makes itself take the model's own reply limit

@@ -1381,8 +1381,9 @@ class TestTaskExec:
         stale to the previous sibling's callback — while the generation
         is stamped on the items for the UI's origin checks, registered
         for ``close()``'s sweep, delivered alongside the verdict, and
-        grounded on the SUB-AGENT's trajectory (its task prompt is the
-        delegation contract), not the parent conversation."""
+        grounded on the parent conversation, for what the user said, with
+        the SUB-AGENT's trajectory behind it and its task marked as the
+        assistant's."""
         import threading
 
         from turnstone.core.session_ui_base import SessionUIBase
@@ -1426,8 +1427,10 @@ class TestTaskExec:
         assert item["_judge_event"] is ev
         assert ev in session._judge_cancel_events
         assert captured["cancel_event"] is ev
-        # Judge grounded on the sub-agent trajectory, not session.messages.
-        assert any("reindex the docs tree" in str(m) for m in captured["convo"])
+        # The session's messages first, then the sub-agent's with its task marked.
+        tasks = [m for m in captured["convo"] if m.get("_source") == "task"]
+        assert [m["role"] for m in tasks] == ["user"] and "reindex the docs tree" in str(tasks)
+        assert captured["convo"].index(tasks[0]) >= len(session.messages)
         # Delivery rides the generation into the UI.
         captured["callback"](fake_verdict)
         assert ui.on_intent_verdict.call_args.kwargs.get("judge_event") is ev

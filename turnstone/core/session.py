@@ -346,6 +346,7 @@ from turnstone.core.web import (
 )
 from turnstone.core.workstream import (
     INTERJECTION_CAP_CHARS,
+    INTERJECTION_CUT_MARK,
     PENDING_SENDS_MAX,
     WorkstreamHistoryUnavailableError,
     WorkstreamKind,
@@ -3671,6 +3672,9 @@ class ChatSession:
         self._queued_lock = threading.Lock()
         # What was in the queue when the latest approval came with a comment: older than it.
         self._queued_before_comment: frozenset[str] = frozenset()
+        # How often a user has added a message to the queue or taken one back.  A delivery doesn't
+        # count: the intent judge compares it to learn whether the user has spoken since it began.
+        self._queue_changes = 0
         # Wake events of the ``wait_for_workstream`` calls blocked right now
         # (#1339): ``queue_message`` sets each one so a message the user sends
         # ends the wait at once instead of queuing behind it.  Registered and
@@ -17605,6 +17609,15 @@ class ChatSession:
             remaining -= len(old) + len(new)
         return projected
 
+    def _words_waiting(self, principal: str) -> list[str]:
+        """What *principal* has sent that still waits in the queue."""
+        with self._queued_lock:
+            return [
+                row[0]
+                for row in self._queued_messages.values()
+                if _queued_row_pops_for(row, principal) and _queued_row_has_text(row)
+            ]
+
     def _evaluate_intent(
         self,
         items: list[dict[str, Any]],
@@ -17630,13 +17643,12 @@ class ChatSession:
         the daemon running to completion so every call gets a real
         LLM verdict for the audit trail.
 
-        ``conversation`` is the trajectory the judge grounds intent
-        against — defaults to the session's main messages.  A task
-        agent's gate passes its own sub-trajectory: the task prompt in
-        it is the delegation contract the operator approved when they
-        let ``task_agent`` run, so "does this call serve the task" is
-        the right local alignment question (alignment-to-user was
-        anchored one level up, at the task_agent approval itself).
+        The judge grounds intent against what the user said in the
+        session's main messages, for every call.  A task agent's gate
+        passes its own sub-trajectory as ``conversation``, which is
+        added behind them: its task is what the assistant wrote when it
+        started the agent, so the judge reads it as the assistant's, and
+        a condition the user set holds for the agent's calls too.
 
         ``agent_gate`` marks a sub-agent generation: it must NOT touch
         ``_judge_cancel_event`` — that slot carries the MAIN loop's
@@ -17696,7 +17708,7 @@ class ChatSession:
         # window (registry-sourced, not the static 200k caps default).  Normal
         # args are never clipped; the record/stream copy carries its own OH CRAP
         # backstop in judge.py, and the untruncated args stay in the trajectory.
-        from turnstone.core.judge import honest_truncate
+        from turnstone.core.judge import TASK_SOURCE, honest_truncate
 
         arg_budget = judge.arg_budget_chars()
         for it in pending:
@@ -18028,6 +18040,28 @@ class ChatSession:
             verdict_row = verdict.to_dict()  # type: ignore[attr-defined]
             if judge_principal:
                 verdict_row["execution_principal_id"] = judge_principal
+            # An approval is decided on the live surfaces, so the holds apply to what goes there,
+            # and that row is the one stored.  Only a verdict that comes too late for its
+            # generation is stored as the judge gave it.
+            live_row = dict(verdict_row)
+            hold = ""
+            if self._queue_changes != queue_changes:
+                # The judge read what waited when it began, not what was sent since.
+                hold = "A message was sent to this workstream or taken back since the judge began."
+            elif others_spoke:
+                # Whose condition another person may lift isn't the judge's to decide.
+                hold = (
+                    "Someone besides this workstream's owner has spoken in it, "
+                    "so the judge can't approve."
+                )
+            # Only a ruling of the judge's model is held: a fallback carries the pattern rules'
+            # verdict, which clears no call.
+            held = live_row.get("tier") == "llm" and live_row.get("recommendation") == "approve"
+            if hold and held:
+                live_row["recommendation"] = "review"
+                # In the summary too: the terminal and the channels show no reasoning.
+                for key in ("reasoning", "intent_summary"):
+                    live_row[key] = f"{hold} {live_row.get(key) or ''}".strip()
 
             def _persist_only() -> None:
                 persist_only = getattr(self.ui, "on_superseded_intent_verdict", None)
@@ -18059,7 +18093,7 @@ class ChatSession:
                     try:
                         if ui_can_defer_persistence and base_ui is not None:
                             deferred_persistence = base_ui._publish_intent_verdict_live(
-                                dict(verdict_row),
+                                dict(live_row),
                                 judge_event=cancel_event,
                             )
                         elif ui_takes_event:
@@ -18069,11 +18103,11 @@ class ChatSession:
                             # only the inherited production implementations can
                             # safely split their known storage tail.
                             self.ui.on_intent_verdict(
-                                dict(verdict_row),
+                                dict(live_row),
                                 judge_event=cancel_event,
                             )
                         else:
-                            self.ui.on_intent_verdict(dict(verdict_row))
+                            self.ui.on_intent_verdict(dict(live_row))
                     except Exception:
                         log.debug("judge.verdict_delivery_failed", exc_info=True)
                 else:
@@ -18113,14 +18147,26 @@ class ChatSession:
                 principal_id=judge_principal,
             )
 
-        convo = conversation if conversation is not None else self.messages
+        # A snapshot, because the daemon thread must not see mutations.  What the user said counts
+        # for every call, also for a task agent's, and also while it still waits in the queue.
+        convo = dicts_from_turns(self.messages)
+        for msg in dicts_from_turns(conversation or []):
+            by_assistant = msg["role"] == "user" and not msg.get("_source")
+            convo.append({**msg, "_source": TASK_SOURCE} if by_assistant else msg)
+        # The session's own record that someone besides the owner has spoken here.  Every send
+        # brings it up to date before a call can be judged.
+        others_spoke = self._shared_workstream
+        # Read before the waiting words, so that a message which arrives in between counts as new.
+        queue_changes = self._queue_changes
+        for words in self._words_waiting(judge_principal):
+            convo.append(make_system_turn("user_interjection", words, message=words))
         if owner_cancel_witness.aborted:
             _on_done()
             raise GenerationCancelled()
         try:
             heuristic_verdicts = judge.evaluate(
                 pending,
-                dicts_from_turns(convo),  # snapshot — daemon thread must not see mutations
+                convo,
                 callback=_on_verdict,
                 cancel_event=cancel_event,
                 done_callback=_on_done,
@@ -18802,7 +18848,7 @@ class ChatSession:
                 cleaned,
                 INTERJECTION_CAP_CHARS,
                 mode="head",
-                marker_factory=lambda _omitted, _original, _limit: "…",
+                marker_factory=lambda _omitted, _original, _limit: INTERJECTION_CUT_MARK,
             ).text
         # Full UUID hex (128 bits) rather than a truncated prefix — this id is
         # the ``send_id`` tracking token threaded through the turn, so the wide
@@ -18817,6 +18863,7 @@ class ChatSession:
                 if client_send_id
                 else (cleaned, priority, owner)
             )
+            self._queue_changes += 1
             wait_wakers = tuple(self._wait_wakers)
         # After the row is visible: a woken wait re-reads the queue through
         # ``_wait_interrupt_reason`` and must find it there.
@@ -18907,6 +18954,7 @@ class ChatSession:
             popped = self._queued_messages.pop(msg_id, None)
             if popped is None and msg_id in self._popped_in_flight:
                 self._retracted_while_popped.add(msg_id)
+            self._queue_changes += popped is not None
         return popped is not None
 
     def flush_queued_messages(self) -> bool:
@@ -27844,11 +27892,11 @@ class ChatSession:
                     # the gate judge-blind — no heuristic verdict on
                     # the card, no LLM verdict, no audit row, and
                     # Smart Approvals could never clear them).  The
-                    # judge grounds intent in the sub-agent's OWN
-                    # trajectory: its task prompt is the delegation
-                    # contract the operator approved, so "does this
-                    # call serve the task" is the local alignment
-                    # question.  ``agent_gate=True`` keeps this
+                    # judge reads what the user said in the main
+                    # session, and the sub-agent's OWN trajectory with
+                    # its task as the assistant's words, so a condition
+                    # of the user's holds here too.
+                    # ``agent_gate=True`` keeps this
                     # generation off the main-loop supersede slot —
                     # parallel siblings each own theirs — and the
                     # config push honours a hot judge.* reload per
