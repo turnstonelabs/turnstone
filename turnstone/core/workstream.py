@@ -215,6 +215,19 @@ PENDING_SENDS_MAX = 10
 # instead).  A drift between those sites is exactly the silent-truncation
 # bug the defer contract exists to prevent.
 INTERJECTION_CAP_CHARS = 2000
+# What the queue puts at the end of a message that it cut to the cap.
+INTERJECTION_CUT_MARK = "…"
+
+
+def may_hold_cut_interjection(text: str) -> bool:
+    """Whether a message of the user's may hold one that the queue cut to its cap.
+
+    The queue keeps no record of a cut, and a cut message reaches the conversation in several
+    shapes: alone, joined with other queued ones, or behind the words of a new turn.  So this
+    doesn't look where the mark stands.  It says yes for every text that is long enough to hold
+    a cut message and has the mark anywhere, also when the user typed the mark.
+    """
+    return len(text) >= INTERJECTION_CAP_CHARS and INTERJECTION_CUT_MARK in text
 
 
 @dataclass

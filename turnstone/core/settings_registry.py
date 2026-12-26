@@ -748,8 +748,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "judge",
             min_value=0.1,
             max_value=1.0,
-            help="How much of the conversation history to show the judge. Lower values are cheaper "
-            "and faster but give the judge less context to evaluate intent.",
+            help="How much of its context window the judge gets for what the user said and the "
+            "current turn. Lower values are cheaper and faster, but when the user's messages no "
+            "longer fit, the judge can't approve a call.",
         ),
         SettingDef(
             "judge.timeout",

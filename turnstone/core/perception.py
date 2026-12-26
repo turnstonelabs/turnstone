@@ -75,6 +75,7 @@ class PerceptionBackendError(RuntimeError):
 def describe(
     *,
     lane: ModelLane,
+    max_tokens: int,
     parts: list[dict[str, Any]],
     prompt: str = _DESCRIBE_PROMPT,
     cancel_ref: Any = None,
@@ -111,7 +112,7 @@ def describe(
         result = model_turn(
             lane,
             turns,
-            max_tokens=4096,
+            max_tokens=max_tokens,
             product_recovery=True,
             resolve_attachments=lambda _ids: {_PERCEPTION_REF_ID: parts},
             cancel_ref=cancel_ref,
@@ -140,20 +141,27 @@ class _FailureCooldown:
 
 
 _cache_lock = threading.Lock()
-_cache: dict[tuple[str, str, int, str], str | _FailureCooldown] = {}
+_cache: dict[tuple[str, str, int, int, str], str | _FailureCooldown] = {}
 
 
 def _cache_key(
     *,
     principal_id: str,
     binding: ResolvedModelBinding,
+    max_tokens: int,
     content_hash: str,
-) -> tuple[str, str, int, str]:
-    """Partition content by authorizing identity and exact registry binding."""
+) -> tuple[str, str, int, int, str]:
+    """Partition content by authorizing identity, exact registry binding and reply limit.
+
+    The limit decides the result: a thinking model that used a small one up returned nothing.
+    It follows the ``model.max_tokens`` setting, which is no part of the registry generation,
+    so without it here the empty result would outlive the setting that caused it.
+    """
     return (
         principal_id,
         binding.lane.alias,
         binding.registry_generation,
+        max_tokens,
         content_hash,
     )
 
@@ -166,6 +174,7 @@ def _clear_perception_cache_for_test() -> None:
 def describe_cached(
     *,
     binding: ResolvedModelBinding,
+    max_tokens: int,
     principal_id: str,
     content_hash: str,
     parts: list[dict[str, Any]],
@@ -175,7 +184,7 @@ def describe_cached(
 ) -> str:
     """Memoized :func:`describe` for the wire fallback.
 
-    Keyed by ``(principal_id, alias, registry_generation, content_hash)``.  The
+    Keyed by ``(principal_id, alias, registry_generation, max_tokens, content_hash)``.  The
     complete binding keeps the lane used for a miss and the generation used for
     lookup inseparable.  Principal partitioning prevents one user's OBO result
     from reaching another, while generation partitioning prevents an alias
@@ -195,11 +204,13 @@ def describe_cached(
     key = _cache_key(
         principal_id=principal_id,
         binding=binding,
+        max_tokens=max_tokens,
         content_hash=content_hash,
     )
     cached = describe_peek(
         principal_id=principal_id,
         binding=binding,
+        max_tokens=max_tokens,
         content_hash=content_hash,
     )
     if cached is not None:
@@ -209,6 +220,7 @@ def describe_cached(
     try:
         text = describe(
             lane=lane,
+            max_tokens=max_tokens,
             parts=parts,
             prompt=prompt,
             cancel_ref=cancel_ref,
@@ -245,6 +257,7 @@ def describe_peek(
     *,
     principal_id: str,
     binding: ResolvedModelBinding,
+    max_tokens: int,
     content_hash: str,
 ) -> str | None:
     """Return the principal-and-binding-scoped memo without a model call.
@@ -258,6 +271,7 @@ def describe_peek(
     key = _cache_key(
         principal_id=principal_id,
         binding=binding,
+        max_tokens=max_tokens,
         content_hash=content_hash,
     )
     with _cache_lock:

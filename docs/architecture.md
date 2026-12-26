@@ -1234,7 +1234,8 @@ Responses API. These lanes keep using the existing folded operator reminders.
 **AnthropicProvider** (`_anthropic.py`): translates the lowered provider-neutral wire dicts into
 Anthropic content blocks. Leading `system`/`developer` messages go to the `system` parameter; on
 rows with `supports_mid_conversation_system`, later operator turns stay inline as `system` messages
-placed where the API accepts them, while other rows have already had them folded. Consecutive
+placed where the API accepts them (what the user sent while tools ran becomes a user turn if their
+next message follows it), while other rows have already had them folded. Consecutive
 `tool` results are grouped into user-role content blocks (`image_url` parts become Anthropic
 `image` sources), and function-calling tool schemas become `input_schema`. The capability row
 picks manual or adaptive thinking; on rows with `supports_effort`, the requested effort is sent as
@@ -1815,6 +1816,7 @@ is not forced into one shape where doing so would discard semantics:
 | tool results, including `bash`, `bash_output`, and `diff_file` | shared exact-cap head + tail; 20% of the batch's remaining input allowance in automatic mode | preserves setup and terminal disposition without letting one result crowd out its siblings or the model's turn; a result also rides the event stream as one bounded server-sent event |
 | task-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; a task agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
+| judge conversation | shared exact-cap head + tail: the user's messages share their room, one tool result or notice has a fixed share of the judge's budget, a call of the assistant's is cut only without room | the judge rules on what the user said, so a cut there holds its approval, while a large result must not push out the turn |
 | compaction blocks | shared exact-cap 2/3 head + 1/3 tail | preserves more opening context while retaining the conclusion |
 | `search`, `inspect_workstream` | bespoke degradation ladder sized to the fold's cap, then the fold's cut as a backstop | generic head/tail would silently drop middle files or middle messages the formatter deliberately kept |
 | `wait_for_workstream` | the executor returns the result whole and admission fits it to the cap the fold applies, after any mid-turn compaction, the batch's earlier results and the structural floor: as many children's messages as fit stay whole, status texts first and then the smallest, and the rest share what is left, each cut from the end and marked `truncated` with `message_chars`; fitted again after redaction lengthens it, with the fold's cut the backstop for a result too wide even with every message cut to nothing | a head/tail cut of the JSON would drop children's entries (their ids and states) along with their text, an estimate made when the wait returns can't see the compaction or the siblings that move the cap, and keeping the smallest whole cuts the fewest messages, so the fewest need a follow-up read |

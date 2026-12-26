@@ -53,6 +53,7 @@ from turnstone.core.metacognition import (
     task_unrenderable_message,
 )
 from turnstone.core.trajectory import turns_from_dicts
+from turnstone.core.truncation import share_room
 from turnstone.core.workstream import WorkstreamKind
 
 # ---------------------------------------------------------------------------
@@ -3056,22 +3057,6 @@ def _json_text_prefix(text: str, limit: int) -> str:
     return text[:lo]
 
 
-def _share_room(sizes: dict[str, int], room: int) -> dict[str, int]:
-    """Split ``room`` between entries of the given ``sizes``, fairly.
-
-    Smallest first, each entry takes what it needs or an even share of the room still left,
-    whichever is less, so entries under an even share take all they need and the larger ones split
-    the rest evenly.
-    """
-    shares: dict[str, int] = {}
-    room = max(0, room)
-    order = sorted(sizes, key=sizes.__getitem__)
-    for left, key in zip(range(len(order), 0, -1), order, strict=True):
-        shares[key] = min(sizes[key], room // left)
-        room -= shares[key]
-    return shares
-
-
 def _wait_states(results: dict[str, Any]) -> dict[str, Any]:
     """Each child's wait result entry without its message fields, as ``wait_ended`` carries it."""
     return {
@@ -3161,7 +3146,7 @@ def _fit_wait_result(result: dict[str, Any], *, budget: int) -> str:
             whole_ids.add(wid)
             total += sizes[wid] - marker[wid]
     cut = [wid for wid in texts if wid not in whole_ids]
-    shares = _share_room({wid: sizes[wid] for wid in cut}, budget - total)
+    shares = share_room({wid: sizes[wid] for wid in cut}, budget - total)
     fitted = dict(entries)
     for wid in cut:
         fitted[wid] = _cut(wid, _json_text_prefix(texts[wid], shares[wid]))

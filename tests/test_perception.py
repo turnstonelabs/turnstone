@@ -14,6 +14,8 @@ from turnstone.core.completion_recovery import ModelTurnLocalError
 from turnstone.core.model_turn import ModelLane, ResolvedModelBinding, resolve_lane
 from turnstone.core.providers._protocol import ProviderRequestMetrics
 
+LIMIT = 32_768  # what the caller resolves from the perception model's own setting
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -35,6 +37,7 @@ class _StubProvider:
         self._content = content
         self._fail_times = fail_times
         self.last_messages: list[dict[str, Any]] | None = None
+        self.last_max_tokens: int | None = None
         self.last_resolve: Any = None
 
     def get_capabilities(self, model: str) -> Any:
@@ -54,6 +57,7 @@ class _StubProvider:
         client: Any,
         model: str,
         messages: list[dict[str, Any]],
+        max_tokens: int | None = None,
         resolve_attachments: Any = None,
         request_metrics_ref: list[ProviderRequestMetrics] | None = None,
         **_: Any,
@@ -62,6 +66,7 @@ class _StubProvider:
             request_metrics_ref.append(ProviderRequestMetrics(native_tools_enabled=False))
         self.calls += 1
         self.last_messages = messages
+        self.last_max_tokens = max_tokens
         self.last_resolve = resolve_attachments
         if self.calls <= self._fail_times:
             raise RuntimeError("backend down")
@@ -109,8 +114,9 @@ def _binding(
 
 def test_describe_lowers_prompt_then_by_reference_parts() -> None:
     prov = _StubProvider(content="desc")
-    out = perception.describe(lane=_lane(prov), parts=_parts())
+    out = perception.describe(max_tokens=LIMIT, lane=_lane(prov), parts=_parts())
     assert out == "desc"
+    assert prov.last_max_tokens == LIMIT
     assert prov.last_messages is not None
     content = prov.last_messages[0]["content"]
     assert content[0]["type"] == "text"  # prompt leads
@@ -122,7 +128,7 @@ def test_describe_lowers_prompt_then_by_reference_parts() -> None:
 
 def test_describe_empty_parts_skips_backend() -> None:
     prov = _StubProvider()
-    assert perception.describe(lane=_lane(prov), parts=[]) == ""
+    assert perception.describe(max_tokens=LIMIT, lane=_lane(prov), parts=[]) == ""
     assert prov.calls == 0
 
 
@@ -148,7 +154,7 @@ def test_describe_passes_the_exact_supplied_lane_to_model_turn(
 
     monkeypatch.setattr(perception, "model_turn", _sample)
 
-    assert perception.describe(lane=lane, parts=_parts()) == "from seam"
+    assert perception.describe(max_tokens=LIMIT, lane=lane, parts=_parts()) == "from seam"
     assert seen == [lane]
     assert seen[0] is lane
 
@@ -170,9 +176,10 @@ def test_cancellation_ref_reaches_model_turn_and_is_not_swallowed(
     lane = binding.lane
 
     with pytest.raises(DeadlineCancelledError, match="stopped"):
-        perception.describe(lane=lane, parts=_parts(), cancel_ref=ref)
+        perception.describe(max_tokens=LIMIT, lane=lane, parts=_parts(), cancel_ref=ref)
     with pytest.raises(DeadlineCancelledError, match="stopped"):
         perception.describe_cached(
+            max_tokens=LIMIT,
             binding=binding,
             principal_id="user-a",
             content_hash="h-cancel",
@@ -183,6 +190,7 @@ def test_cancellation_ref_reaches_model_turn_and_is_not_swallowed(
     assert seen == [ref, ref]
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-a",
             binding=binding,
             content_hash="h-cancel",
@@ -214,6 +222,7 @@ def test_completed_cancelled_description_is_not_memoized(
     monkeypatch.setattr(perception, "describe", complete_after_cancel)
     with pytest.raises(DeadlineCancelledError):
         perception.describe_cached(
+            max_tokens=LIMIT,
             binding=binding,
             principal_id="user-a",
             content_hash="late",
@@ -222,6 +231,7 @@ def test_completed_cancelled_description_is_not_memoized(
         )
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-a",
             binding=binding,
             content_hash="late",
@@ -236,6 +246,7 @@ def test_completed_cancelled_description_is_not_memoized(
     )
     assert (
         perception.describe_cached(
+            max_tokens=LIMIT,
             binding=binding,
             principal_id="user-a",
             content_hash="late",
@@ -253,6 +264,7 @@ def test_describe_cached_memoizes_by_principal_alias_generation_and_hash(fails: 
     expected = "" if fails else "desc"
     binding = _binding(prov)
     kw: dict[str, Any] = {
+        "max_tokens": LIMIT,
         "binding": binding,
         "principal_id": "user-a",
         "content_hash": "h1",
@@ -272,6 +284,7 @@ def test_describe_cached_memoizes_by_principal_alias_generation_and_hash(fails: 
     assert prov.calls == 5  # same alias under a new registry generation → fresh perceive
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-a",
             binding=binding,
             content_hash="h1",
@@ -280,6 +293,7 @@ def test_describe_cached_memoizes_by_principal_alias_generation_and_hash(fails: 
     )
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-a",
             binding=_binding(prov, generation=2),
             content_hash="h1",
@@ -293,6 +307,7 @@ def test_describe_cached_memoizes_success_suffix() -> None:
     binding = _binding(prov)
 
     first = perception.describe_cached(
+        max_tokens=LIMIT,
         binding=binding,
         principal_id="user-a",
         content_hash="h-suffix",
@@ -300,6 +315,7 @@ def test_describe_cached_memoizes_success_suffix() -> None:
         result_suffix="[partial source]",
     )
     cached = perception.describe_peek(
+        max_tokens=LIMIT,
         principal_id="user-a",
         binding=binding,
         content_hash="h-suffix",
@@ -312,6 +328,7 @@ def test_describe_cached_memoizes_success_suffix() -> None:
 def test_describe_cached_retries_failure_after_cooldown(clock: list[float]) -> None:
     prov = _StubProvider(content="recovered", fail_times=1)
     kw: dict[str, Any] = {
+        "max_tokens": LIMIT,
         "binding": _binding(prov),
         "principal_id": "user-a",
         "content_hash": "h",
@@ -331,6 +348,7 @@ def test_describe_peek_returns_none_when_absent() -> None:
     binding = _binding(_StubProvider())
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-a",
             binding=binding,
             content_hash="missing",
@@ -343,6 +361,7 @@ def test_describe_peek_returns_cached_without_recompute() -> None:
     prov = _StubProvider(content="desc")
     binding = _binding(prov)
     kw: dict[str, Any] = {
+        "max_tokens": LIMIT,
         "binding": binding,
         "principal_id": "user-a",
         "content_hash": "h",
@@ -354,6 +373,7 @@ def test_describe_peek_returns_cached_without_recompute() -> None:
     # what lets the wire resolver skip the PDF rasterize on a cross-send hit.
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-a",
             binding=binding,
             content_hash="h",
@@ -362,6 +382,7 @@ def test_describe_peek_returns_cached_without_recompute() -> None:
     )
     assert (
         perception.describe_peek(
+            max_tokens=LIMIT,
             principal_id="user-b",
             binding=binding,
             content_hash="h",
@@ -383,6 +404,7 @@ def test_empty_description_memoizes_for_the_binding_generation(
     prov = _StubProvider(content="")
     binding = _binding(prov)
     kw: dict[str, Any] = {
+        "max_tokens": LIMIT,
         "binding": binding,
         "principal_id": "user-a",
         "content_hash": "h-empty",
@@ -392,10 +414,10 @@ def test_empty_description_memoizes_for_the_binding_generation(
     assert perception.describe_cached(**kw) == ""
     assert prov.calls == 3  # one shared recovery allowance, then the memo
     peek = {"principal_id": "user-a", "binding": binding, "content_hash": "h-empty"}
-    assert perception.describe_peek(**peek) == ""
+    assert perception.describe_peek(max_tokens=LIMIT, **peek) == ""
 
     clock[0] += 3600.0
-    assert perception.describe_peek(**peek) == ""
+    assert perception.describe_peek(max_tokens=LIMIT, **peek) == ""
     assert perception.describe_cached(**kw) == ""
     assert prov.calls == 3
 
@@ -419,7 +441,9 @@ def test_racing_empty_result_never_clobbers_memoized_real_description(
 
     def _racing_describe(**_kw: Any) -> str:
         with perception._cache_lock:
-            perception._cache[perception._cache_key(**cache_key)] = "real from racer"
+            perception._cache[perception._cache_key(max_tokens=LIMIT, **cache_key)] = (
+                "real from racer"
+            )
         if outcome == "backend_failure":
             raise perception.PerceptionBackendError("no usable description")
         if outcome == "local_failure":
@@ -428,19 +452,24 @@ def test_racing_empty_result_never_clobbers_memoized_real_description(
 
     monkeypatch.setattr(perception, "describe", _racing_describe)
     out = perception.describe_cached(
+        max_tokens=LIMIT,
         binding=binding,
         parts=_parts(),
         **call_key,
     )
     assert out == "real from racer"
     assert (
-        perception.describe_peek(**cache_key) == "real from racer"
+        perception.describe_peek(max_tokens=LIMIT, **cache_key) == "real from racer"
     )  # the billed real description survived
 
 
 def test_racing_success_replaces_failure_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
     binding = _binding(_StubProvider())
-    key = {"principal_id": "user-a", "content_hash": "h-race", "binding": binding}
+    key = {
+        "principal_id": "user-a",
+        "content_hash": "h-race",
+        "binding": binding,
+    }
     calls = 0
 
     def racing_describe(**_kwargs: Any) -> str:
@@ -448,14 +477,16 @@ def test_racing_success_replaces_failure_cooldown(monkeypatch: pytest.MonkeyPatc
         calls += 1
         if calls == 1:
             # Another call finishes while the first successful call is in flight.
-            assert perception.describe_cached(**key, parts=_parts()) == ""
-            assert perception.describe_peek(**key) == ""
+            assert perception.describe_cached(max_tokens=LIMIT, **key, parts=_parts()) == ""
+            assert perception.describe_peek(max_tokens=LIMIT, **key) == ""
             return "useful description"
         raise perception.PerceptionBackendError("backend down")
 
     monkeypatch.setattr(perception, "describe", racing_describe)
-    assert perception.describe_cached(**key, parts=_parts()) == "useful description"
-    assert perception.describe_peek(**key) == "useful description"
+    assert (
+        perception.describe_cached(max_tokens=LIMIT, **key, parts=_parts()) == "useful description"
+    )
+    assert perception.describe_peek(max_tokens=LIMIT, **key) == "useful description"
     assert calls == 2
 
 
@@ -474,11 +505,16 @@ def test_failures_and_successes_share_one_bounded_cache(
     binding = _binding(_StubProvider())
     key = {"principal_id": "user-a", "binding": binding}
     for content_hash in ("h-first", "h-success", "h-last"):
-        perception.describe_cached(**key, content_hash=content_hash, parts=_parts())
+        perception.describe_cached(
+            max_tokens=LIMIT, **key, content_hash=content_hash, parts=_parts()
+        )
     assert len(perception._cache) == 2
-    assert perception.describe_peek(**key, content_hash="h-first") is None
-    assert perception.describe_peek(**key, content_hash="h-success") == "useful description"
-    assert perception.describe_peek(**key, content_hash="h-last") == ""
+    assert perception.describe_peek(max_tokens=LIMIT, **key, content_hash="h-first") is None
+    assert (
+        perception.describe_peek(max_tokens=LIMIT, **key, content_hash="h-success")
+        == "useful description"
+    )
+    assert perception.describe_peek(max_tokens=LIMIT, **key, content_hash="h-last") == ""
     assert describe.call_count == 3
 
 
@@ -487,12 +523,16 @@ def test_cancelled_cache_hit_still_propagates(fails: bool) -> None:
     from turnstone.core.deadline import DeadlineCancelledError, StreamAbortRef
 
     prov = _StubProvider(fail_times=1 if fails else 0)
-    key = {"principal_id": "user-a", "binding": _binding(prov), "content_hash": "h"}
-    perception.describe_cached(**key, parts=_parts())
+    key = {
+        "principal_id": "user-a",
+        "binding": _binding(prov),
+        "content_hash": "h",
+    }
+    perception.describe_cached(max_tokens=LIMIT, **key, parts=_parts())
     ref = StreamAbortRef()
     ref.abort()
     with pytest.raises(DeadlineCancelledError):
-        perception.describe_cached(**key, parts=_parts(), cancel_ref=ref)
+        perception.describe_cached(max_tokens=LIMIT, **key, parts=_parts(), cancel_ref=ref)
     assert prov.calls == 1
 
 
@@ -580,3 +620,29 @@ def test_local_perception_failure_preserves_parent_send_and_skips_parts_during_c
     assert "perception local processing failed" in warning.call_args.args[0]
     assert "RuntimeError" in warning.call_args.args
     assert private_text not in str(warning.call_args)
+
+
+def test_a_description_is_as_long_as_the_models_limit_allows():
+    """The alias's ``max_tokens`` is the bound (maintainer, 2026-12-26): code doesn't cut what
+    the perception model wrote."""
+    long = "word " * 10_000
+    prov = _StubProvider(content=long)
+    assert perception.describe(max_tokens=LIMIT, lane=_lane(prov), parts=_parts()) == long.strip()
+
+
+def test_a_result_made_under_one_reply_limit_is_not_served_under_another():
+    """A thinking model that used a small limit up returns nothing.  The limit follows a setting
+    that is no part of the registry generation, so the memo is keyed by it."""
+    perception._clear_perception_cache_for_test()
+    prov = _StubProvider(content="")
+    binding = _binding(prov)
+    kw = {
+        "binding": binding,
+        "principal_id": "user-a",
+        "content_hash": "h-limit",
+        "parts": _parts(),
+    }
+    assert perception.describe_cached(max_tokens=1_024, **kw) == ""
+    prov._content = "a cat on a mat"
+    assert perception.describe_cached(max_tokens=1_024, **kw) == ""  # still the memo
+    assert perception.describe_cached(max_tokens=LIMIT, **kw) == "a cat on a mat"
