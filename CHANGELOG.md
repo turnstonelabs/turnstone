@@ -15,6 +15,13 @@ retired. See [the release process](docs/releasing.md).
 
 ### Fixed
 
+- **`send_and_wait()` in the Python SDK and `sendAndWait()` in the TypeScript SDK
+  return when the turn is over.** They waited for an event that a workstream's
+  stream never carries, so every call ran into its timeout, ten minutes by
+  default, and said that it had timed out. The result now holds the turn that the
+  message started, and a turn that fails or is stopped returns with an error.
+  [The SDK docs](docs/sdk.md#turnresult) name the limits.
+
 - **A coordinator is told when a child didn't finish.** `wait_for_workstream`
   gave the last text of a stopped child as its `message`, and what a child says
   before a command reads like success ("Now the tests; all looks good."). A
