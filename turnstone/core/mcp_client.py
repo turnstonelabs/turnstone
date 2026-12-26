@@ -80,6 +80,7 @@ from turnstone.core.attachments import (
     stored_upload_content,
 )
 from turnstone.core.config import load_config
+from turnstone.core.http_failures import find_tls_error
 from turnstone.core.images import validate_image
 from turnstone.core.log import get_logger
 from turnstone.core.mcp_http_parsers import (
@@ -1834,18 +1835,6 @@ def _failure_leaves(exc: BaseException) -> list[BaseException]:
     return [leaf for sub in exc.exceptions for leaf in _failure_leaves(sub)]
 
 
-def _tls_error(exc: BaseException) -> ssl.SSLError | None:
-    """The TLS error *exc* was raised from, when a TLS handshake is what failed."""
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, ssl.SSLError):
-            return current
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return None
-
-
 def _tls_reason(err: ssl.SSLError) -> str:
     """*err* in words: the certificate check's verdict, or the TLS library's reason."""
     if isinstance(err, ssl.SSLCertVerificationError) and err.verify_message:
@@ -1948,7 +1937,7 @@ def _classify_leaf(leaf: BaseException, capture: _AuthCapture | None) -> Connect
         return _http_failure(leaf.response.status_code)
     if isinstance(leaf, MCPError):
         return _protocol_failure(leaf.error.code, leaf.error.message)
-    tls = _tls_error(leaf)
+    tls = find_tls_error(leaf)
     if tls is not None:
         return ConnectFailure("tls", f"TLS handshake failed: {_tls_reason(tls)}")
     if isinstance(leaf, TimeoutError | httpx2.TimeoutException):
