@@ -17,7 +17,8 @@ Channels:
       :data:`WAKE_PENDING`.  A synthetic empty turn manufactured to
       deliver a user-turn advisory would race the user's own message
       into the mid-turn interjection seam.
-    * ``"tool"`` — only drains at tool-result seams.
+    * ``"tool"`` — only drains at tool-result seams, and where the loop
+      goes on after a compaction.
     * ``"any"``  — drains at whichever seam fires first (used for
       wake-trigger-driven nudges that should not be pinned to a
       specific drain seam) AND counts toward the idle-wake gate

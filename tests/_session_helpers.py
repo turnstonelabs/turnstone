@@ -142,6 +142,15 @@ def untimed_result(text: str) -> str:
     return text[: match.start()]
 
 
+def resume_notes(append_system_turn: MagicMock) -> list[str]:
+    """What the loop went on from after a compaction, read off a spy on ``_append_system_turn``."""
+    return [
+        call.args[1]
+        for call in append_system_turn.call_args_list
+        if call.args[0] == "compaction_resume"
+    ]
+
+
 def make_session(**kwargs: Any) -> ChatSession:
     """Build a ChatSession with minimal defaults; tests override
     individual fields via kwargs.
@@ -695,8 +704,10 @@ class UsageRecordingUI(RecordingUI):
         self._rec("status", usage)
 
 
-def chat_completion_wire(shape, *, finish="stop", answer="The work is complete."):
-    """Build a chat stream with a selected content shape and finish reason."""
+def chat_completion_wire(
+    shape, *, finish="stop", answer="The work is complete.", prompt_tokens=24038
+):
+    """Build a chat stream with a selected content shape, finish reason and prompt size."""
     delta = {"content": ""}
     if shape == "separate":
         delta["reasoning_content"] = REASONING_SENTINEL
@@ -735,7 +746,11 @@ def chat_completion_wire(shape, *, finish="stop", answer="The work is complete."
         {
             **header,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 24038, "completion_tokens": 43, "total_tokens": 24081},
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 43,
+                "total_tokens": prompt_tokens + 43,
+            },
         },
     ]
     if shape == "death":

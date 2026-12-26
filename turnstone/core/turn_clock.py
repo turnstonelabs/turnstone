@@ -4,15 +4,18 @@ A model has no clock.  It learns the time from its context, and a time that is r
 request changes the prompt prefix each time the clock moves: the prompt cache misses, and models
 that bind their thinking to the prefix lose it.  So the clock is read once, when a user message or a
 tool result enters the conversation, and the time is stored with that turn
-(:class:`~turnstone.core.trajectory.TurnTime`).  Every request renders the stored value, so a turn
-sends the same bytes for as long as this module says it the same way: a change to :data:`BREAK` or
-to the wording below also changes what saved conversations send, and costs each its cache once.
+(:class:`~turnstone.core.trajectory.TurnTime`).  The operator note that the loop goes on from after
+a compaction is stored with one too, since the summary replaced every time the model had been given.
+Every request renders the stored value, so a turn sends the same bytes for as long as this module
+says it the same way: a change to :data:`BREAK` or to the wording below also changes what saved
+conversations send, and costs each its cache once.
 
 What a model sees (:func:`turnstone.core.lowering.add_times`):
 
 * a tool result closes with ``[received 2026-12-24T16:41:07-08:00, ran 3.2s]``;
-* a user turn, or a wake, that comes :data:`BREAK` or more after the last time the model was given
-  is followed by an operator note: ``Environment update: the current time is now ...``;
+* a user turn, a wake or that note, when it comes :data:`BREAK` or more after the last time the
+  model was given, is followed by an operator note: ``Environment update: the current time is now
+  ...``;
 * the system prompt says that the last of these is the current time.  It holds the time the
   workstream started and the names of the server's time zone, which stay the same when the clocks
   change.

@@ -122,6 +122,9 @@ from turnstone.core.storage._utils import (
     HEURISTIC_RULE_MUTABLE as _HEURISTIC_RULE_MUTABLE,
 )
 from turnstone.core.storage._utils import (
+    HISTORY_COMPACTION_NOTE_EXCLUSION_SQL as _HISTORY_NOTE_EXCL_SQL,
+)
+from turnstone.core.storage._utils import (
     HISTORY_CONTEXT_EXCLUSION_SQL as _HISTORY_EXCL_SQL,
 )
 from turnstone.core.storage._utils import (
@@ -2010,7 +2013,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         # SQL, not post-filtered in Python, so limit/offset pagination stays
         # honest — a page never silently shrinks because hidden rows were
         # fetched then dropped.
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_CREATING_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
         scope_params: dict[str, Any] = {"scope_user": user_id} if user_id is not None else {}
@@ -2081,7 +2084,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
 
     def search_history_recent(self, limit: int = 20, *, user_id: str | None = None) -> list[Any]:
         capped = min(limit, 100)
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_CREATING_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
         scope_params = {"scope_user": user_id} if user_id is not None else {}

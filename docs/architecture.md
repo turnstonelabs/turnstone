@@ -1871,7 +1871,8 @@ who sent a message in a shared workstream, and the time.
 
 **Time.** The clock is read once, when a user message or a tool result enters
 the conversation, and the time is stored with that turn. A message sent while
-tools run goes in with their results as an operator turn, which stores none.
+tools run goes in with their results as an operator turn, which stores none; the
+operator turn that the loop goes on from after a compaction stores one.
 Lowering (`add_times`) renders it: a tool result closes with when it was
 received and how long the call ran, and the first message, or one that comes ten
 minutes or more after the last time the model was given, is followed by an
@@ -2736,9 +2737,11 @@ the newest messages. The summary preserves:
 - User preferences
 
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the last real user request and a bounded verbatim
-wind-down. Coordinator compaction appends exact task/child handle mappings from
-storage instead of asking the summarizer to transcribe opaque IDs.
+compaction can also carry the user's last words (their last message, and what
+they sent while tools ran after it) and a bounded verbatim wind-down. A second
+compaction quotes only what they sent since the first. Coordinator compaction
+appends exact task/child handle mappings from storage instead of asking the
+summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:
 
@@ -2756,6 +2759,18 @@ after that boundary; `/history`, export, search, and audit retain the full
 transcript and omit or explicitly project checkpoint markers as appropriate.
 A malformed checkpoint falls back to full reconstruction rather than risking
 message loss.
+
+In three places the loop goes on by itself after a compaction that preserved
+nothing: the model had stopped to let it run, a batch of tool results filled the
+context, or the request overflowed. The next request would then end on the
+summary, an assistant turn, which newer Claude models refuse, and hold no
+current time. So a stored operator turn (`source="compaction_resume"`) with the
+time follows. It says what happened and orders nothing: an order to carry on
+would still be in force when the user has stopped the work. A message that waits
+in the queue goes behind it like one sent while tools ran. The note is not a
+user turn: the intent judge, retry, rewind, titles and the next summary never
+take it for the user's words. History search leaves it out, as it does the
+notice before a compaction and the marker.
 
 Cancellation or generation supersession before the final commit leaves both
 the live trajectory and checkpoint untouched. Typed `compaction` lifecycle

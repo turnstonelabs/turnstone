@@ -3053,6 +3053,16 @@ def _attachment_writes(attachments: Iterable[Attachment]) -> tuple[AttachmentWri
     )
 
 
+def _words_of_user(turn: Turn) -> str:
+    """What a person said in *turn*: their message, or one that they sent while tools ran.
+
+    ``""`` for every other turn, a user turn with a source among them: nobody typed that.
+    """
+    if turn.source == "user_interjection":
+        return str((turn.meta.extra.get("source_meta") or {}).get("message") or "")
+    return turn.text if turn.role is Role.USER and not turn.source else ""
+
+
 def _tool_turn_meta(
     status: EffectStatus | None,
     preview: dict[str, Any] | None = None,
@@ -3612,7 +3622,8 @@ class ChatSession:
         #   - "user" entries drain at the next user-message seam via
         #     ``_emit_pending_user_nudges`` (system turn AFTER the user turn)
         #   - "tool" entries drain at the next tool-result batch via
-        #     ``_collect_advisories`` (system turns AFTER the tool batch)
+        #     ``_collect_advisories`` (system turns AFTER the tool batch), or
+        #     behind the note after a compaction
         #   - "any" entries drain at whichever seam fires first; used for
         #     wake-trigger-driven nudges that should not pin to a
         #     specific seam
@@ -6643,13 +6654,15 @@ class ChatSession:
           and latch ``_compaction_advised``.
 
         No-op below the soft threshold.  The latch is cleared by
-        :meth:`_compact_messages` and at end-of-turn.
+        :meth:`_compact_messages` and at end-of-turn.  Nothing is preserved, so after a
+        compaction the loop goes on from :meth:`_go_on_after_compaction`.
         """
         self._check_cancelled(my_generation)
         est = self._estimated_prompt_tokens()
         policy = self._compaction_policy()
         if policy.owed(est, advised=self._compaction_advised):
-            self._do_auto_compact("mid-turn", my_generation=my_generation)
+            if self._do_auto_compact("mid-turn", my_generation=my_generation):
+                self._go_on_after_compaction(my_generation)
         elif policy.over_soft(est):
 
             def _publish_advisory(durable: list[Callable[[], None]]) -> None:
@@ -6666,6 +6679,36 @@ class ChatSession:
                 allow_cancelled=False,
             ):
                 raise GenerationCancelled()
+
+    def _go_on_after_compaction(self, my_generation: int) -> None:
+        """Add what the loop goes on from after a compaction that preserved nothing.
+
+        The next request would end on the summary, an assistant turn, which newer Claude models
+        refuse, and it would hold no current time: the summary replaced every time the model had
+        been given.  So an operator note says what happened.  Nobody typed it, so it is no user
+        turn, and code that looks for the user's words needs no rule for it.  A message that waits
+        in the queue was sent while the model worked and follows as one, as after a tool result.
+        """
+
+        def _publish(durable: list[Callable[[], None]]) -> None:
+            # The recall pointer goes only to a session that is offered recall: dispatch refuses
+            # a call to a tool no request offered.
+            self._append_system_turn(
+                "compaction_resume",
+                NUDGE_COMPACTION_RESUME
+                if self._tool_is_available("recall")
+                else NUDGE_COMPACTION_RESUME_NO_RECALL,
+                deferred_persistence=durable,
+                turn_time=read_clock(),
+            )
+            # What waits goes along as behind the last result of a tool batch, a watch's notice too.
+            for source, content, meta in self._collect_advisories(
+                None, "", received=None, result_index=1, result_count=1
+            ):
+                self._append_system_turn(source, content, deferred_persistence=durable, **meta)
+
+        if not self._commit_for_generation(my_generation, _publish, allow_cancelled=False):
+            raise GenerationCancelled()
 
     def _compaction_policy(self, context_window: int | None = None) -> CompactionPolicy:
         """Bind the shared threshold policy to one trajectory's window."""
@@ -12361,7 +12404,6 @@ class ChatSession:
         send_id: str | None = None,
         *,
         from_wake: bool = False,
-        source: str | None = None,
         deferred_persistence: list[Callable[[], None]] | None = None,
         sender_user_id: str | None = None,
         client_send_ids: tuple[str, ...] = (),
@@ -12392,7 +12434,6 @@ class ChatSession:
                     attachments,
                     send_id=send_id,
                     from_wake=from_wake,
-                    source=source,
                     deferred_persistence=durable,
                     sender_user_id=sender_user_id,
                     client_send_ids=client_send_ids,
@@ -12445,22 +12486,16 @@ class ChatSession:
             # delivered while a wake is in flight, NOT synthetic, so
             # they must not inherit the wake tag.
             user_msg["_source"] = self._wake_source_tag
-        elif source:
-            # Provenance for other self-prompted turns (e.g. the post-compaction
-            # auto-resume): marks the turn for audit / replay / UI so it isn't
-            # mistaken for real user input.  Stripped at the sanitize boundary.
-            user_msg["_source"] = source
         # Per-message sender identity for shared-workstream attribution.
         # Stamp genuine user turns with the ACTING user — the turn initiator
         # bound by ``bind_acting_user`` (owner fallback for CLI/eval/internal).
-        # Synthetic turns (wake, compaction-resume, advisory) carry a ``_source``
-        # / ``from_wake`` and stay unstamped so they never get a speaker label.
+        # A wake's synthetic turn stays unstamped so it never gets a speaker label.
         # Rides the wire-invisible ``_sender`` side channel and, below, the
         # persisted ``meta`` column so history replay re-attributes correctly.
         effective_sender = (
             (self._mcp_effective_user_id or "") if sender_user_id is None else sender_user_id
         )
-        sender = "" if (from_wake or source) else effective_sender.strip()
+        sender = "" if from_wake else effective_sender.strip()
         if sender:
             user_msg["_sender"] = sender
         user_msg["_time"] = turn_time.to_meta()
@@ -12688,6 +12723,7 @@ class ChatSession:
         content: str,
         *,
         deferred_persistence: list[Callable[[], None]] | None = None,
+        turn_time: TurnTime | None = None,
         **meta: Any,
     ) -> None:
         """Append a first-class operator-context system turn and persist it.
@@ -12720,6 +12756,10 @@ class ChatSession:
         and the live ``on_system_turn`` SSE hook — so a reconnecting tab and a
         live mirror both rebuild the same per-kind bubble.  It is stripped before
         the LLM wire (``_source_meta`` is a ``_``-prefixed key).
+
+        *turn_time* is for a turn the loop goes on from, where a user turn would bring
+        the time.  Like a user turn's it is a fact on the turn and in the row's
+        ``meta``, not one of the per-kind fields.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -12728,14 +12768,18 @@ class ChatSession:
                     source,
                     content,
                     deferred_persistence=durable,
+                    turn_time=turn_time,
                     **meta,
                 ),
             )
             return
         turn = make_system_turn(source, content, **meta)
+        row_meta = dict(meta)
+        if turn_time is not None:
+            turn["_time"] = row_meta[TURN_TIME_META_KEY] = turn_time.to_meta()
         system_turn = turn_from_dict(turn)
         token_estimate = max(1, int(self._msg_char_count(turn) / self._chars_per_token))
-        meta_json = json.dumps(meta) if meta else None
+        meta_json = json.dumps(row_meta) if row_meta else None
         persist_ws_id = self._ws_id
         persist_fence = self.write_fence()
         commit_key = uuid.uuid4().hex
@@ -13391,7 +13435,9 @@ class ChatSession:
                                 # generation's history after a force-cancel started
                                 # a newer one — the same race every other compaction
                                 # site already guards.
-                                self._compact_messages(auto=True, my_generation=my_generation)
+                                compacted = self._compact_messages(
+                                    auto=True, my_generation=my_generation
+                                )
                             except ModelTurnLocalError:
                                 raise
                             except Exception:
@@ -13404,6 +13450,8 @@ class ChatSession:
                                     exc_info=True,
                                 )
                                 raise ctx_err from None
+                            if compacted:
+                                self._go_on_after_compaction(my_generation)
                             if not self._publish_for_generation(
                                 my_generation,
                                 self.ui.on_thinking_start,
@@ -13692,38 +13740,13 @@ class ChatSession:
                         compacted = self._do_auto_compact(
                             my_generation=my_generation, carry_spill=stopped_to_compact
                         )
-                        # _do_auto_compact's summary call is slow; unlike the
-                        # mid-turn siblings this site also PERSISTS the resume
-                        # turn, so re-check the generation didn't change during
-                        # the call before writing it into history.
                         if stopped_to_compact and compacted:
                             # The model paused mid-task to let us compact, not
-                            # because it was finished.  Hand the compacted state
-                            # back as a user turn so it resumes instead of being
+                            # because it was finished.  Go on instead of being
                             # stranded at idle — but only when a summary was
                             # actually produced (else there's nothing to continue
-                            # from).  The prompt lets a genuinely-finished model
-                            # give its final answer and stop.
-                            def _publish_compaction_resume(
-                                durable: list[Callable[[], None]],
-                            ) -> None:
-                                # The recall pointer goes only to a session that is offered
-                                # recall: dispatch refuses a call to a tool no request offered.
-                                self._append_user_turn(
-                                    NUDGE_COMPACTION_RESUME
-                                    if self._tool_is_available("recall")
-                                    else NUDGE_COMPACTION_RESUME_NO_RECALL,
-                                    (),
-                                    source="compaction_resume",
-                                    deferred_persistence=durable,
-                                )
-
-                            if not self._commit_for_generation(
-                                my_generation,
-                                _publish_compaction_resume,
-                                allow_cancelled=False,
-                            ):
-                                raise GenerationCancelled()
+                            # from).
+                            self._go_on_after_compaction(my_generation)
                             continue
                     # Flush any queued messages that weren't injected
                     # (no tool calls → no advisory seam to inject at).
@@ -16804,7 +16827,8 @@ class ChatSession:
         most-recent messages are no longer silently dropped.
 
         When auto=True (triggered by context limit), appends a continuation
-        hint quoting the last user message — verbatim up to
+        hint quoting the last user message, with what the user sent while tools
+        ran after it — verbatim up to
         :meth:`CompactionEngine.carry_budget_chars
         <turnstone.core.compaction.CompactionEngine.carry_budget_chars>` — so the model
         can resume seamlessly.
@@ -16859,17 +16883,24 @@ class ChatSession:
         # turn is excluded: when an already-compacted history is re-compacted, the
         # last "user" turn is that label, and quoting it would hand the model a
         # content-free "The user's last message was: [Conversation summary]".
+        # Nor does it reach back past a wake, whose turn nobody typed: the message
+        # before that one was answered, and models that saw it quoted did its work
+        # a second time.
         last_user_content = None
         if auto:
             split = len(to_summarize)  # preserved == self.messages[split:]
             real_users = self._find_turn_boundaries()
-            if real_users and real_users[-1] < split:  # summarized, not preserved
+            first = real_users[-1] if real_users else 0
+            if first < split:  # summarized, not preserved
+                # What the user sends while tools run is an operator turn that keeps
+                # their words in its metadata.  A "stop" is one of those: quoting only
+                # the request it stopped would undo it.  A compaction that kept nothing leaves
+                # no typed turn, so the next one quotes all that was sent since.
+                said = [words for m in to_summarize[first:] if (words := _words_of_user(m))]
                 # Quoted into the summary's assistant turn, which the wire
                 # passes leave as written: cleaned here, as the fold cleans it
                 # in its own turn.
-                last_user_content = self._clean_incoming_text(
-                    self.messages[real_users[-1]].text or ""
-                )
+                last_user_content = self._clean_incoming_text("\nThen the user sent: ".join(said))
 
         # Build summary blocks from ALL of to_summarize (per-message), then
         # summarize via chunked/hierarchical compaction.  Sizing by the actual
@@ -18773,7 +18804,8 @@ class ChatSession:
         turn_principal_id: str | None = None,
         client_send_id: str = "",
     ) -> tuple[str, str, str]:
-        """Queue a user message for injection at the next tool-result seam.
+        """Queue a user message for injection at the next tool-result seam, or
+        where the loop goes on after a compaction.
 
         Thread-safe — called from the HTTP handler while the worker thread
         is executing.  Returns ``(cleaned_text, priority, msg_id)``.
@@ -19371,7 +19403,7 @@ class ChatSession:
           distinctly.  A batch that was approved with a comment (which
           passes *take_queued* False), and the cancel / exception /
           no-tool-call paths, drain the queue as a real user row instead
-          (Seams 2 and 3).
+          (Seams 2 and 3), but for a loop that goes on after a compaction.
         - **Tool-channel advisories** (``denial`` / ``skill_hint``) and any-channel nudges
           (``watch_triggered`` / ``background_shell_exit``) — drained on the last result.
           ``meta`` carries the producer's optional fields (e.g. ``watch_triggered``'s
@@ -19380,6 +19412,7 @@ class ChatSession:
         Empty when no advisories apply (common case).  Guard findings
         attach per-result; queued messages and metacognitive nudges drain
         on the last result only — no duplication across N tool results.
+        :meth:`_go_on_after_compaction` has no result and takes only those.
         """
         specs: list[tuple[str, str, dict[str, Any]]] = []
         is_last_in_batch = result_index == result_count
@@ -19431,7 +19464,8 @@ class ChatSession:
                     # user's RAW words + priority so the FE renders a clean
                     # "queued message" bubble (the operator reads the
                     # message, not the model-directed preamble) with priority
-                    # emphasis.  Both derive from ``(text, priority)``.
+                    # emphasis, and a compaction can quote them.  Both derive
+                    # from ``(text, priority)``.
                     # The participant's words are text from outside in a
                     # system turn, which the wire passes leave as written:
                     # cleaned here, while the card shows them as written.

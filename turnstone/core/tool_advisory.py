@@ -225,6 +225,7 @@ SYSTEM_TURN_SOURCES: Final = frozenset(
         "denial",
         "completion",
         "compaction_pending",
+        "compaction_resume",
         "idle_children",
         "idle_tasks",
         "watch_triggered",
@@ -255,8 +256,9 @@ def make_system_turn(source: str, content: str, **meta: Any) -> dict[str, Any]:
     ``/history`` projection hand the frontend so it can rebuild per-kind rendering
     (the ``watch_triggered`` card).  Being a ``_``-prefixed key, ``_source_meta``
     is stripped before the LLM wire by ``sanitize_messages`` (and the Anthropic
-    native mid-conversation path copies only ``role`` + ``content``), so the
-    structured fields never reach the model.
+    native mid-conversation path copies only ``role`` + ``content``), so no
+    request holds the structured fields.  Only a compaction reads one for the
+    model: its summary quotes a ``user_interjection``'s ``message``.
 
     ``content`` is stored and — on the native mid-conversation-system path
     (any row with supports_mid_conversation_system) — sent verbatim, so

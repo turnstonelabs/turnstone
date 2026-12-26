@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import make_result, make_session
+from tests._session_helpers import make_result, make_session, resume_notes
 from turnstone.core.compaction import (
     CompactionIrreducibleError,
     CompactionPolicy,
@@ -192,7 +192,8 @@ class TestMidturnCompactionPolicy:
             session._maybe_compact_midturn(my_generation=7)
         # my_generation threads through so the compaction swap stays generation-guarded.
         compact.assert_called_once_with("mid-turn", my_generation=7)
-        advise.assert_not_called()
+        # No second advisory: the one note is what the loop goes on from.
+        assert [call.args[0] for call in advise.call_args_list] == ["compaction_resume"]
 
     def test_hard_ceiling_compacts_without_advisory(self, session):
         """Over the hard ceiling → no turn to spare, compact even if never
@@ -206,7 +207,7 @@ class TestMidturnCompactionPolicy:
         ):
             session._maybe_compact_midturn(my_generation=7)
         compact.assert_called_once_with("mid-turn", my_generation=7)
-        advise.assert_not_called()
+        assert [call.args[0] for call in advise.call_args_list] == ["compaction_resume"]
 
     def test_cancel_before_midturn_advisory_refuses_publication(self, session):
         """A Stop after the tool fold must not append a stale compaction nudge."""
@@ -312,8 +313,8 @@ class TestEndOfTurnAutoResume:
     resumes after compaction; a natural finish goes idle."""
 
     def test_advised_stop_resumes_after_compaction(self, session):
-        """Latch True at the stop → after compaction a user turn re-prompts the
-        model to continue (the loop does not break to idle)."""
+        """Latch True at the stop → after compaction the loop goes on from an
+        operator note (it does not break to idle)."""
         session.messages = turns_from_dicts([{"role": "user", "content": "task"}])
         session._msg_tokens = [1]
         session._title_generated = True
@@ -337,17 +338,13 @@ class TestEndOfTurnAutoResume:
             patch.object(session, "_emit_state"),
             patch.object(session, "_estimated_prompt_tokens", return_value=9_999),
             patch.object(session, "_do_auto_compact"),
-            patch.object(session, "_append_user_turn") as resume,
+            patch.object(session, "_append_user_turn"),
+            patch.object(session, "_append_system_turn") as resume,
             patch("turnstone.core.session.save_message"),
         ):
             session.send("go")
 
-        # send() also appends the user input ("go") via _append_user_turn, so
-        # filter for the resume turn specifically (tagged source=compaction_resume).
-        resume_calls = [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
-        assert len(resume_calls) == 1
+        assert len(resume_notes(resume)) == 1
 
     def test_natural_finish_idles_without_resume(self, session):
         """Latch False at the stop (task genuinely done) → compact, then idle;
@@ -369,16 +366,14 @@ class TestEndOfTurnAutoResume:
             # double-counting the mocked compactor.
             patch.object(session, "_estimated_prompt_tokens", return_value=8_500),
             patch.object(session, "_do_auto_compact") as compact,
-            patch.object(session, "_append_user_turn") as resume,
+            patch.object(session, "_append_user_turn"),
+            patch.object(session, "_append_system_turn") as resume,
             patch("turnstone.core.session.save_message"),
         ):
             session.send("go")
 
         compact.assert_called_once()
-        # No resume turn (only the user input "go" was appended).
-        assert not [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
+        assert not resume_notes(resume)
         assert any(call.args == ("idle",) for call in emit_state.call_args_list)
 
     def test_no_resume_when_compaction_bails(self, session):
@@ -405,25 +400,24 @@ class TestEndOfTurnAutoResume:
             patch.object(session, "_emit_state"),
             patch.object(session, "_estimated_prompt_tokens", return_value=9_999),
             patch.object(session, "_do_auto_compact", return_value=False),  # bailed
-            patch.object(session, "_append_user_turn") as resume,
+            patch.object(session, "_append_user_turn"),
+            patch.object(session, "_append_system_turn") as resume,
             patch("turnstone.core.session.save_message"),
         ):
             session.send("go")
 
-        assert not [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
+        assert not resume_notes(resume)
 
     @pytest.mark.parametrize("terminal", ["successor", "stop"])
-    def test_terminal_after_compaction_refuses_resume_turn_and_save(self, session, terminal):
-        """A completed compaction does not authorize a stale synthetic turn.
+    def test_terminal_after_compaction_refuses_resume_note_and_save(self, session, terminal):
+        """A completed compaction does not authorize a stale go-on note.
 
         The terminal edge lands as ``_do_auto_compact`` returns — after the
-        successful end-of-turn compaction, before the raw
-        ``compaction_resume`` publication.  A force successor and Stop must
-        both refuse the in-memory append and its matching persistence write;
-        otherwise the abandoned frame can inject a user turn into the next
-        generation (or resurrect work the operator stopped).
+        successful end-of-turn compaction, before the ``compaction_resume``
+        publication.  A force successor and Stop must both refuse the in-memory
+        append and its matching persistence write; otherwise the abandoned frame
+        can inject a note into the next generation (or resurrect work the
+        operator stopped).
         """
         session.messages = turns_from_dicts([{"role": "user", "content": "task"}])
         session._msg_tokens = [1]
@@ -440,7 +434,7 @@ class TestEndOfTurnAutoResume:
                 session.cancel()
             return True
 
-        append_user_turn = session._append_user_turn
+        append_system_turn = session._append_system_turn
         with (
             patch.object(session, "_stream_response", side_effect=stream) as stream_response,
             patch.object(session, "_full_messages", return_value=[]),
@@ -451,7 +445,7 @@ class TestEndOfTurnAutoResume:
             # cooperative one whose resume tail this test targets.
             patch.object(session, "_estimated_prompt_tokens", return_value=8_500),
             patch.object(session, "_do_auto_compact", side_effect=compact_then_terminal) as compact,
-            patch.object(session, "_append_user_turn", wraps=append_user_turn) as append,
+            patch.object(session, "_append_system_turn", wraps=append_system_turn) as append,
             patch("turnstone.core.session.save_message") as save,
         ):
             session.send("go")
@@ -459,11 +453,7 @@ class TestEndOfTurnAutoResume:
         stream_response.assert_called_once()
         compact.assert_called_once()
         assert compact.call_args.kwargs["carry_spill"] is True
-        assert not [
-            call
-            for call in append.call_args_list
-            if call.kwargs.get("source") == "compaction_resume"
-        ]
+        assert not resume_notes(append)
         assert not [
             call for call in save.call_args_list if call.kwargs.get("source") == "compaction_resume"
         ]
@@ -471,8 +461,8 @@ class TestEndOfTurnAutoResume:
     def test_resume_preserves_alternation(self, session):
         """The auto-resume must not produce two consecutive user turns — some
         providers require strict user/assistant alternation.  Compaction leaves
-        a trailing assistant (summary) turn, and the resume user turn follows
-        it.  Drives the real compaction + resume end to end."""
+        a trailing assistant (summary) turn, and the resume note, a user turn on
+        the wire, follows it.  Drives the real compaction + resume end to end."""
         session.messages = turns_from_dicts(
             [
                 {"role": "user", "content": "do the task"},
@@ -513,12 +503,9 @@ class TestEndOfTurnAutoResume:
         ):
             session.send("go")
 
-        roles = [m["role"] for m in dicts_from_turns(session.messages)]
-        assert not any(roles[i] == roles[i + 1] == "user" for i in range(len(roles) - 1)), (
-            f"consecutive user turns: {roles}"
-        )
+        wire = session._prepare_wire_messages(dicts_from_turns(session.messages))
         # The resume genuinely happened: a user turn sits after the summary.
-        assert "assistant" in roles and roles[-1] != "user"
+        assert [m["role"] for m in wire] == ["user", "assistant", "user", "assistant"]
 
 
 class TestCompactBeforeTruncate:

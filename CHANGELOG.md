@@ -92,6 +92,28 @@ retired. See [the release process](docs/releasing.md).
     it was made with, so a change of that limit reads each attachment again
     on the next request.
 
+- **A turn goes on after a compaction that replaced the whole conversation.**
+  When a batch of tool results filled the context, or a request overflowed it,
+  the next request ended on the summary. That is an assistant turn, and newer
+  Claude models refuse such a request, so the turn failed. An operator note now
+  follows the summary and says what happened. The transcript shows it.
+- **The go-ahead after a compaction no longer speaks for the user.** When the
+  model had paused for a compaction, a user message told it to "keep going
+  without waiting for further instructions", and some models then did what the
+  user had asked to approve first. That message is the same operator note now.
+  The intent judge reads the summary with the user's request instead of it,
+  which makes its prompts longer by the summary until the user's next turn.
+  `/retry` no longer sends it as the user's: right after a compaction there is
+  nothing to retry.
+- **A compaction passes on what the user sent while the agent was working.** The
+  summary quoted only their last message, without what they sent after it while
+  tools ran, a "stop" for example. The quote has both now. And where the agent
+  goes on by itself, a message sent while the summary was being written goes
+  along at once. It reached the model only after its next step. Like one sent
+  while tools run, it can't be retried or taken back.
+- **`recall` and `/history` searches leave out the operator notes before and
+  after a compaction.** They say the same words every time.
+
 ## [2026-12-25]
 
 ### Fixed
