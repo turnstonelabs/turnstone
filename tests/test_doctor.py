@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import socket
 import sys
@@ -900,7 +901,9 @@ class TestResolveDoctorBrain:
         assert verdict.ok is False
         assert "boom" in verdict.detail
 
-    def _patch_resolution(self, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    def _patch_resolution(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, max_tokens: int | None = None
+    ) -> None:
         from turnstone.core.model_registry import ModelConfig
 
         cfg = ModelConfig(
@@ -910,9 +913,18 @@ class TestResolveDoctorBrain:
             model="test-model",
             context_window=8192,
             provider=provider,
+            max_tokens=max_tokens,
         )
+        from turnstone.core.providers import create_provider
+
         registry = MagicMock()
-        registry.resolve.return_value = (MagicMock(), "test-model", cfg, 0)
+        registry.resolve_binding.return_value = (
+            MagicMock(),
+            "test-model",
+            cfg,
+            create_provider(provider),
+            0,
+        )
         monkeypatch.setattr(
             "turnstone.core.config_store.ConfigStore",
             lambda **kw: MagicMock(get=lambda *a, **k: ""),
@@ -928,6 +940,38 @@ class TestResolveDoctorBrain:
         assert brain is not None
         assert brain.model == "test-model"
         assert verdict.ok is True
+
+    @pytest.mark.parametrize(("alias_limit", "expected"), [(None, 12_345), (9_000, 9_000)])
+    def test_the_brains_reply_limit_is_the_models_own(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        alias_limit: int | None,
+        expected: int,
+    ) -> None:
+        """The alias's ``max_tokens``, else the ``model.max_tokens`` setting, as for every call
+        that the framework makes."""
+        self._patch_resolution(monkeypatch, "anthropic", alias_limit)
+        monkeypatch.setattr(
+            "turnstone.core.config_store.ConfigStore",
+            lambda **kw: MagicMock(get=lambda key, *a: 12_345 if key == "model.max_tokens" else ""),
+        )
+        checked: list[int | None] = []
+        monkeypatch.setattr(
+            "turnstone.doctor._validate_connection",
+            lambda llm: (checked.append(llm.max_tokens), (True, ""))[1],
+        )
+        brain, _ = resolve_doctor_brain(_make_profile(tmp_path), MagicMock(), "")
+        assert brain is not None and brain.max_tokens == expected and checked == [expected]
+
+    def test_a_brain_of_the_other_family_carries_no_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the Anthropic API takes the field: the other path sends none, so none is kept."""
+        self._patch_resolution(monkeypatch, "openai-compatible", 9_000)
+        monkeypatch.setattr("turnstone.doctor._validate_connection", lambda llm: (True, ""))
+        brain, _ = resolve_doctor_brain(_make_profile(tmp_path), MagicMock(), "")
+        assert brain is not None and brain.max_tokens is None
 
     def test_google_provider_falls_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1662,6 +1706,11 @@ class TestDoctorLLMOpenAI:
             llm.complete([{"role": "user", "content": "x"}], [])
 
 
+def _streams(client: MagicMock, resp: MagicMock) -> None:
+    """Make a stubbed Anthropic client answer its streamed call with *resp*."""
+    client.messages.stream.return_value.__enter__.return_value.get_final_message.return_value = resp
+
+
 class TestDoctorLLMAnthropic:
     def _make(self) -> _DoctorLLM:
         return _DoctorLLM("anthropic", MagicMock(), "claude-sonnet-4-6")
@@ -1671,18 +1720,186 @@ class TestDoctorLLMAnthropic:
         resp = MagicMock()
         resp.content = [MagicMock(type="text", text="ok")]
         resp.stop_reason = "end_turn"
-        llm.client.messages.create.return_value = resp
+        _streams(llm.client, resp)
         llm.complete([{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], [])
-        kwargs = llm.client.messages.create.call_args[1]
+        kwargs = llm.client.messages.stream.call_args[1]
         assert kwargs["system"] == "sys"
         assert all(m["role"] != "system" for m in kwargs["messages"])
+
+    def test_the_reply_limit_is_the_one_it_was_given(self) -> None:
+        """This API requires the field.  The doctor has no figure of its own, which would cut a
+        thinking model off: the caller resolves the model's own limit."""
+        llm = _DoctorLLM("anthropic", MagicMock(), "claude-sonnet-4-6", 9_000)
+        resp = MagicMock(stop_reason="end_turn")
+        resp.content = [MagicMock(type="text", text="ok")]
+        _streams(llm.client, resp)
+        llm.complete([{"role": "user", "content": "hi"}], [])
+        assert llm.client.messages.stream.call_args[1]["max_tokens"] == 9_000
+
+    def test_the_connection_check_carries_the_models_own_limit(self) -> None:
+        """A server that refuses the limit must fail the check, not every diagnosis call after
+        it."""
+        from turnstone.doctor import _validate_connection
+
+        llm = _DoctorLLM("anthropic", MagicMock(), "claude-sonnet-4-6", 9_000)
+        bounded = llm.client.with_options.return_value
+        resp = MagicMock(stop_reason="end_turn")
+        resp.content = [MagicMock(type="text", text="ok")]
+        _streams(bounded, resp)
+        assert _validate_connection(llm) == (True, "")
+        assert bounded.messages.stream.call_args[1]["max_tokens"] == 9_000
+        bounded.messages.stream.side_effect = RuntimeError("400: max_tokens 9000 > 8192")
+        assert _validate_connection(llm) == (False, "400: max_tokens 9000 > 8192")
+        # The other family sends no limit, in the check as in a diagnosis.
+        other = _DoctorLLM("openai", MagicMock(), "m")
+        other.client.with_options.return_value.chat.completions.create.return_value = None
+        _validate_connection(other)
+        sent = other.client.with_options.return_value.chat.completions.create.call_args[1]
+        assert "max_tokens" not in sent and "max_completion_tokens" not in sent
+
+    def test_a_reply_that_ends_early_is_no_reply(self) -> None:
+        """A proxy can end the event stream cleanly in the middle of a reply.  The streaming
+        client then hands back what it had, with no stop reason: a tool call with half of its
+        arguments must not be run."""
+        llm = self._make()
+        cut = MagicMock(stop_reason=None)
+        cut.content = [MagicMock(type="tool_use", id="t", input={}, name="read_file")]
+        _streams(llm.client, cut)
+        with pytest.raises(RuntimeError, match="ended before it was complete"):
+            llm.complete([{"role": "user", "content": "hi"}], [])
+
+    def test_the_connection_check_has_ten_seconds_in_all(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A streamed reply restarts the client's read timeout with every event, so a slow or
+        hung backend that keeps sending would pass for reachable."""
+        import time
+
+        from turnstone import doctor
+        from turnstone.doctor import _validate_connection
+
+        monkeypatch.setattr(doctor, "_CHECK_SECONDS", 0.05)
+        llm = _DoctorLLM("anthropic", MagicMock(), "claude-sonnet-4-6", 9_000)
+        bounded = llm.client.with_options.return_value
+        resp = MagicMock(stop_reason="end_turn")
+        resp.content = [MagicMock(type="text", text="ok")]
+        stream = bounded.messages.stream.return_value.__enter__.return_value
+        stream.get_final_message.side_effect = lambda: time.sleep(0.2) or resp
+        ok, why = _validate_connection(llm)
+        assert not ok and why
+        assert llm.client.with_options.call_args.kwargs == {"timeout": 0.05, "max_retries": 0}
+
+    @pytest.mark.parametrize(
+        ("content_type", "body"),
+        [
+            ("text/html", b"<html>Sign in</html>"),
+            ("application/json", b'{"error": "no"}'),
+            ("text/event-stream", b""),
+        ],
+        ids=["a web page", "an error object", "an empty stream"],
+    )
+    def test_a_reply_that_is_no_model_reply_fails_the_connection_check(
+        self, content_type: str, body: bytes
+    ) -> None:
+        """A gateway's login page answers 200 too.  The real client, with only its transport
+        replaced: the check must fail, and say something."""
+        import httpx2
+
+        from turnstone.core.providers import create_client
+        from turnstone.doctor import _validate_connection
+
+        def answer(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(200, headers={"content-type": content_type}, content=body)
+
+        client = create_client("anthropic", base_url="", api_key="sk-test-not-a-key")
+        client._client._transport = httpx2.MockTransport(answer)
+        for mount in list(client._client._mounts):
+            client._client._mounts[mount] = httpx2.MockTransport(answer)
+        client.with_options = lambda **_: client  # type: ignore[method-assign]
+        ok, why = _validate_connection(_DoctorLLM("anthropic", client, "claude-sonnet-4-6", 9_000))
+        assert not ok and why
+
+    @pytest.mark.parametrize(("ceiling", "expected"), [(128_000, 32_768), (8_000, 8_000)])
+    def test_without_an_alias_it_is_the_settings_default(
+        self, monkeypatch: pytest.MonkeyPatch, ceiling: int, expected: int
+    ) -> None:
+        """Interactive selection has no alias and no settings store: the rule of every framework
+        call then gives the setting's default, and the model's maximum output bounds it."""
+        from turnstone.core.providers import create_provider
+        from turnstone.core.providers._protocol import ModelCapabilities
+
+        monkeypatch.setattr(
+            create_provider("anthropic"),
+            "get_capabilities",
+            lambda model: ModelCapabilities(max_output_tokens=ceiling),
+        )
+        assert _DoctorLLM("anthropic", MagicMock(), "some-model").max_tokens == expected
+        assert _DoctorLLM("openai", MagicMock(), "some-model").max_tokens is None  # no field sent
+
+    @pytest.mark.parametrize("limit", [9_000, 32_768, 128_000])
+    def test_a_real_client_sends_a_large_limit(self, limit: int) -> None:
+        """The client refuses a request that doesn't stream when its limit allows a reply of
+        more than ten minutes, before anything is sent.  A stubbed client can't show that, so
+        this one is real and only its transport is replaced."""
+        import httpx2
+
+        from turnstone.core.providers import create_client
+
+        events = [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 1},
+            },
+            {"type": "message_stop"},
+        ]
+        stream = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        sent: list[dict[str, Any]] = []
+
+        def answer(request: httpx2.Request) -> httpx2.Response:
+            sent.append(json.loads(request.content))
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, content=stream.encode()
+            )
+
+        client = create_client("anthropic", base_url="", api_key="sk-test-not-a-key")
+        client._client._transport = httpx2.MockTransport(answer)
+        for mount in list(client._client._mounts):
+            client._client._mounts[mount] = httpx2.MockTransport(answer)
+        llm = _DoctorLLM("anthropic", client, "claude-sonnet-4-6", limit)
+        assert llm.complete([{"role": "user", "content": "hi"}], []) == ("ok", None, "end_turn")
+        assert [(body["max_tokens"], body["stream"]) for body in sent] == [(limit, True)]
 
     def test_tool_result_converted(self) -> None:
         llm = self._make()
         resp = MagicMock()
         resp.content = [MagicMock(type="text", text="done")]
         resp.stop_reason = "end_turn"
-        llm.client.messages.create.return_value = resp
+        _streams(llm.client, resp)
         messages = [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "hi"},
@@ -1700,7 +1917,7 @@ class TestDoctorLLMAnthropic:
             {"role": "tool", "tool_call_id": "tc1", "content": "Docker: installed"},
         ]
         llm.complete(messages, TOOLS)
-        api_messages = llm.client.messages.create.call_args[1]["messages"]
+        api_messages = llm.client.messages.stream.call_args[1]["messages"]
         found = any(
             isinstance(m.get("content"), list)
             and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in m["content"])
@@ -1713,11 +1930,11 @@ class TestDoctorLLMAnthropic:
         resp = MagicMock()
         resp.content = [MagicMock(type="text", text="ok")]
         resp.stop_reason = "end_turn"
-        llm.client.messages.create.return_value = resp
+        _streams(llm.client, resp)
         llm.complete(
             [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}], TOOLS[:1]
         )
-        api_tools = llm.client.messages.create.call_args[1]["tools"]
+        api_tools = llm.client.messages.stream.call_args[1]["tools"]
         assert api_tools[0]["name"] == "read_file" and "input_schema" in api_tools[0]
 
 

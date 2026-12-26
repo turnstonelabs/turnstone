@@ -4284,14 +4284,14 @@ class TestTitleRetry:
         """A reasoning model's answer can arrive wrapped in an unparsed
         ``<think>`` span (lanes that don't split it into reasoning_content)
         plus markdown / quotes. There is no portable switch to disable thinking,
-        so the title pass gives reasoning room (raised max_tokens), relies on
+        so the title pass gives reasoning the model's own reply limit, relies on
         the drain seam's segregation (``split_inline_reasoning`` — this lane
         holds no strip of its own), and peels wrapping decoration — keeping
         INTERNAL punctuation (the hyphen survives)."""
         from turnstone.core.providers._protocol import ModelCapabilities
-        from turnstone.core.session import _TITLE_MAX_TOKENS
 
         session = _make_session()
+        session.max_tokens = 12_345
         storage = _bind_mock_storage(session)
         session._title_generated = True
         session.messages = turns_from_dicts([{"role": "user", "content": "hi"}])
@@ -4317,7 +4317,8 @@ class TestTitleRetry:
         # the think pass swallows whole (the empty-content regression); and the
         # title call forces no temperature — it defers to the session value.
         _, kw = provider.create_streaming.call_args
-        assert kw["max_tokens"] == _TITLE_MAX_TOKENS
+        # The reply limit that a main turn has on this lane, not a figure of the code's.
+        assert kw["max_tokens"] == 12_345
         assert kw["temperature"] == session.temperature
 
     def test_title_skipped_when_reasoning_consumes_whole_budget(self, tmp_db):
@@ -11373,7 +11374,7 @@ class TestMetacognitiveBuffers:
         # Meta carries the priority AND the user's raw words, so the FE renders
         # a clean "queued message" bubble while ``content`` keeps the framed,
         # model-facing wording.
-        assert meta == {"priority": "notice", "message": "hows it going?"}
+        assert meta == {"priority": "notice", "message": "hows it going?", "in_order": True}
         # Framed as the user's words (known #2 — keeps user, not operator,
         # authority, especially on the native path), not the raw text.
         assert content.endswith("User message: hows it going?")
@@ -11410,6 +11411,7 @@ class TestMetacognitiveBuffers:
         assert meta == {
             "priority": "notice",
             "message": "still working?",
+            "in_order": True,
             "sender": "alice",
             "client_send_id": "shared-token",
         }
@@ -12060,27 +12062,27 @@ class TestMetacognitiveBuffers:
         # Queue cleared.
         assert session._queued_messages == {}
 
-    def test_flush_queued_messages_with_prefix_only(self, tmp_db):
-        """Empty queue + non-empty prefix produces one user row
-        carrying the prefix verbatim.  Returns True so the caller
+    def test_flush_queued_messages_with_comment_only(self, tmp_db):
+        """Empty queue + non-empty comment produces one user row
+        carrying the comment verbatim.  Returns True so the caller
         knows a turn was appended."""
         session = _make_session()
         pre_count = len(session.messages)
-        appended = session._flush_queued_messages(prefix="hello")
+        appended = session._flush_queued_messages(comment="hello")
         assert appended is True
         assert len(session.messages) == pre_count + 1
         last = turn_to_dict(session.messages[-1])
         assert last["role"] == "user"
         assert last["content"] == "hello"
 
-    def test_flush_queued_messages_with_prefix_and_items(self, tmp_db):
-        """Both prefix and queued items produce ONE user row joining
-        prefix + items with the canonical ``\\n\\n`` separator.  Queue
+    def test_flush_queued_messages_with_comment_and_items(self, tmp_db):
+        """Both comment and queued items produce ONE user row joining
+        comment + items with the canonical ``\\n\\n`` separator.  Queue
         is cleared on drain so a re-entry doesn't double-deliver."""
         session = _make_session()
         session.queue_message("a", queue_msg_id="q-a")
         session.queue_message("b", queue_msg_id="q-b")
-        appended = session._flush_queued_messages(prefix="approve")
+        appended = session._flush_queued_messages(comment="approve")
         assert appended is True
         last = turn_to_dict(session.messages[-1])
         assert last["role"] == "user"

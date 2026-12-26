@@ -36,6 +36,7 @@ from turnstone.core.model_turn import (
     require_lane_capabilities,
     resolve_lane,
     resolve_model_binding,
+    resolve_output_budget,
     same_model_lane_binding,
 )
 from turnstone.core.storage._utils import COMPACTION_SOURCE
@@ -2126,6 +2127,12 @@ class IntentJudge:
                 # many modern models misbehave below 1.0, so the model's own
                 # configuration beats a hard determinism pin.
                 turn_tools = None if is_last_turn else tools
+                # The cap counts the judge's reasoning as well as its verdict, so it is the
+                # judge model's own setting: a fixed 2,048 cut thinking models off before
+                # they gave one.  It is deliberately not fitted to the window: the alias's
+                # ``max_tokens`` is the lever for a server that refuses it.
+                state = self._binding_state
+                reply_limit = resolve_output_budget(state.binding, state.config_store)
 
                 # Bound defaults: the call runs synchronously within this
                 # iteration; the bindings make the per-turn capture explicit
@@ -2134,12 +2141,13 @@ class IntentJudge:
                     ref: StreamAbortRef,
                     _tools: list[dict[str, Any]] | None = turn_tools,
                     _capture: Callable[[UsageInfo | None], None] = handoff.capture,
+                    reply_limit: int = reply_limit,
                 ) -> ModelTurnResult:
                     return model_turn(
                         lane,
                         judge_turns,
                         tools=_tools,
-                        max_tokens=2048,
+                        max_tokens=reply_limit,
                         product_recovery=True,
                         on_completed=_capture,
                         cancel_ref=ref,
@@ -2166,7 +2174,8 @@ class IntentJudge:
             except BackendAuthUnavailableError:
                 raise
             except Exception as e:
-                log.info("judge.turn.failed", turn=turn + 1, error=str(e))
+                # A warning: a server that refuses the request refuses every one.
+                log.warning("judge.turn.failed", turn=turn + 1, error=str(e))
                 return None
             finally:
                 # Off the measured window: whatever the worker captured before

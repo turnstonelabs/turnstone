@@ -1701,7 +1701,7 @@ def main() -> None:
         "--max-tokens",
         type=int,
         default=32768,
-        help="Max completion tokens (default: 32768)",
+        help="Max completion tokens, also for the judges on the --model model (default: 32768)",
     )
     parser.add_argument(
         "--tool-timeout",
@@ -1957,6 +1957,7 @@ def main() -> None:
             model=model,
             context_window=context_window,
             provider=provider_name,
+            max_tokens=args.max_tokens,
         )
     except ValueError as exc:  # a configuration problem, reported like the [secrets] check
         print(f"turnstone: {exc}", file=sys.stderr)
