@@ -265,6 +265,19 @@ def _build_registry() -> dict[str, SettingDef]:
             "a task. Prevents runaway agents from consuming excessive tokens.",
         ),
         SettingDef(
+            "tools.main_max_turns",
+            "int",
+            -1,
+            "Max tool turns for the main workstream (-1 = unlimited, or 1..200)",
+            "tools",
+            min_value=-1,
+            max_value=200,
+            strict_int=True,
+            help="Stops the main workstream before another model turn after this many "
+            "completed tool batches. Prevents runaway tool loops without limiting "
+            "ordinary single-response turns.",
+        ),
+        SettingDef(
             "tools.skip_permissions",
             "bool",
             False,
@@ -1069,6 +1082,15 @@ def validate_key(key: str) -> SettingDef:
     return defn
 
 
+def validate_main_max_turns(value: Any) -> int:
+    """Validate the main-workstream tool-batch cap: unlimited (-1) or 1..200."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("tools.main_max_turns must be an integer")
+    if value == -1 or 1 <= value <= 200:
+        return value
+    raise ValueError("tools.main_max_turns must be -1 (unlimited) or between 1 and 200")
+
+
 def validate_value(key: str, raw_value: Any, *, clamp_range: bool = False) -> Any:
     """Coerce and validate *raw_value* against the setting definition.
 
@@ -1115,6 +1137,13 @@ def validate_value(key: str, raw_value: Any, *, clamp_range: bool = False) -> An
             typed = "" if raw_value is None else str(raw_value)
     except (ValueError, TypeError) as exc:
         raise ValueError(f"Cannot convert {raw_value!r} to {defn.type} for {key}") from exc
+
+    # The main cap has a sentinel lower bound, not a continuous range: never
+    # clamp an invalid value below -1 into unlimited.
+    if key == "tools.main_max_turns":
+        if clamp_range and type(typed) is int and typed > 200:
+            typed = 200
+        return validate_main_max_turns(typed)
 
     # Range validation
     if typed is not None and isinstance(typed, (int, float)):
