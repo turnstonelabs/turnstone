@@ -2133,6 +2133,15 @@ _SEARCH_TIER2_SAMPLE_LADDER: tuple[int, ...] = (5, 3, 1)
 # "(plus N more files with M matches between them)" tail line, so we don't
 # blow the budget when the count list itself is enormous.
 _SEARCH_TIER3_TAIL_RESERVE: int = 80
+# ripgrep's line about a file it treats as binary because of a NUL byte:
+# ``path: binary file matches (...)`` for a file named on the command line,
+# ``path: WARNING: stopped searching binary file after match (...)`` for one
+# found while walking a directory. Neither has a line number.
+_SEARCH_BINARY_NOTICE_RE: re.Pattern[str] = re.compile(
+    r".+: (?:binary file matches|WARNING: stopped searching binary file after match)(?: \(.*\))?"
+)
+# Share of the output budget those lines may take next to match records.
+_SEARCH_NOTICE_BUDGET_DIVISOR: int = 4
 # Stderr-drain knobs for ``_search_capture``: bound the captured stderr so
 # a hostile child can't grow the buffer indefinitely, and drain in
 # moderate-sized chunks so the OS pipe buffer doesn't deadlock the child.
@@ -2206,16 +2215,21 @@ def _build_search_args(pattern: str, path: str, backend: str) -> list[str]:
         # and ripgrep would execute COMMAND as a per-file preprocessor.
         args.extend(["-e", pattern, "--", path])
         return args
-    # grep fallback
-    args = ["grep", "-rn", "-I", "-E", "-m", "100", "--color=never"]
+    # grep fallback. ``-H`` as above: ``grep -r`` leaves the filename off when
+    # the path is a single file.
+    args = ["grep", "-rn", "-H", "-I", "-E", "-m", "100", "--color=never"]
     for d in _SEARCH_EXCLUDE_DIRS:
         args.append(f"--exclude-dir={d}")
     args.extend(["--", pattern, path])
     return args
 
 
-def _parse_search_records(stdout: bytes) -> list[tuple[str, str, str]]:
-    """Parse ``path:lineno:content`` records from search backend stdout.
+def _parse_search_output(stdout: bytes) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Parse search backend stdout into match records and binary-file notices.
+
+    Records are ``path:lineno:content`` lines. A line that is not a record
+    but matches ``_SEARCH_BINARY_NOTICE_RE`` is returned as a notice, as
+    ripgrep printed it.
 
     Drops malformed lines (need ≥2 colons, numeric line-number, non-empty
     path). Decodes bytes leniently for display. Lines that exceed the
@@ -2231,17 +2245,35 @@ def _parse_search_records(stdout: bytes) -> list[tuple[str, str, str]]:
     # showing up in profiles.
     text = stdout.decode("utf-8", errors="replace")
     records: list[tuple[str, str, str]] = []
+    notices: list[str] = []
     for line in text.splitlines():
         path, sep1, rest = line.partition(":")
         if not sep1 or not path:
             continue
         lineno, sep2, content = rest.partition(":")
         if not sep2 or not lineno.isdigit():
+            if _SEARCH_BINARY_NOTICE_RE.fullmatch(line):
+                notices.append(line)
             continue
         if len(content) > cap + margin:
             content = content[:cap] + _SEARCH_TRUNCATION_SUFFIX
         records.append((path, lineno, content))
-    return records
+    return records, notices
+
+
+def _format_search_notices(notices: list[str], budget: int) -> str:
+    """Join binary-file notices, counting the ones that don't fit ``budget``."""
+    if sum(len(n) + 1 for n in notices) <= budget:
+        return "\n".join(notices)
+    kept: list[str] = []
+    used = 0
+    for notice in notices:
+        if used + len(notice) + 1 > budget - _SEARCH_TIER3_TAIL_RESERVE:
+            break
+        kept.append(notice)
+        used += len(notice) + 1
+    kept.append(f"(plus {len(notices) - len(kept)} more files with binary content)")
+    return "\n".join(kept)
 
 
 def _format_search_results(
@@ -26804,8 +26836,23 @@ class ChatSession:
                 self._report_tool_result(call_id, "search", msg, is_error=True)
                 return call_id, msg
 
-            records = _parse_search_records(stdout)
+            records, notices = _parse_search_output(stdout)
             original_len = len(stdout)
+            # The ladder is sized to the fold's cap (``_formatter_budget``)
+            # so it degrades to a tier the fold admits whole instead of the
+            # fold head/tail-clipping middle files the formatter kept on
+            # purpose.
+            budget = self._formatter_budget(_SEARCH_OUTPUT_BUDGET)
+
+            if not records and notices:
+                capped_note = (
+                    "\n\n(raw output exceeded byte cap; results may be incomplete)"
+                    if capped
+                    else ""
+                )
+                output = _format_search_notices(notices, budget - len(capped_note)) + capped_note
+                self._report_tool_result(call_id, "search", f"{len(notices)} binary file matches")
+                return call_id, output
 
             if not records:
                 if capped:
@@ -26821,18 +26868,18 @@ class ChatSession:
                     )
                     self._report_tool_result(call_id, "search", "byte cap hit", is_error=True)
                     return call_id, msg
-                # rc 0 with no parseable records means matches were found
+                # rc 0 with nothing parseable means matches were found
                 # but every line was malformed.
                 self._report_tool_result(call_id, "search", "all matches malformed", is_error=True)
                 return call_id, _SEARCH_ALL_TRUNCATED_MSG
 
-            # The ladder is sized to the fold's cap (``_formatter_budget``)
-            # so it degrades to a tier the fold admits whole instead of the
-            # fold head/tail-clipping middle files the formatter kept on
-            # purpose.
-            output = _format_search_results(
-                records, capped, budget=self._formatter_budget(_SEARCH_OUTPUT_BUDGET)
-            )
+            notice_text = ""
+            if notices:
+                notice_text = "\n\n" + _format_search_notices(
+                    notices, budget // _SEARCH_NOTICE_BUDGET_DIVISOR
+                )
+            output = _format_search_results(records, capped, budget=budget - len(notice_text))
+            output += notice_text
 
             match_count = len(records)
             desc = f"{match_count} matches"
