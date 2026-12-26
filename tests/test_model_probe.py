@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 
 from turnstone.core.model_registry import probe_model_endpoint
@@ -190,6 +192,29 @@ class TestProbeModelEndpoint:
         result = probe_model_endpoint("openai", "http://bad:1234/v1", "key")
         assert result["reachable"] is False
         assert "Connection refused" in (result["error"] or "")
+
+    @pytest.mark.parametrize("provider", ["openai-compatible", "anthropic-compatible"])
+    def test_certificate_failure_through_sdk(self, provider: str) -> None:
+        # The SDK chains its connection error to the transport's. The certificate
+        # error can be further down, in the transport's implicit context.
+        cert = ssl.SSLCertVerificationError()
+        cert.verify_message = "self-signed certificate in certificate chain"
+        transport = httpx2.ConnectError("private transport details")
+        transport.__context__ = cert
+        with patch("httpx2.HTTPTransport.handle_request", side_effect=transport):
+            result = probe_model_endpoint(provider, "https://model.example/v1", "key")
+
+        assert result["reachable"] is False
+        assert "TLS certificate verification failed" in result["error"]
+        assert cert.verify_message in result["error"]
+        assert "private transport details" not in result["error"]
+
+    @patch("turnstone.core.providers.create_client")
+    def test_certificate_failure_without_verify_message(self, mock_cc: MagicMock) -> None:
+        mock_cc.side_effect = ssl.SSLCertVerificationError()
+        result = probe_model_endpoint("openai-compatible", "https://model.example/v1", "key")
+        assert result["reachable"] is False
+        assert "TLS certificate verification failed" in result["error"]
 
     @patch("turnstone.core.providers.create_client")
     def test_empty_model_list(self, mock_cc: MagicMock) -> None:
