@@ -20,6 +20,7 @@ import pytest
 
 from tests._session_helpers import NullUI, replace_session_lane, scripted_session
 from tests.test_turn_clock import _preparer
+from turnstone.core.compaction import SummaryResult
 from turnstone.core.trajectory import dicts_from_turns
 from turnstone.core.workstream import WorkstreamKind
 
@@ -80,8 +81,8 @@ def _conversation(
             yield session, requests
 
 
-def _refused() -> httpx2.Response:
-    error = {"type": "invalid_request_error", "message": "backend cannot serve this request"}
+def _refused(why: str = "backend cannot serve this request") -> httpx2.Response:
+    error = {"type": "invalid_request_error", "message": why}
     return httpx2.Response(400, json={"type": "error", "error": error})
 
 
@@ -129,6 +130,29 @@ def test_a_message_sent_while_tools_ran_stays_ahead_of_the_next_after_a_stop(
         session.send(ASK)
         session.send(RETRACT)
     assert _in_order(requests[1], ASK, APPROVE, RETRACT)
+
+
+def test_a_message_sent_during_a_compaction_stays_ahead_of_the_next_when_the_request_failed(
+    tmp_db: str, lane: Lane
+) -> None:
+    replies = (_refused("prompt is too long"), _refused(), "answer")
+    with _conversation(lane, *replies, ui=_UI(), while_it_runs="Use staging.") as (
+        session,
+        requests,
+    ):
+
+        def summarize(*_args: Any) -> SummaryResult:
+            session.queue_message(APPROVE)
+            return SummaryResult(text="The checks ran.", producer=None)
+
+        with (
+            patch.object(session._compaction_engine, "summarize_blocks", side_effect=summarize),
+            pytest.raises((anthropic.BadRequestError, openai.BadRequestError)),
+        ):
+            session.send(ASK)
+        session.send(RETRACT)
+    assert _in_order(requests[2], ASK, "Use staging.", APPROVE)
+    assert _in_order(requests[3], ASK, "Use staging.", APPROVE, RETRACT)
 
 
 BEFORE, COMMENT, STOP = "Use staging.", "Forget staging, use production.", "Stop, wrong host."

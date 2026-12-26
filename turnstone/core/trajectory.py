@@ -266,7 +266,8 @@ class TurnMeta:
     """Sidecar metadata: the object itself never reaches the wire.
 
     Lowering tells the model two of its values: a shared workstream's ``"sender"`` and the turn's
-    ``"time"`` (:data:`TURN_TIME_META_KEY`).  Nothing else here is model-visible.
+    ``"time"`` (:data:`TURN_TIME_META_KEY`).  A compaction quotes a third in its summary, the words
+    of a ``user_interjection``.  Nothing else here is model-visible.
 
     ``event_id`` is the per-ws SSE ``Last-Event-ID`` resume cursor;
     ``commit_key`` is the storage idempotency identity used only to reconcile a

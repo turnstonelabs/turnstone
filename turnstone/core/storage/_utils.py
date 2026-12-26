@@ -2310,7 +2310,11 @@ def reconstruct_turns(
                 if stable_client_send_ids:
                     meta.extra["client_send_ids"] = stable_client_send_ids
             else:
-                meta.extra["source_meta"] = raw_meta
+                # A system row's time is a fact on the turn, never display metadata.
+                source_meta = dict(raw_meta)
+                _restore_turn_time(meta, source_meta.pop(TURN_TIME_META_KEY, None))
+                if source_meta:
+                    meta.extra["source_meta"] = source_meta
         # Canonical storage loads retain the exact ordered ref-list captured
         # with the conversation row. Blob materialization happens on a second
         # query and may legitimately yield less (for example, source deletion
@@ -2454,6 +2458,12 @@ HISTORY_CREATING_EXCLUSION_SQL = (
     "    WHERE w_creating.ws_id = c.ws_id"
     "      AND w_creating.state = 'creating'"
     ") "
+)
+
+# The two operator notes around a compaction say the same words every time, so after a few
+# compactions they would fill a page of results.  (Its marker is left out beside this.)
+HISTORY_COMPACTION_NOTE_EXCLUSION_SQL = (
+    "AND (c._source IS NULL OR c._source NOT IN ('compaction_pending', 'compaction_resume')) "
 )
 
 # Live-context exclusion for the model-facing recall tool: drop rows of ONE

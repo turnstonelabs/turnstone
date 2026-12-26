@@ -97,7 +97,7 @@ def test_append_synthetic_turn_is_unstamped():
     s = make_session(user_id="owner")
     s._acting_user_id = "alice"
     with patch("turnstone.core.session.save_message", return_value=1) as sm:
-        s._append_user_turn("resuming", (), source="compaction_resume")
+        s._append_user_turn("", (), from_wake=True)
     assert untimed_meta(sm.call_args.kwargs["meta"]) == {}
     assert "sender" not in s.messages[-1].meta.extra
 
