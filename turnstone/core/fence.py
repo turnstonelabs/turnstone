@@ -4,7 +4,7 @@ A *fence* wraps a span of content in ``[start {tag}_{nonce}] ... [end
 {tag}_{nonce}]`` markers whose nonce an adversary cannot reproduce, and
 neutralises any literal marker in adjacent untrusted text so a leaked or guessed
 nonce alone cannot forge or break the boundary; the trusted fences also remove
-their token itself from that text (:func:`remove_token`).  One mechanism, three
+their token itself from that text (:func:`remove_token`).  One mechanism, four
 trust boundaries (two polarities):
 
 * **Output-guard judge** (:mod:`turnstone.core.output_guard_judge`) wraps
@@ -12,6 +12,11 @@ trust boundaries (two polarities):
   that content from breaking *out* of the fence; the judge's system prompt
   declares the fence *form* (``[start tool_output_NONCE]``) as untrusted data,
   so a fresh per-call nonce is enough.
+
+* **Intent judge** (:mod:`turnstone.core.judge`) wraps everything it reads that is
+  NOT FROM THE USER: the assistant's words, tool results, notices, the call that
+  it judges and what its own tools return.  Its system prompt declares the exact
+  value, which a judge keeps, so that the prompt stays a cached prefix.
 
 * **Operator fold** (``lowering.fold_system_turns``) wraps TRUSTED operator
   instructions folded into a neighbouring turn for models without native
@@ -57,9 +62,10 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-# Tag bases for the three fence kinds.  Kept distinct so the trust declarations
+# Tag bases for the four fence kinds.  Kept distinct so the trust declarations
 # never cross-contaminate: ``tool_output`` content is declared UNTRUSTED (to the
-# judge), while ``system-reminder`` (operator instructions) and ``sender-label``
+# output guard's judge), and so is ``not-from-user`` content (to the intent judge),
+# while ``system-reminder`` (operator instructions) and ``sender-label``
 # (per-turn shared-workstream attribution) are each declared TRUSTED to the
 # assistant — but under separate declarations, so a forged label can never claim
 # operator authority nor vice versa.  A shared tag would let one declaration's
@@ -67,6 +73,7 @@ if TYPE_CHECKING:
 TOOL_OUTPUT_TAG: Final = "tool_output"
 SYSTEM_REMINDER_TAG: Final = "system-reminder"
 SENDER_LABEL_TAG: Final = "sender-label"
+NOT_FROM_USER_TAG: Final = "not-from-user"
 
 # 8 bytes → 16 hex chars → 64 bits.  An adversary whose payload is fixed before
 # the nonce is minted cannot guess it; and because the fold path also

@@ -125,6 +125,7 @@ def _make_blocked_principal_session(
     session._acting_user_id = previous_actor
     session._mcp_user_id = "owner"
     session._queued_lock = threading.Lock()
+    session._queue_changes = 0
     session._queued_messages = collections.OrderedDict()
     session._retracted_while_popped = set()
     session._popped_in_flight = set()
