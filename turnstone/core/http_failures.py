@@ -39,6 +39,18 @@ _NEVER_SENT = (
 _UNUSABLE_LOCATION = "Invalid URL in location header"
 
 
+def find_tls_error(exc: BaseException) -> ssl.SSLError | None:
+    """Find the TLS failure wrapped by a transport or provider SDK."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ssl.SSLError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def may_have_reached_server(exc: BaseException) -> bool:
     """Whether a request that failed with *exc* may have reached a Turnstone handler that acted on
     it, so that retrying it could repeat the action.
