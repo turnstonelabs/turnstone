@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import re
+import ssl
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 from turnstone.core.admission import ModelAdmission
 from turnstone.core.config import load_config
+from turnstone.core.http_failures import find_tls_error
 from turnstone.core.http_headers import HeaderValueError, checked_header_value
 from turnstone.core.log import get_logger
 from turnstone.core.providers import (
@@ -2436,7 +2438,18 @@ def probe_model_endpoint(
                 result, inspect_obj, inspect_id, base_url, static_table=static_table
             )
     except Exception as exc:
-        err_msg = str(exc)
+        # SDKs can replace the TLS verdict with "Connection error." Only surface
+        # the certificate verifier's diagnostic, never the raw transport chain.
+        tls = find_tls_error(exc)
+        if isinstance(tls, ssl.SSLCertVerificationError):
+            reason = getattr(tls, "verify_message", "")
+            detail = f" ({reason})" if reason else ""
+            err_msg = (
+                f"TLS certificate verification failed{detail}. "
+                "Check the endpoint hostname and the CA certificates trusted by Turnstone."
+            )
+        else:
+            err_msg = str(exc)
         if len(err_msg) > 500:
             err_msg = err_msg[:500] + "..."
         result["error"] = err_msg
