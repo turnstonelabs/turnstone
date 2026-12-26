@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 import structlog
 
@@ -735,7 +735,9 @@ class OpenAIResponsesProvider:
         if request_metrics_ref is not None:
             request_metrics_ref.append(
                 ProviderRequestMetrics(
-                    serialized_tool_chars=serialized_tool_chars(kwargs.get("tools")),
+                    serialized_tool_chars=serialized_tool_chars(
+                        _prompt_tools(kwargs.get("tools"), kwargs.get("input", []))
+                    ),
                     native_tools_enabled=request_uses_native_tools(kwargs),
                 )
             )
@@ -1388,6 +1390,41 @@ def _tool_for_input(tool: Any) -> Any:
     if isinstance(out.get("tools"), list):
         out["tools"] = [_tool_for_input(member) for member in out["tools"]]
     return out
+
+
+def tool_search_loaded_names(blocks: Iterable[Any]) -> Iterator[str]:
+    """Yield each tool name that a ``tool_search_output`` block in *blocks* loaded."""
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "tool_search_output":
+            continue
+        for tool in block.get("tools") or []:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                continue
+            if tool.get("type") == "function":
+                yield tool["name"]
+            elif tool.get("type") == "namespace":
+                for member in tool.get("tools") or []:
+                    if isinstance(member, dict) and isinstance(member.get("name"), str):
+                        yield member["name"]
+
+
+def _prompt_tools(
+    tools: list[dict[str, Any]] | None,
+    input_items: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Return the tool definitions the API puts in the prompt.
+
+    Tools marked ``defer_loading`` stay out of the prompt until a replayed
+    ``tool_search_output`` item loads them.
+    """
+    if not tools or not any(isinstance(tool, dict) and tool.get("defer_loading") for tool in tools):
+        return tools
+    loaded = set(tool_search_loaded_names(input_items))
+    return [
+        tool
+        for tool in tools
+        if not isinstance(tool, dict) or not tool.get("defer_loading") or tool.get("name") in loaded
+    ]
 
 
 def _namespace_loaded_calls(items: list[dict[str, Any]]) -> None:

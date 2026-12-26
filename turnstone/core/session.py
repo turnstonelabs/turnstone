@@ -6245,9 +6245,28 @@ class ChatSession:
         return _coerce_event_id(eid)
 
     def _tool_def_chars(self, caps: ModelCapabilities | None = None) -> int:
-        """Total serialized char size of the active tool definitions (resent on
-        every request, folded into the provider's ``prompt_tokens``)."""
-        return serialized_tool_chars(self._get_active_tools(caps))
+        """Total serialized char size of the tool definitions the API puts in
+        the prompt (resent on every request, folded into the provider's
+        ``prompt_tokens``).
+
+        Under native tool search, tools sent with ``defer_loading`` stay out
+        of the prompt until a replayed search loads them; exclude unloaded
+        deferred definitions so pre-reply sizing and fallback calibration
+        match what the provider actually counts.
+        """
+        tools = self._get_active_tools(caps)
+        if not tools:
+            return 0
+        deferred_names = self._get_deferred_names(caps)
+        if deferred_names:
+            held_back = deferred_names - self._natively_loaded_tool_names()
+            if held_back:
+                tools = [
+                    tool
+                    for tool in tools
+                    if tool.get("function", {}).get("name", "") not in held_back
+                ]
+        return serialized_tool_chars(tools)
 
     def _tool_def_tokens(self, caps: ModelCapabilities | None = None) -> int:
         """Estimated token cost of the active tool definitions."""
@@ -10269,24 +10288,28 @@ class ChatSession:
     def _natively_loaded_tool_names(self) -> frozenset[str]:
         """Tools that a provider-native tool search in the replayed history loaded.
 
-        A lane whose tool search runs client-side sends only the tools that search expanded,
-        but the history it replays can hold native search results from a lane of the same
-        replay family (a model switch). The API resolves their tool references against the
-        request's tools, so ``_get_active_tools`` offers these tools too, without recording
-        them as discovered; a name the catalog no longer has stays out, and the provider
-        offers it as unavailable. The family is that of the lane activated for this dispatch.
+        Used both when a lane whose tool search runs client-side replays native
+        search results from a lane of the same replay family (so
+        ``_get_active_tools`` still offers those tools without recording them as
+        discovered) and when sizing prompt-resident tool definitions under native
+        ``defer_loading`` (``_tool_def_chars``). The family is that of the lane
+        activated for this dispatch.
         """
         if self._active_replay_producer is None:
             return frozenset()
         from turnstone.core.providers._anthropic import tool_search_references  # noqa: PLC0415
+        from turnstone.core.providers._openai_responses import (  # noqa: PLC0415
+            tool_search_loaded_names,
+        )
 
         family = replay_family(self._active_replay_producer)
-        return frozenset(
-            name
-            for turn in self.messages
-            if turn.native is not None and replay_family(turn.native.producer) == family
-            for name, _search_id in tool_search_references(turn.native.blocks)
-        )
+        names: set[str] = set()
+        for turn in self.messages:
+            if turn.native is None or replay_family(turn.native.producer) != family:
+                continue
+            names.update(name for name, _search_id in tool_search_references(turn.native.blocks))
+            names.update(tool_search_loaded_names(turn.native.blocks))
+        return frozenset(names)
 
     def _get_deferred_names(self, caps: ModelCapabilities | None = None) -> frozenset[str] | None:
         """Return names of deferred tools for native provider search, or None."""
