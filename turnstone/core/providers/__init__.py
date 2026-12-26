@@ -8,6 +8,7 @@ from typing import Any
 
 from turnstone.core.http_headers import checked_header_value
 from turnstone.core.providers._http_client import shutdown_on_close
+from turnstone.core.providers._mistral import MISTRAL_DEFAULT_BASE_URL, MistralProvider
 from turnstone.core.providers._openai import OpenAIProvider
 from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
 from turnstone.core.providers._openai_responses import OpenAIResponsesProvider
@@ -36,6 +37,7 @@ __all__ = [
     "ContextWindowExceededError",
     "IncompleteStreamError",
     "LLMProvider",
+    "MistralProvider",
     "ModelCapabilities",
     "OpenAIChatCompletionsProvider",
     "OpenAIProvider",
@@ -69,6 +71,7 @@ _openai_provider = OpenAIResponsesProvider()
 _openai_compat_provider = OpenAIChatCompletionsProvider()
 _openai_compat_responses_provider = OpenAIResponsesProvider(compat=True)
 _xai_provider = XAIProvider()
+_mistral_provider = MistralProvider()
 _anthropic_provider: LLMProvider | None = None
 _anthropic_compat_provider: LLMProvider | None = None
 _google_provider: LLMProvider | None = None
@@ -121,6 +124,8 @@ def create_provider(
         return _openai_compat_provider
     if provider_name == "xai":
         return _xai_provider
+    if provider_name == "mistral":
+        return _mistral_provider
     if provider_name == "anthropic":
         with _provider_lock:
             if _anthropic_provider is None:
@@ -144,7 +149,7 @@ def create_provider(
             return _google_provider
     raise ValueError(
         f"Unknown provider: {provider_name!r}. "
-        "Supported: openai, anthropic, google, openai-compatible, anthropic-compatible, xai"
+        "Supported: openai, anthropic, google, openai-compatible, anthropic-compatible, xai, mistral"
     )
 
 
@@ -236,7 +241,7 @@ def create_client(
     console refuses to store it there.
     """
     resolved_key: str | None = api_key if api_key else None
-    if provider_name in ("openai", "openai-compatible", "google", "xai"):
+    if provider_name in ("openai", "openai-compatible", "google", "xai", "mistral"):
         from openai import DefaultHttpxClient, OpenAI
 
         if provider_name == "openai-compatible" and not base_url:
@@ -254,11 +259,20 @@ def create_client(
             base_url = GOOGLE_DEFAULT_BASE_URL
         elif not base_url and provider_name == "xai":
             base_url = XAI_DEFAULT_BASE_URL
+        elif not base_url and provider_name == "mistral":
+            base_url = MISTRAL_DEFAULT_BASE_URL
         local_without_key = provider_name in LOCAL_PROVIDERS and not os.environ.get(
             "OPENAI_API_KEY"
         )
         if resolved_key is None and local_without_key:
             resolved_key = LOCAL_PLACEHOLDER_API_KEY
+        if provider_name == "mistral" and resolved_key is None:
+            # The client is an OpenAI SDK client, which reads only
+            # OPENAI_API_KEY — Mistral's own MISTRAL_API_KEY is resolved
+            # here and passed explicitly (cleaned like every key).
+            from turnstone.core.providers._mistral import mistral_api_key_from_env
+
+            resolved_key = mistral_api_key_from_env()
         openai_key = resolved_key or _sdk_variable_credentials(_OPENAI_SDK_VARIABLES).get("api_key")
         http_client = shutdown_on_close(DefaultHttpxClient())
         if base_url:
@@ -320,7 +334,7 @@ def create_client(
         return anthropic.Anthropic(**kwargs)
     raise ValueError(
         f"Unknown provider: {provider_name!r}. "
-        "Supported: openai, anthropic, google, openai-compatible, anthropic-compatible, xai"
+        "Supported: openai, anthropic, google, openai-compatible, anthropic-compatible, xai, mistral"
     )
 
 
@@ -381,5 +395,9 @@ def list_known_models(provider: str) -> list[str]:
         from turnstone.core.providers._xai import GROK_CAPABILITIES
 
         return sorted(GROK_CAPABILITIES.keys())
+    if provider == "mistral":
+        from turnstone.core.providers._mistral import MISTRAL_CAPABILITIES
+
+        return sorted(MISTRAL_CAPABILITIES.keys())
     # Google models change frequently — no static table.
     return []

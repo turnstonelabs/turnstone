@@ -14022,7 +14022,7 @@ async def admin_import_mcp_config(request: Request) -> JSONResponse:
 
 _MODEL_ALIAS_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _MODEL_PROVIDERS = frozenset(
-    {"openai", "anthropic", "openai-compatible", "anthropic-compatible", "google", "xai"}
+    {"openai", "anthropic", "openai-compatible", "anthropic-compatible", "google", "xai", "mistral"}
 )
 _REASONING_EFFORT_CHOICES = frozenset(
     {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -14591,10 +14591,12 @@ def _stored_workspace_id(row: dict[str, Any], provider: str) -> str:
 
 
 # Keep in sync with turnstone.core.providers._google.GOOGLE_DEFAULT_BASE_URL
+# and turnstone.core.providers._mistral.MISTRAL_DEFAULT_BASE_URL
 _PROVIDER_DEFAULT_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
     "google": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "mistral": "https://api.mistral.ai/v1",
 }
 
 
@@ -16272,6 +16274,8 @@ async def admin_detect_model(request: Request) -> JSONResponse:
         or _hostname == "api.anthropic.com"
         or _hostname.endswith(".anthropic.com")
         or _hostname.endswith(".googleapis.com")
+        or _hostname == "api.mistral.ai"
+        or _hostname.endswith(".mistral.ai")
     ):
         return JSONResponse({"error": "api_key is required"}, status_code=400)
 

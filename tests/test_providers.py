@@ -8038,7 +8038,15 @@ class TestTransportRetryability:
 
     @pytest.mark.parametrize(
         "provider_name",
-        ["openai", "openai-compatible", "anthropic", "anthropic-compatible", "google", "xai"],
+        [
+            "openai",
+            "openai-compatible",
+            "anthropic",
+            "anthropic-compatible",
+            "google",
+            "xai",
+            "mistral",
+        ],
     )
     def test_incomplete_stream_error_is_retryable(self, provider_name: str) -> None:
         from turnstone.core.providers import create_provider
@@ -8084,6 +8092,8 @@ def test_commercial_lanes_declare_server_parses_reasoning():
         ("google", "gemini-3-pro"),
         ("xai", "grok-4"),
         ("xai", "grok-unknown"),
+        ("mistral", "mistral-large-latest"),
+        ("mistral", "mistral-unknown-future"),
     ]:
         caps = create_provider(name).get_capabilities(model)
         assert caps.server_parses_reasoning is True, (name, model)
