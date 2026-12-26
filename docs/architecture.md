@@ -1233,7 +1233,8 @@ Responses API. These lanes keep using the existing folded operator reminders.
 **AnthropicProvider** (`_anthropic.py`): translates the lowered provider-neutral wire dicts into
 Anthropic content blocks. Leading `system`/`developer` messages go to the `system` parameter; on
 rows with `supports_mid_conversation_system`, later operator turns stay inline as `system` messages
-placed where the API accepts them, while other rows have already had them folded. Consecutive
+placed where the API accepts them (what the user sent while tools ran becomes a user turn if their
+next message follows it), while other rows have already had them folded. Consecutive
 `tool` results are grouped into user-role content blocks (`image_url` parts become Anthropic
 `image` sources), and function-calling tool schemas become `input_schema`. The capability row
 picks manual or adaptive thinking; on rows with `supports_effort`, the requested effort is sent as
