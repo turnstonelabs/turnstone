@@ -357,6 +357,30 @@ def tool_search_references(blocks: Iterable[Any]) -> Iterator[tuple[str, str]]:
                 yield name, str(block.get("tool_use_id"))
 
 
+def _prompt_tools(
+    tools: list[dict[str, Any]] | None,
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Return the tool definitions the API puts in the prompt.
+
+    Tools marked ``defer_loading`` stay out of the prompt until a replayed
+    tool search loads them via a ``tool_reference`` block.
+    """
+    if not tools or not any(isinstance(tool, dict) and tool.get("defer_loading") for tool in tools):
+        return tools
+    loaded = {
+        name
+        for message in messages
+        if message.get("role") == "assistant" and isinstance(message.get("content"), list)
+        for name, _search_id in tool_search_references(message["content"])
+    }
+    return [
+        tool
+        for tool in tools
+        if not isinstance(tool, dict) or not tool.get("defer_loading") or tool.get("name") in loaded
+    ]
+
+
 # The definition a replayed tool search's reference resolves to once the request no longer
 # offers the tool (see ``_stubs_for_unoffered_references``).
 _UNOFFERED_TOOL_DESCRIPTION = "This tool is no longer available."
@@ -1703,7 +1727,9 @@ class AnthropicProvider:
         if request_metrics_ref is not None:
             request_metrics_ref.append(
                 ProviderRequestMetrics(
-                    serialized_tool_chars=serialized_tool_chars(kwargs.get("tools")),
+                    serialized_tool_chars=serialized_tool_chars(
+                        _prompt_tools(kwargs.get("tools"), kwargs.get("messages", []))
+                    ),
                     native_tools_enabled=request_uses_native_tools(
                         # Anthropic client tools may omit type or use "custom".
                         kwargs,
