@@ -671,7 +671,7 @@ def test_settle_send_response_missed_edge_behavior(tmp_path) -> None:
     helper = _ROOT / "turnstone/shared_static/composer_queue.js"
     script = tmp_path / "settle_harness.mjs"
     script.write_text(
-        f'const {{ settleSendResponse }} = await import("file://{helper}");\n'
+        f'const {{ settleSendResponse }} = await import("{helper.as_uri()}");\n'
         + """
 function makeEl(over) {
   const el = {
@@ -757,7 +757,7 @@ def test_stale_idle_refusals_restore_input(tmp_path) -> None:
     script = tmp_path / "attachments_busy_harness.mjs"
     script.write_text(
         rf"""const {{ mergeRejectedComposerText, settleSendResponse }} =
-  await import("file://{helper}");
+  await import("{helper.as_uri()}");
 
 function run(status, optimisticBusy) {{
   const calls = [];

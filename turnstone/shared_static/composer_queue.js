@@ -521,6 +521,36 @@ export function mergeRejectedComposerText(rejectedText, currentText) {
   return rejected + "\n" + current;
 }
 
+// A reset also fires for a successful no-op. Only the HTTP result tells us
+// whether an edit can replace a user turn in the active history.
+export async function checkHistoryAction(response, action) {
+  if (!response.ok) {
+    throw new Error(action + " failed (HTTP " + response.status + ").");
+  }
+  const data = await response.json();
+  if (data?.status === "busy") {
+    throw new Error(action + " is unavailable while the session is busy.");
+  }
+  if (data?.status === "ok") {
+    if (action === "Retry") {
+      if (data.retried === true) return;
+      if (data.retried === false) {
+        throw new Error(
+          "Nothing to retry. Retry needs a plain-text message in the active history.",
+        );
+      }
+    } else if (Number.isInteger(data.removed)) {
+      if (data.removed > 0) return;
+      if (data.removed === 0) {
+        throw new Error(
+          "Nothing to rewind. No user turns remain in the active history.",
+        );
+      }
+    }
+  }
+  throw new Error(action + " could not be confirmed.");
+}
+
 // Mint one opaque browser correlation token. This is deliberately not a
 // delivery/idempotency key; the server may accept the same value on multiple
 // distinct turns, whose event ids remain authoritative.

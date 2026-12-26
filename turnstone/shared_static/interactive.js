@@ -74,6 +74,7 @@ import {
 } from "./composer_attachments.js";
 import {
   acceptUserTurnEvent,
+  checkHistoryAction,
   clientSendMaySettleForViewer,
   createQueueController,
   mergeRejectedComposerText,
@@ -299,7 +300,6 @@ class Pane {
     // The latched edit-and-resend text and the auth generation it was composed
     // under, so an edit is never sent as a different signed-in user.
     this._pendingEditSend = null;
-    this._pendingEditGeneration = 0;
     // Voice I/O (mic STT + per-message TTS playback)
     this._voiceRoles = { stt: false, tts: false };
     this._micBtn = null;
@@ -1310,27 +1310,33 @@ class Pane {
     this._stopTTS();
   }
 
-  // A clear_ui (rewind, retry, resume, open, fork) settled.  The rewind
-  // already committed server-side, so a queued edit-and-resend still sends
-  // whether the refetch rendered, failed, was declined or was superseded,
-  // and also after the pane was torn down; its bubble lands on whatever
-  // transcript is showing and the rewound truth arrives with the next
-  // completed render.  A render throw drops the edit, releases the composer
-  // and says why; so does a changed sign-in, handing the text back.
+  // The reset may settle before the rewind response, even when nothing was
+  // removed. Once confirmed, a failed refetch still allows the edit to send.
   _onResetSettled({ outcome, error }) {
+    const edit = this._pendingEditSend;
     if (outcome === "threw") {
       this._pendingEditSend = null;
       this.setBusy(false);
+      if (edit && this.sync.status !== "destroyed") {
+        this.composer.value = mergeRejectedComposerText(
+          edit.text,
+          this.composer.value,
+        );
+      }
       this.addErrorMessage("Failed to reload history: " + error.message);
       return;
     }
-    if (!this._pendingEditSend) return;
-    const editText = this._pendingEditSend;
+    if (!edit) return;
+    if (!edit.rewound) {
+      edit.reset = { outcome };
+      return;
+    }
+    const editText = edit.text;
     this._pendingEditSend = null;
     // Signed in as someone else (or signed out) since the edit was composed: the
     // rewind stands, but the text is not sent as whoever is signed in now.  A
     // mounted pane hands it back.
-    if (authGeneration() !== this._pendingEditGeneration) {
+    if (authGeneration() !== edit.generation) {
       this.setBusy(false);
       if (this.sync.status !== "destroyed") {
         this.composer.value = mergeRejectedComposerText(
@@ -2384,9 +2390,9 @@ class Pane {
         encodeURIComponent(this.wsId) +
         "/retry",
       { method: "POST" },
-    ).catch((err) => {
-      this.addErrorMessage("Retry failed: " + err.message);
-    });
+    )
+      .then((r) => checkHistoryAction(r, "Retry"))
+      .catch((err) => showToast(err.message, "error"));
   }
 
   // Path-keyed rewind (#549) by absolute turn count. Shared by the
@@ -2404,9 +2410,9 @@ class Pane {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ turns }),
       },
-    ).catch((err) => {
-      this.addErrorMessage("Rewind failed: " + err.message);
-    });
+    )
+      .then((r) => checkHistoryAction(r, "Rewind"))
+      .catch((err) => showToast(err.message, "error"));
   }
 
   _rewindToMessage(msgEl) {
@@ -2496,10 +2502,8 @@ class Pane {
     const turnsToRewind = userMsgs.length - idx;
 
     this.setBusy(true);
-    // Store pending send — dispatched by _onResetSettled once the
-    // rewind's clear_ui refetch of /history settles.
-    this._pendingEditSend = newText;
-    this._pendingEditGeneration = authGeneration();
+    const edit = { text: newText, generation: authGeneration() };
+    this._pendingEditSend = edit;
     authFetch(
       this._base +
         "/v1/api/workstreams/" +
@@ -2511,38 +2515,28 @@ class Pane {
         body: JSON.stringify({ turns: turnsToRewind }),
       },
     )
-      .then(async (r) => {
-        if (r && !r.ok) {
+      .then((r) => checkHistoryAction(r, "Rewind"))
+      .then(
+        () => {
+          if (this._pendingEditSend !== edit) return;
+          edit.rewound = true;
+          if (edit.reset) this._onResetSettled(edit.reset);
+        },
+        (err) => {
+          if (this._pendingEditSend !== edit) return;
           this._pendingEditSend = null;
           this.setBusy(false);
-          this.addErrorMessage(
-            "Rewind failed (HTTP " + r.status + " " + r.statusText + ")",
+          if (this.sync.status === "destroyed") return;
+          this.composer.value = mergeRejectedComposerText(
+            newText,
+            this.composer.value,
           );
-          return;
-        }
-        // A 200 {"status":"busy"} means the rewind was rejected because a
-        // generation is in flight — no clear_ui fires, so the pending-edit
-        // latch + busy state would otherwise stay stuck (and the latch
-        // would later resend into the next clear_ui). Clear them here.
-        let data = null;
-        try {
-          data = await r.json();
-        } catch {
-          data = null;
-        }
-        if (data && data.status === "busy") {
-          this._pendingEditSend = null;
-          this.setBusy(false);
-          this.addErrorMessage(
-            "Cannot edit & resend while the workstream is processing.",
+          showToast(
+            err.message + " Your edit is back in the composer.",
+            "error",
           );
-        }
-      })
-      .catch((err) => {
-        this._pendingEditSend = null;
-        this.addErrorMessage("Rewind failed: " + err.message);
-        this.setBusy(false);
-      });
+        },
+      );
   }
 
   // Drop the reply bubble refs and their buffers, nothing else, so the next
