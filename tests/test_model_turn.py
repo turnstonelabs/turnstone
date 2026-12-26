@@ -1580,3 +1580,18 @@ def test_capability_bool_overrides_coerced() -> None:
     )
     assert kept.server_parses_reasoning is False
     assert kept.thinking_mode == "manual"
+
+
+@pytest.mark.parametrize("ceiling", [None, "8192", 0, -1])
+def test_a_maximum_output_that_is_no_positive_number_bounds_no_reply_limit(
+    monkeypatch: pytest.MonkeyPatch, ceiling: Any
+) -> None:
+    """An alias's capabilities are free-form, and every framework call now reads this field: a
+    string or a null there must not fail a send, a transcript or a verdict."""
+    monkeypatch.setattr(
+        model_turn_mod,
+        "require_lane_capabilities",
+        lambda lane: SimpleNamespace(max_output_tokens=ceiling),
+    )
+    assert model_turn_mod.lane_output_budget(MagicMock()) == 32_768
+    assert model_turn_mod.lane_output_budget(MagicMock(), 4_096) == 4_096

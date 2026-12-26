@@ -627,7 +627,7 @@ Accepted by **both** commands.
 | `--prompt`              | turnstone built-in prompt  | Path to initial prompt text file. A run adds the operator instructions section to a prompt that has none. |
 | `--n-runs`              | from tests.json or 3       | Number of runs per test case. |
 | `--temperature`         | 0.7                        | Sampling temperature. |
-| `--max-tokens`          | 32768                      | Max completion tokens. |
+| `--max-tokens`          | 32768                      | Max completion tokens, of the model under test and of the optimizer's helper calls (never above a helper model's maximum output). |
 | `--reasoning-effort`    | `medium`                   | Reasoning effort: `low`, `medium`, or `high`. |
 | `--context-window`      | 131072                     | Context window size. |
 | `--output`              | `eval_results.json`        | Output results file path. |

@@ -1026,6 +1026,33 @@ class TestLoadModelRegistryWithDB:
         assert cfg.surface_persisted_reasoning is True
         assert cfg.replay_reasoning_to_model is False
 
+    def test_the_made_up_default_carries_the_clients_reply_limit(self) -> None:
+        """The terminal client has no stored settings.  Its ``--max-tokens`` is the limit of its
+        session's turns, and as the alias's ``max_tokens`` it is also the limit of the framework's
+        own calls on that model (the judges), which would otherwise send the setting's default
+        to a server that the user lowered the limit for."""
+        with patch("turnstone.core.model_registry.load_config", return_value={}):
+            lowered = load_model_registry("http://x/v1", "x", "m", max_tokens=4_096)
+            plain = load_model_registry("http://x/v1", "x", "m")
+        assert lowered.get_config("default").max_tokens == 4_096
+        assert plain.get_config("default").max_tokens is None
+
+    def test_the_clients_reply_limit_stands_in_on_every_model_that_sets_none(self) -> None:
+        """It is what the client has in place of the ``model.max_tokens`` setting.  A model
+        under ``[models.*]`` keeps a limit of its own."""
+        defined = {
+            "models": {
+                "local": {"base_url": "http://x/v1", "model": "m", "context_window": 32_768},
+                "small": {"base_url": "http://x/v1", "model": "s", "max_tokens": 2_000},
+            }
+        }
+        with patch("turnstone.core.model_registry.load_config", return_value=defined):
+            reg = load_model_registry("http://x/v1", "x", "m", max_tokens=8_000)
+            server = load_model_registry("http://x/v1", "x", "m")
+        assert reg.get_config("local").max_tokens == 8_000
+        assert reg.get_config("small").max_tokens == 2_000
+        assert server.get_config("local").max_tokens is None
+
     def test_db_default_alias_not_clobbered(self) -> None:
         """DB model with alias='default' is not overwritten by CLI args."""
         storage = _MockStorage(

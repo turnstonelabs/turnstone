@@ -10,8 +10,17 @@ observer system or evaluating an empty-prompt evolution node.
 
 from __future__ import annotations
 
+import pytest
+
 from tests._session_helpers import seam_provider
-from turnstone.optimizer import _observe_and_update_optimizer, _propose_prompt_modification
+from turnstone.core.providers._protocol import ModelCapabilities
+from turnstone.optimizer import (
+    _diversify_prompts,
+    _observe_and_update_optimizer,
+    _propose_prompt_modification,
+    _propose_tool_overrides,
+    _run_analyst,
+)
 
 _OBSERVER_SYSTEM = "You observe optimization runs and refine the optimizer system."
 
@@ -23,6 +32,7 @@ def test_observer_tagged_output_yields_clean_system() -> None:
         optimizer_system=_OBSERVER_SYSTEM,
         iterations=[],
         provider=seam_provider("<think>weighing the history</think>Refined observer text."),
+        max_tokens=32_768,
     )
     assert out == "Refined observer text."
 
@@ -36,6 +46,7 @@ def test_observer_think_only_keeps_current_system_verbatim() -> None:
         optimizer_system=_OBSERVER_SYSTEM,
         iterations=[],
         provider=seam_provider("<think>no conclusion reached</think>"),
+        max_tokens=32_768,
     )
     assert out == _OBSERVER_SYSTEM
 
@@ -49,6 +60,7 @@ def test_proposal_tagged_output_yields_clean_prompt() -> None:
         iteration_result={"cases": {}},
         history=[],
         provider=seam_provider("<think>rework section two</think>New prompt text."),
+        max_tokens=32_768,
     )
     assert out == "New prompt text."
 
@@ -64,6 +76,7 @@ def test_proposal_think_only_keeps_current_prompt() -> None:
         iteration_result={"cases": {}},
         history=[],
         provider=seam_provider("<think>hmm</think>"),
+        max_tokens=32_768,
     )
     assert out == "Old prompt."
 
@@ -78,6 +91,7 @@ def test_observer_whitespace_only_content_keeps_current_system() -> None:
         optimizer_system=_OBSERVER_SYSTEM,
         iterations=[],
         provider=seam_provider("\n\n  \n"),
+        max_tokens=32_768,
     )
     assert out == _OBSERVER_SYSTEM
 
@@ -91,6 +105,7 @@ def test_proposal_whitespace_only_content_keeps_current_prompt() -> None:
         iteration_result={"cases": {}},
         history=[],
         provider=seam_provider("\n\n"),
+        max_tokens=32_768,
     )
     assert out == "Old prompt."
 
@@ -108,6 +123,7 @@ def test_proposal_fallback_prompt_is_never_fence_stripped() -> None:
         iteration_result={"cases": {}},
         history=[],
         provider=seam_provider("<think>no conclusion</think>"),
+        max_tokens=32_768,
     )
     assert out == fenced_prompt
 
@@ -123,5 +139,61 @@ def test_proposal_model_output_fence_is_unwrapped() -> None:
         iteration_result={"cases": {}},
         history=[],
         provider=seam_provider("Here you go:\n```\nNew prompt text.\n```\nHope that helps!"),
+        max_tokens=32_768,
     )
     assert out == "New prompt text."
+
+
+@pytest.mark.parametrize(
+    ("run", "ceiling", "expected"),
+    [
+        (32_768, 64_000, 32_768),
+        (4_096, 64_000, 4_096),
+        (200_000, 64_000, 64_000),
+        (32_768, 8_000, 8_000),
+    ],
+)
+def test_every_helper_call_takes_the_runs_reply_limit(
+    run: int, ceiling: int, expected: int
+) -> None:
+    """The limit counts a helper's reasoning as well as its answer, so no call has a small figure
+    of its own (8,192, and 16,384 for a proposal).  A helper has no alias and no stored settings:
+    the run's ``--max-tokens`` stands in for them, and the helper model's maximum output bounds
+    it."""
+
+    def helper(reply: str):
+        provider = seam_provider(reply)
+        provider.get_capabilities = lambda model: ModelCapabilities(max_output_tokens=ceiling)
+        return provider
+
+    case = {"id": "c1", "user_prompt": "hi", "expected": "x"}
+    result = {"cases": {}}
+    observer, proposal, analyst, tools, diversifier = (
+        helper(reply)
+        for reply in ("Refined.", "New prompt.", "Analysis.", "{}", '["hello", "hey"]')
+    )
+    _observe_and_update_optimizer(
+        client=object(),
+        model="m",
+        optimizer_system=_OBSERVER_SYSTEM,
+        iterations=[],
+        provider=observer,
+        max_tokens=run,
+    )
+    _propose_prompt_modification(
+        client=object(),
+        model="m",
+        current_prompt="Old prompt.",
+        test_cases=[],
+        iteration_result=result,
+        history=[],
+        provider=proposal,
+        max_tokens=run,
+    )
+    _run_analyst(object(), "m", [case], result, analyst, max_tokens=run)
+    _propose_tool_overrides(
+        object(), "m", [], {}, [case], result, "analysis", tools, max_tokens=run
+    )
+    _diversify_prompts(object(), "m", [case], 2, diversifier, max_tokens=run)
+    for provider in (observer, proposal, analyst, tools, diversifier):
+        assert provider.create_streaming.call_args.kwargs["max_tokens"] == expected

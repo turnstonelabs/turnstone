@@ -11,6 +11,69 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-26]
+
+### Fixed
+
+- **Model calls that the framework makes itself take the model's own reply limit
+  (#1292).** The limit counts a model's reasoning as well as its answer, and code
+  had small fixed ones: 2,048 tokens for the approval judge, 8,192 for titles,
+  4,096 for image and audio perception, 1,024 for speech-to-text through a chat
+  model, 4,096 for `turnstone-doctor` on Anthropic models and 8,192 or 16,384
+  for the optimizer's helper calls. A thinking model could use all of it before
+  it answered: in tests the approval judge gave no verdict in up to one call in
+  six. Each call now takes what the output guard's judge already took: the
+  alias's `max_tokens`, else the `model.max_tokens` setting (32,768 unless
+  changed), never above the model's maximum output. A process without stored
+  settings uses the setting's default, where the output guard's judge used the
+  model's maximum output. What else changed with it:
+  - The terminal client's `--max-tokens` stands in for the setting: it is the
+    `max_tokens` of every model there that sets none, so the judges take the
+    limit of the session's turns, and `/model` to such a model sets the turns
+    to it.
+  - A request that the approval judge's server refuses is logged as a warning.
+  - Titles use the limit of the session's own turns.
+  - `turnstone-doctor` resolves the limit of its Anthropic calls like the other
+    calls and streams them, which that API's client requires for a large
+    limit. Its connection check carries the same limit.
+  - The optimizer's helper calls take the run's `--max-tokens`, never above
+    the helper model's maximum output.
+
+  To bound the cost of such a call, give its alias a smaller `max_tokens` or a
+  lower effort. **Upgrade notes:**
+  - A model that only serves as judge, for perception or for speech-to-text,
+    and has no `max_tokens` on its alias, used to be sent 2,048, 4,096 or 1,024
+    and is now sent `model.max_tokens`. If its server accepts less (a hosted
+    model with a smaller maximum output, or a local server that refuses a
+    request whose prompt and limit together exceed the context window), the
+    request is refused: set `max_tokens`, or `capabilities.max_output_tokens`,
+    on that alias. The same holds for the optimizer's helper models and
+    `--max-tokens`.
+  - The old figures were also floors: an alias, a session or an optimizer run
+    with a smaller `max_tokens` now lowers these calls too.
+  - With Smart Approvals, a call whose judge ran out of its limit got no
+    verdict and went to a person. The judge now answers such calls, and may
+    approve them. A judge that reasons at length is ended by `judge.timeout`
+    (120 seconds by default, for each of up to five turns of a call) where the
+    small limit ended it sooner.
+  - On Anthropic models that think with a token budget, the larger limit lets
+    the budget of the configured effort through, which the small limits had
+    cut down.
+  - A description of an image, a PDF or audio can be as long as the perception
+    alias's limit allows, where 4,096 tokens bounded it. It is sent again with
+    every later request, and the context budget still counts a fixed estimate
+    for it (1,000 tokens for an image, about 16,000 characters otherwise):
+    set `max_tokens` on the perception alias to keep descriptions short.
+  - Speech-to-text through a chat model had 1,024, which also ended a decode
+    that ran away on noise or silence. Set `max_tokens` on the speech-to-text
+    alias to keep such a bound: without one, a runaway decode lasts as long as
+    the default limit allows. A dictation's is ended by the server's 25-second
+    deadline, and an attachment's that outlasts the client's timeout fails and
+    is sent again.
+  - A description or a chat model's transcript is kept under the reply limit
+    it was made with, so a change of that limit reads each attachment again
+    on the next request.
+
 ## [2026-12-25]
 
 ### Fixed

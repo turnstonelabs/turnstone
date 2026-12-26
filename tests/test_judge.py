@@ -1680,6 +1680,70 @@ class TestContextPreparation:
         assert "Conversation context:" in result[1].text
 
 
+class TestReplyLimit:
+    """The cap counts the judge's reasoning as well as its verdict, so it is the judge model's own
+    setting, never a figure of the code's: 2,048 tokens cut thinking models off."""
+
+    @staticmethod
+    def _sent(judge: IntentJudge, provider: MagicMock, words: str = "x") -> int:
+        """The cap that the judge's request carried."""
+        messages = [{"role": "user", "content": words}]
+        judge._evaluate_single(_make_item(), messages, cancel_event=None, client=MagicMock())
+        return int(provider.create_streaming.call_args.kwargs["max_tokens"])
+
+    @staticmethod
+    def _with_alias_limit(judge: IntentJudge, limit: int) -> None:
+        alias = ModelConfig("judge", "http://j", "j", "test-model", max_tokens=limit)
+        state = judge._binding_state
+        judge._binding_state = replace(state, binding=replace(state.binding, config=alias))
+
+    def test_without_a_settings_store_it_is_the_settings_default(self) -> None:
+        """A process without a store, such as the terminal client, has no setting to read."""
+        provider = _make_mock_provider(response_content=_good_verdict_json())
+        judge = _make_judge(provider)
+        assert self._sent(judge, provider) == 32_768 < ModelCapabilities().max_output_tokens
+
+    def test_it_is_what_the_alias_sets(self) -> None:
+        provider = _make_mock_provider(response_content=_good_verdict_json())
+        judge = _make_judge(provider)
+        self._with_alias_limit(judge, 12_345)
+        assert self._sent(judge, provider) == 12_345
+
+    def test_it_is_the_stored_setting_when_the_alias_sets_none(self) -> None:
+        provider = _make_mock_provider(response_content=_good_verdict_json())
+        judge = _make_judge(provider)
+        store = MagicMock(get=lambda key, *a: 600 if key == "model.max_tokens" else "")
+        judge._binding_state = replace(judge._binding_state, config_store=store)
+        assert self._sent(judge, provider) == 600
+
+    def test_it_is_not_fitted_to_the_window(self) -> None:
+        """The alias is the source of truth (maintainer, 2026-12-26).  A fit by a worst-case count
+        of the prompt fell back to 2,048 on a long prompt full of digits, also in a large window."""
+        provider = _make_mock_provider(response_content=_good_verdict_json())
+        judge = _make_judge(provider)
+        judge._judge_context_window = 8_192
+        assert self._sent(judge, provider, "1234567890," * 400) == 32_768
+
+    def test_a_request_that_the_server_refuses_is_a_warning(self) -> None:
+        """A server that refuses the limit refuses every request, so an operator has to see it."""
+        import structlog
+
+        provider = _make_mock_provider()
+        provider.create_streaming.side_effect = RuntimeError("max_tokens is too large")
+        judge = _make_judge(provider)
+        with structlog.testing.capture_logs() as logs:
+            verdict = judge._evaluate_single(
+                _make_item(),
+                [{"role": "user", "content": "x"}],
+                cancel_event=None,
+                client=MagicMock(),
+            )
+        assert verdict is None
+        assert [log["log_level"] for log in logs if log["event"] == "judge.turn.failed"] == [
+            "warning"
+        ]
+
+
 class TestArgBudget:
     """The projected ``func_args`` and the conversation transcript share the
     judge model's context window; large arguments are honestly truncated to it

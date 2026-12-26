@@ -133,6 +133,42 @@ When a per-model override is `NULL` (empty in the UI), the global default is
 used. Switching models via `/model <alias>` re-resolves sampling parameters
 from the new model's overrides or global defaults.
 
+The same `max_tokens` is the reply limit of the calls that the framework makes
+on a model by itself: titles, the approval judge and the output guard's judge,
+image and audio perception, speech-to-text through a chat model, and
+`turnstone-doctor` on Anthropic models. The limit counts the model's reasoning
+as well as its answer, so no call has a smaller one of its own. It never
+exceeds the model's maximum output (the alias's
+`capabilities.max_output_tokens` when it sets one). For a model that the
+capability table doesn't list, that maximum is taken to be 64,000 tokens: set
+`capabilities.max_output_tokens` on its alias when the model allows more.
+
+The terminal client has no stored settings. Its `--max-tokens` (or
+`max_tokens` under `[model]` in `config.toml`) stands in for
+`model.max_tokens`: it is the limit of the session's turns and of its title,
+and of the judges on every model that sets no `max_tokens` of its own, whether
+it is defined under `[models.*]` or made up for `--model`. `/model` to such a
+model sets the turns to it too.
+
+A model that only serves one of these roles needs a `max_tokens` on its alias
+when its server accepts less than `model.max_tokens`: a hosted model with a
+smaller maximum output, or a local model whose context window is not much
+larger than the limit.
+
+The alias is also what bounds the size of a perception result. A description
+of an image, a PDF or audio is as long as the perception model's limit allows,
+and it enters every later request of the conversation, while the context
+budget counts a fixed estimate for it: 1,000 tokens for an image, about 16,000
+characters for audio or a document. Give the perception alias a `max_tokens`
+to keep descriptions short (4,096 was the fixed figure).
+
+The same holds for speech-to-text through a chat model: the alias's
+`max_tokens` is what ends a decode that runs away on noise or silence (1,024
+was the fixed figure). Without one, such a decode lasts as long as the default
+limit allows. A dictation is then ended by the server's 25-second deadline,
+with an error or a cut stream; an attachment's transcript arrives whole, so
+one that outlasts the client's timeout fails and is sent again.
+
 ### Per-model concurrency
 
 Each model definition may set `max_concurrency` to limit simultaneous model

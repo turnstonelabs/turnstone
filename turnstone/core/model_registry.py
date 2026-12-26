@@ -1675,6 +1675,7 @@ def load_model_registry(
     detect_context_windows: bool = False,
     prior: Mapping[str, ModelConfig] | None = None,
     keep_refused: Mapping[str, ModelConfig] | None = None,
+    max_tokens: int | None = None,
     reprobe_known_windows: bool = True,
 ) -> ModelRegistry:
     """Build a ModelRegistry from CLI args, ``config.toml``, and database.
@@ -1709,6 +1710,12 @@ def load_model_registry(
     node boots and registers with no models yet, to be configured live via the
     admin panel.  The CLI leaves it False — a REPL with no model is unusable
     and there's no live panel to fix it.
+
+    ``max_tokens``: the CLI's ``--max-tokens``. The CLI has no stored settings,
+    so this stands in for ``model.max_tokens``: it is the reply limit of every
+    entry that sets none of its own, the synthesized ``"default"`` included, and
+    the framework's own calls on such a model (the judges) take the limit of
+    the session's turns. The server passes none.
 
     ``context_window``: the CLI's bootstrap window. It sizes the synthesized
     ``"default"`` entry and, when non-zero, every
@@ -2059,6 +2066,15 @@ def load_model_registry(
             provider=_resolve_openai_provider(provider, base_url),
         )
         defined.setdefault("default", serves_chat({}, model))
+
+    if max_tokens is not None:
+        # The CLI has no stored settings: its limit stands in for ``model.max_tokens`` on
+        # every definition that sets none of its own.
+        from dataclasses import replace
+
+        for name, definition in list(configs.items()):
+            if definition.max_tokens is None:
+                configs[name] = replace(definition, max_tokens=max_tokens)
 
     # A database row recorded as skipped is of no consequence when config.toml
     # serves the alias; only aliases that are really absent count.
