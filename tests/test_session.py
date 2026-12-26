@@ -4281,14 +4281,14 @@ class TestTitleRetry:
         """A reasoning model's answer can arrive wrapped in an unparsed
         ``<think>`` span (lanes that don't split it into reasoning_content)
         plus markdown / quotes. There is no portable switch to disable thinking,
-        so the title pass gives reasoning room (raised max_tokens), relies on
+        so the title pass gives reasoning the model's own reply limit, relies on
         the drain seam's segregation (``split_inline_reasoning`` — this lane
         holds no strip of its own), and peels wrapping decoration — keeping
         INTERNAL punctuation (the hyphen survives)."""
         from turnstone.core.providers._protocol import ModelCapabilities
-        from turnstone.core.session import _TITLE_MAX_TOKENS
 
         session = _make_session()
+        session.max_tokens = 12_345
         storage = _bind_mock_storage(session)
         session._title_generated = True
         session.messages = turns_from_dicts([{"role": "user", "content": "hi"}])
@@ -4314,7 +4314,8 @@ class TestTitleRetry:
         # the think pass swallows whole (the empty-content regression); and the
         # title call forces no temperature — it defers to the session value.
         _, kw = provider.create_streaming.call_args
-        assert kw["max_tokens"] == _TITLE_MAX_TOKENS
+        # The reply limit that a main turn has on this lane, not a figure of the code's.
+        assert kw["max_tokens"] == 12_345
         assert kw["temperature"] == session.temperature
 
     def test_title_skipped_when_reasoning_consumes_whole_budget(self, tmp_db):

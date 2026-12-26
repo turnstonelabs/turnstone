@@ -31,6 +31,7 @@ from turnstone.core.model_turn import (
     ResolvedModelBinding,
     lane_call_client,
     resolve_model_binding,
+    resolve_output_budget,
 )
 from turnstone.core.providers import thinking_off_template_kwargs
 from turnstone.core.providers._http_client import HTTPDeadline, http_request_deadline
@@ -114,11 +115,6 @@ _OMNI_STT_PROMPT = (
     "* When transcribing numbers, write the digits, i.e. write 1.7 and not one point "
     "seven, and write 3 instead of three"
 )
-
-# Bound the omni STT decode.  Gemma caps audio at 30 s and a 30 s transcript is
-# well under this, so the cap only catches a pathological runaway — it never
-# truncates a real transcript.
-_OMNI_STT_MAX_TOKENS = 1024
 
 # Hard limit on the ffmpeg transcode subprocess (seconds).
 _FFMPEG_TIMEOUT_S = 30
@@ -523,7 +519,7 @@ def _transcribe_via_chat(
     prompt: str,
     *,
     extra_body: dict[str, Any] | None = None,
-    max_tokens: int = _OMNI_STT_MAX_TOKENS,
+    config_store: Any | None = None,
     cancel_ref: Any = None,
     admission_wait_s: float | None = None,
     deadline: float | None = None,
@@ -548,7 +544,7 @@ def _transcribe_via_chat(
             manager = client.chat.completions.with_streaming_response.create(
                 model=lane.model,
                 messages=_omni_chat_messages(prompt, audio_b64),
-                max_tokens=max_tokens,
+                max_tokens=resolve_output_budget(binding, config_store),
                 extra_body=extra_body or None,
             )
             refuse_aborted_request(cancel_ref)
@@ -567,11 +563,17 @@ def _transcribe_binding(
     data: bytes,
     filename: str,
     prompt: str = "",
+    config_store: Any | None = None,
     cancel_ref: Any = None,
     admission_wait_s: float | None = None,
     deadline: float | None = None,
 ) -> TranscriptionResult:
-    """Transcribe through one already-resolved binding generation."""
+    """Transcribe through one already-resolved binding generation.
+
+    An omni model's reply limit is its own setting (:func:`resolve_output_budget`), read with
+    *config_store*.  Code has no figure of its own for a transcript: the alias's ``max_tokens``
+    is what ends a decode that runs away.
+    """
     lane = binding.lane
     cfg = binding.config
     if cfg is None:
@@ -612,6 +614,7 @@ def _transcribe_binding(
                 data,
                 prompt or _OMNI_STT_PROMPT,
                 extra_body=_omni_chat_extra_body(cfg),
+                config_store=config_store,
                 cancel_ref=cancel_ref,
                 admission_wait_s=admission_wait_s,
                 deadline=deadline,
@@ -670,6 +673,7 @@ def transcribe(
         data=data,
         filename=filename,
         prompt=prompt,
+        config_store=config_store,
         cancel_ref=cancel_ref,
         admission_wait_s=admission_wait_s,
         deadline=deadline,
@@ -757,6 +761,7 @@ def transcribe_stream(
             data=data,
             filename="speech.webm",
             prompt=prompt,
+            config_store=config_store,
             cancel_ref=cancel_ref,
             admission_wait_s=admission_wait_s,
             deadline=deadline,
@@ -779,7 +784,7 @@ def transcribe_stream(
             request_kwargs = {
                 "model": model,
                 "messages": _omni_chat_messages(prompt or _OMNI_STT_PROMPT, audio_b64),
-                "max_tokens": _OMNI_STT_MAX_TOKENS,
+                "max_tokens": resolve_output_budget(binding, config_store),
                 "extra_body": _omni_chat_extra_body(cfg) or None,
                 "stream": True,
             }
@@ -818,7 +823,7 @@ def transcribe_stream(
 # re-sent to the (external, fallible) STT backend on every subsequent turn.
 _TRANSCRIPT_CACHE_MAX = 256
 _transcript_lock = threading.Lock()
-_transcript_cache: dict[tuple[str, str, int, str], str] = {}
+_transcript_cache: dict[tuple[str, str, int, int, str], str] = {}
 
 
 def _clear_transcript_cache_for_test() -> None:
@@ -840,7 +845,8 @@ def transcribe_cached(
 ) -> str | None:
     """Memoized, non-raising :func:`transcribe` for the wire fallback.
 
-    Keyed by principal, concrete alias, registry generation, and content hash.  Returns ``None`` on
+    Keyed by principal, concrete alias, registry generation, a chat model's reply limit, and
+    content hash.  Returns ``None`` on
     an ordinary resolution or backend failure (a placeholder is rendered upstream) and does *not*
     cache failures, so a transient outage doesn't poison the memo; successful strings, ``""``
     included, are cached.  Cancellation and dynamic-auth refusal remain control flow and propagate
@@ -863,10 +869,14 @@ def transcribe_cached(
         log.warning("audio transcription fallback failed: %s", exc)
         return None
     refuse_aborted_request(cancel_ref)
+    # A chat model's reply limit can cut its transcript, and it follows a setting that is no
+    # part of the registry generation.  A transcription endpoint takes no limit.
+    chat = not _serves_transcription_endpoint(binding.config, binding.lane.model)
     key = (
         principal_id.strip(),
         binding.lane.alias,
         binding.registry_generation,
+        resolve_output_budget(binding, config_store) if chat else 0,
         content_hash,
     )
     with _transcript_lock:
@@ -880,6 +890,7 @@ def transcribe_cached(
             binding,
             data=data,
             filename=filename,
+            config_store=config_store,
             cancel_ref=cancel_ref,
         ).transcript
     except (AudioUnavailableError, AudioBackendError) as exc:

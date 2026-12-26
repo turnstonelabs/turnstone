@@ -240,7 +240,17 @@ The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
    `list_directory` to gather evidence before rendering its verdict. Each tool
    result is appended to the conversation and the judge is called again. On
    the final turn, tools are stripped and a forcing message instructs the
-   judge to render its verdict immediately.
+   judge to render its verdict immediately. The cap on each reply counts the
+   judge's reasoning as well as its verdict, so it is the judge model's own
+   `max_tokens`: the alias's value, else the `model.max_tokens` setting, never
+   above the model's maximum output. It is not fitted to the context window: a
+   judge model whose server refuses a request when prompt and limit together
+   exceed the window needs a `max_tokens` on its alias. A request that the
+   judge's server refuses is logged as a warning (`judge.turn.failed`), and
+   the call gets no verdict from the model. A judge that reasons at length is
+   now ended by `judge.timeout`, which applies to each of its turns (up to five
+   for one call), and not by a small cap: a lower effort or `max_tokens` on the
+   judge's alias shortens the wait.
 3. **Verdict parsing**: The judge's final text response is parsed as JSON using
    a four-stage strategy: direct parse, markdown code block extraction,
    brace-counting, and regex field extraction as a last resort.

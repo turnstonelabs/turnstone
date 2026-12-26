@@ -214,6 +214,7 @@ from turnstone.core.model_turn import (
     resolve_lane,
     resolve_max_tokens_setting,
     resolve_model_binding,
+    resolve_output_budget,
     resolve_temperature_setting,
     same_model_lane_binding,
     serialized_tool_chars,
@@ -2575,10 +2576,10 @@ _SKILL_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # title text never lands (``finish_reason=length``, empty ``content`` → skip).
 # This hits auto-title and refresh alike (shared path) on any thinking model.
 # Code deliberately does NOT bound the thinking (no effort value survives the
-# assignment scheme unless the operator set one), so the budget must fit a
-# full thinking pass at the MODEL'S OWN default — the prompt's hard word cap
-# keeps the visible answer trivially cheap, and ``_TITLE_MAX_TOKENS`` carries
-# the rest.  Recover the title from ``content`` — TAGGED reasoning is
+# assignment scheme unless the operator set one), so the call takes the reply
+# limit that a main turn has on this lane (``self.max_tokens``): the model's
+# own setting, not a figure of the code's.  The prompt's hard word cap keeps
+# the visible answer trivially cheap.  Recover the title from ``content`` — TAGGED reasoning is
 # segregated at the drain seam (``split_inline_reasoning``) and this lane
 # holds no strip of its own, but a server can also leave reasoning inline
 # and UNMARKED — no tags, no ``reasoning_content`` — which no seam may
@@ -2587,7 +2588,7 @@ _SKILL_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # word character — see the pick loop), then peel a ``Title:`` label and
 # wrapping markdown/quote decoration.  Internal punctuation is preserved
 # so ``.NET``, ``CI/CD``, ``v1.6.0`` survive.
-_TITLE_MAX_TOKENS = 8192
+#
 # Match the manual-rename (alias) cap so generated and hand-set titles share
 # one length bound.
 _TITLE_MAX_CHARS = 80
@@ -2621,7 +2622,8 @@ _WATCH_QUEUE_SOFT_CAP = 50
 # blob can be multi-MB, but the form the model actually sees (perception / STT /
 # extracted text, or rasterized pages) is far smaller and its exact size isn't
 # known until wire build — so the trimming budget charges min(size_bytes, this).
-# Sized to the perception describe cap (max_tokens ~4096 -> ~16K chars).
+# An estimate, not a bound: how long a description or transcript is rests with the reply limit
+# of the model that makes it (its alias's ``max_tokens``), which code doesn't cut.
 _DOC_BUDGET_CHAR_CAP = 16_000
 
 # Fetched and locally extracted document text is presentation data, so size it
@@ -7161,7 +7163,7 @@ class ChatSession:
                         ),
                         Turn.user(snippet),
                     ],
-                    max_tokens=_TITLE_MAX_TOKENS,
+                    max_tokens=self.max_tokens,
                     lane=title_lane,
                     principal_id=captured_principal,
                 )
@@ -9004,9 +9006,11 @@ class ChatSession:
 
         # Peek before building parts: PDF rendering is expensive, while a memo
         # hit already has the description needed by the primary model.
+        reply_limit = resolve_output_budget(binding, self._config_store)
         text = describe_peek(
             principal_id=effective_principal,
             binding=binding,
+            max_tokens=reply_limit,
             content_hash=content_hash,
         )
         if text is None:
@@ -9020,6 +9024,7 @@ class ChatSession:
             )
             text = describe_cached(
                 binding=binding,
+                max_tokens=reply_limit,
                 principal_id=effective_principal,
                 content_hash=content_hash,
                 parts=built_parts,
@@ -10012,12 +10017,12 @@ class ChatSession:
         inherits the lane's full assignment scheme (operator rungs → model
         definition → omit) with NO code-supplied default: a code-chosen
         effort is an unvetted token on local vocabularies and can flip
-        template thinking toggles the operator never engaged.  These calls
-        run inside small token budgets, so on thinking models the operator
-        must budget effort via the alias/model definition — an unbounded
-        thinking pass consuming the whole budget surfaces as the documented
-        empty-content signature (#676), and the max_tokens here are sized
-        generously for exactly that reason.  A caller that already captured a
+        template thinking toggles the operator never engaged.  A title takes
+        the session's own reply limit and a web_fetch extraction its own
+        budget; on thinking models the operator budgets effort via the
+        alias/model definition, and a thinking pass that uses the whole limit
+        still surfaces as the documented empty-content signature (#676).  A
+        caller that already captured a
         session-model lane can inherit its frozen operator sampling knobs;
         callers without such a snapshot relay any user-facing override
         explicitly.  Extra params resolve inside the lane from the same single config
