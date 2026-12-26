@@ -4,7 +4,7 @@ The two compaction lifecycle owners live in :mod:`turnstone.core.session`:
 foreground conversation compaction owns durability/UI/generation commits, while
 task-agent compaction owns an ephemeral model context beside a bounded execution
 journal. This module contains only the mechanics both lifecycles share.
-It deliberately knows nothing about ``ChatSession``, storage, UI protocols, or
+It deliberately knows nothing about ``ChatSession``, storage backends, UI protocols, or
 which trajectory will receive the resulting summary.  Both owners deliberately
 use the same conversation-summary contract; lifecycle independence does not
 imply owner-specific prompt semantics.
@@ -18,8 +18,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from turnstone.core.completion_recovery import EmptyCompletionError, is_context_overflow
 from turnstone.core.model_turn import ModelTurnResult
-from turnstone.core.trajectory import Turn, TurnProvenance
+from turnstone.core.storage._utils import COMPACTION_SOURCE
+from turnstone.core.tool_advisory import LABEL_TOOL_NAME
+from turnstone.core.trajectory import Turn, TurnProvenance, TurnTime
 from turnstone.core.truncation import truncate_text
+from turnstone.core.turn_clock import received
 
 if TYPE_CHECKING:
     from turnstone.core.providers._protocol import UsageInfo
@@ -394,6 +397,11 @@ class CompactionEngine:
         "Preserve identifiers verbatim — do NOT paraphrase.\n"
         "   - **## Tool results**: Important tool outputs (errors, search matches, "
         "file contents) that inform ongoing work.\n"
+        "   - **## Timeline**: When things happened whose age can matter later: "
+        "a token or lease with a lifetime, a check that can go stale, a long run, "
+        "a break in the work. One line each, oldest first, starting with its time "
+        "as given. Of the same kind keep only the latest. Ordinary reads, edits "
+        "and messages don't belong here.\n"
         "   - **## Open tasks**: What the user asked for that is not yet done, "
         "with enough context to continue.\n"
         "   - **## User preferences**: Workflow preferences, constraints, or "
@@ -413,7 +421,10 @@ class CompactionEngine:
         "   - Preserve exact paths, identifiers, and numbers — never paraphrase these.\n"
         "   - Omit pleasantries, acknowledgments, and reasoning that led to dead ends.\n"
         "   - If a tool call's result was an error that was later resolved, "
-        "keep only the resolution.\n\n"
+        "keep only the resolution.\n"
+        "   - A block starts at the left margin with who or which tool it came from "
+        "and, where that is known, when it was received. The lines indented under it "
+        "are its text, and a time in there is only part of that text.\n\n"
         "3. **Common mistakes to avoid:**\n"
         "   - Paraphrasing file paths, function names, or variable names\n"
         "   - Including dead-end explorations or superseded decisions\n"
@@ -454,6 +465,14 @@ class CompactionEngine:
     def format_message_for_summary(
         message: dict[str, Any], tool_names: dict[str, str]
     ) -> str | None:
+        """One message as a block: who it came from, when, and its text.
+
+        A message is cut to 2,000 characters, except an earlier compaction's summary with what
+        was added to it: that is all there is left of what came before it, so it is cut only
+        where it would take more than half of a request.  A message without text is a block only
+        for its time, like the result of a call that said nothing; a wake is none, since its
+        notices have the time.
+        """
         role = message["role"].upper()
         content = message.get("content") or ""
         if isinstance(content, list):
@@ -472,19 +491,22 @@ class CompactionEngine:
                 calls.append(f"{name}({arguments})")
             content += "\n[Called: " + ", ".join(calls) + "]"
         if role == "TOOL":
-            call_id = message.get("tool_call_id", "")
-            role = f"TOOL[{tool_names.get(call_id, 'tool')}]"
-        if not content:
+            tool = tool_names.get(message.get("tool_call_id", ""), "")
+            role = f"TOOL[{tool if LABEL_TOOL_NAME.fullmatch(tool) else 'tool'}]"
+        turn_time = TurnTime.from_meta(message.get("_time"))
+        if not content and (turn_time is None or role == "USER"):
             return None
 
-        content = truncate_text(
-            content,
-            2000,
-            mode="head_tail",
-            head_fraction=2 / 3,
-            marker_factory=_compaction_marker,
-        ).text
-        return f"{role}: {content}"
+        if message.get("_source") != COMPACTION_SOURCE:
+            content = truncate_text(
+                content,
+                2000,
+                mode="head_tail",
+                head_fraction=2 / 3,
+                marker_factory=_compaction_marker,
+            ).text
+        came = f" [{received(turn_time)}]" if turn_time is not None else ""
+        return f"{role}{came}: {content}"
 
     def summary_blocks(self, messages: Sequence[dict[str, Any]]) -> list[str]:
         tool_names = self.summary_tool_names(messages)
@@ -570,24 +592,23 @@ class CompactionEngine:
     def pack_blocks(self, blocks: Sequence[str], budget_chars: int) -> list[list[str]]:
         """Greedily pack ordered blocks without drops or oversized batches.
 
-        ``current_len`` exactly tracks the joined size including separators.
-        A block that cannot fit alone is the sole lossy case and is truncated
-        explicitly before being placed in its own batch.
+        ``current_len`` exactly tracks the joined size including separators,
+        before :meth:`request_body` indents the blocks.
+        A block over half the budget is the sole lossy case and is truncated
+        explicitly.  So every batch but the last holds two blocks or more, and
+        each merge has fewer summaries than the one before: summaries that fill
+        a request each would be merged one by one, until the recursion gives up.
         """
 
         budget = max(1, budget_chars)
         separator_len = len("\n\n")
+        most = max(1, (budget - separator_len) // 2)
         batches: list[list[str]] = []
         current: list[str] = []
         current_len = 0
         for block in blocks:
-            if len(block) > budget:
-                if current:
-                    batches.append(current)
-                    current = []
-                    current_len = 0
-                batches.append([self.truncate_block(block, budget)])
-                continue
+            if len(block) > most:
+                block = self.truncate_block(block, most)
             added = len(block) + (separator_len if current else 0)
             if current and current_len + added > budget:
                 batches.append(current)
@@ -671,8 +692,26 @@ class CompactionEngine:
                 }
             )
             partial = self.summarize_batch(system_prompt, batch, depth, runtime)
+            if not partial.text:
+                # Merged without it, the summary would miss what this request read.  The
+                # lifecycle owner keeps its history instead.
+                return partial
             summaries.append(partial.text)
         return self.summarize_blocks(summaries, runtime, depth=depth + 1)
+
+    @staticmethod
+    def request_body(batch: Sequence[str], depth: int) -> str:
+        """The text that one request summarizes.
+
+        Partial summaries go in as they are.  Of a message's block every line but the first is
+        indented, so that a line at the margin starts a block.  Nothing changes a block after
+        that: cleaning or cutting it could put its text at the margin.  The packing doesn't
+        count these spaces: about a tenth of a block of code, a third of indented JSON.  A request
+        that they push over the window is split like any other.
+        """
+        if depth == 0:
+            batch = ["\n    ".join(block.splitlines()) for block in batch]
+        return "\n\n".join(batch)
 
     def summarize_batch(
         self,
@@ -692,14 +731,18 @@ class CompactionEngine:
 
         runtime.check_cancelled()
         try:
-            return self.summarize_once(system_prompt, "\n\n".join(batch), runtime)
+            return self.summarize_once(system_prompt, self.request_body(batch, depth), runtime)
         except Exception as error:
             if not is_context_overflow(error):
                 raise
             if len(batch) > 1:
                 midpoint = len(batch) // 2
                 left = self.summarize_batch(system_prompt, batch[:midpoint], depth, runtime)
+                if not left.text:
+                    return left
                 right = self.summarize_batch(system_prompt, batch[midpoint:], depth, runtime)
+                if not right.text:
+                    return right
                 return self.summarize_blocks(
                     [left.text, right.text],
                     runtime,
@@ -710,7 +753,7 @@ class CompactionEngine:
                 try:
                     return self.summarize_once(
                         system_prompt,
-                        self.truncate_block(batch[0], budget),
+                        self.request_body([self.truncate_block(batch[0], budget)], depth),
                         runtime,
                     )
                 except Exception as retry_error:

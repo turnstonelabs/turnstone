@@ -31,6 +31,27 @@ retired. See [the release process](docs/releasing.md).
   the summary for what the user said earlier, and it doesn't read attachments,
   which include a paste of 2,000 characters or more in the web client.
 
+### Changed
+
+- **After a compaction, an agent still knows when things happened (#1681).** The
+  summarizer read the conversation without times, so a summary said that a token
+  was valid for an hour, but not since when. It now sees when each message and
+  tool result came, and the summary has a section for the things whose age can
+  matter later: a token or lease with a lifetime, a check that can go stale, a
+  long run, a break in the work. The quote of the user's last message says when
+  it came. A time is when the agent received something, so a comment typed with
+  an approval has the time at which the tools were done. A message that went in
+  beside the results of tools has none, nor has what was saved before messages
+  stored their time.
+- **A compaction reads far more of the summary of the one before it.** It read at
+  most 2,000 characters of it, as of any message, so in a long run each
+  compaction lost the middle of what the one before had kept. The limit is now
+  half of what one request to the summarizer holds: about 10,000 characters in a
+  context window of 16,000 tokens, 21,000 in one of 32,000, 43,000 in one of
+  64,000 and 136,000 in one of 128,000. A longer summary still loses its middle.
+  In windows of up to 64,000 tokens, more compactions take three requests
+  instead of one.
+
 ### Fixed
 
 - **Model calls that the framework makes itself take the model's own reply limit
@@ -113,6 +134,9 @@ retired. See [the release process](docs/releasing.md).
   while tools run, it can't be retried or taken back.
 - **`recall` and `/history` searches leave out the operator notes before and
   after a compaction.** They say the same words every time.
+- **A compaction that gets no answer to one of its requests keeps the
+  conversation.** It merged the other answers and reported success, and what that
+  request had read was gone.
 
 ## [2026-12-25]
 

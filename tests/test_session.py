@@ -12748,7 +12748,7 @@ class TestDeliverWakeNudge:
         assert wake_msg["content"] == ""
         assert "_reminders" not in wake_msg
         sys_turns = [m for m in msgs if m.get("role") == "system"]
-        assert {"role": "system", "_source": "idle_children", "content": "your kids"} in sys_turns
+        assert ("idle_children", "your kids") in [(m["_source"], m["content"]) for m in sys_turns]
 
     def test_foreign_retained_input_does_not_kill_the_wake(self, tmp_db):
         """Round-4 review pin: a persistence-retained FOREIGN queued entry
@@ -12775,7 +12775,7 @@ class TestDeliverWakeNudge:
             session.deliver_wake_nudge_from_queue()
         # The nudge drained onto the synthetic turn...
         sys_turns = [m for m in dicts_from_turns(session.messages) if m.get("role") == "system"]
-        assert {"role": "system", "_source": "idle_children", "content": "your kids"} in sys_turns
+        assert ("idle_children", "your kids") in [(m["_source"], m["content"]) for m in sys_turns]
         # ...and alice's entry is retained, never consumed under bob.
         assert "qa" in session._queued_messages
         assert not any(

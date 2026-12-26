@@ -1816,7 +1816,7 @@ is not forced into one shape where doing so would discard semantics:
 | task-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; a task agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
 | judge conversation | shared exact-cap head + tail: the user's messages share their room, one tool result or notice has a fixed share of the judge's budget, a call of the assistant's is cut only without room | the judge rules on what the user said, so a cut there holds its approval, while a large result must not push out the turn |
-| compaction blocks | shared exact-cap 2/3 head + 1/3 tail | preserves more opening context while retaining the conclusion |
+| compaction blocks | shared exact-cap 2/3 head + 1/3 tail; an earlier compaction's summary is read whole, with what was added to it, up to half of what one request of the summarizer holds | preserves more opening context while retaining the conclusion; an earlier summary is all there is left of what came before it |
 | `search`, `inspect_workstream` | bespoke degradation ladder sized to the fold's cap, then the fold's cut as a backstop | generic head/tail would silently drop middle files or middle messages the formatter deliberately kept |
 | `wait_for_workstream` | the executor returns the result whole and admission fits it to the cap the fold applies, after any mid-turn compaction, the batch's earlier results and the structural floor: as many children's messages as fit stay whole, status texts first and then the smallest, and the rest share what is left, each cut from the end and marked `truncated` with `message_chars`; fitted again after redaction lengthens it, with the fold's cut the backstop for a result too wide even with every message cut to nothing | a head/tail cut of the JSON would drop children's entries (their ids and states) along with their text, an estimate made when the wait returns can't see the compaction or the siblings that move the cap, and keeping the smallest whole cuts the fewest messages, so the fewest need a follow-up read |
 | `web_search` snippets and `web_fetch` text | shared exact-cap head within surface-specific result/document budgets | search snippets and top-heavy pages are ordered prefixes; the web document share still scales with the pinned lane |
@@ -1872,7 +1872,8 @@ who sent a message in a shared workstream, and the time.
 **Time.** The clock is read once, when a user message or a tool result enters
 the conversation, and the time is stored with that turn. A message sent while
 tools run goes in with their results as an operator turn, which stores none; the
-operator turn that the loop goes on from after a compaction stores one.
+operator turn that the loop goes on from after a compaction stores one, and the
+notices that woke the agent store the time of the wake.
 Lowering (`add_times`) renders it: a tool result closes with when it was
 received and how long the call ran, and the first message, or one that comes ten
 minutes or more after the last time the model was given, is followed by an
@@ -2727,21 +2728,31 @@ described above.
 Each compaction pins one `ModelLane` for the complete operation. Blocks are
 packed to an estimated window budget; a real provider overflow recursively
 subdivides the batch and merges partial summaries rather than silently dropping
-the newest messages. The summary preserves:
+the newest messages. A block takes at most half of a request, so that each merge
+has fewer summaries than the one before. A longer one, in practice an earlier or
+a partial summary, keeps its head and tail. When one of several requests comes
+back empty, the compaction ends without a summary and the history stays. The
+summary preserves:
 
 - Decisions made (architecture, libraries, approaches)
 - Files read, created, or modified
 - Exact identifiers, paths, and code snippets
 - Important tool results
+- When things happened whose age can matter later
 - Open tasks
 - User preferences
 
+The compaction replaces the turns that hold the times. So the summarizer reads
+each message as a block that opens with who it came from and, where a time is
+stored, when it came. The block's further lines are indented under that one. A
+notice that woke the agent has the time of the wake.
+
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the user's last words (their last message, and what
-they sent while tools ran after it) and a bounded verbatim wind-down. A second
-compaction quotes only what they sent since the first. Coordinator compaction
-appends exact task/child handle mappings from storage instead of asking the
-summarizer to transcribe opaque IDs.
+compaction can also carry the user's last words (their last message with the
+time it came, and what they sent while tools ran after it) and a bounded
+verbatim wind-down. A second compaction quotes only what they sent since the
+first. Coordinator compaction appends exact task/child handle mappings from
+storage instead of asking the summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:
 

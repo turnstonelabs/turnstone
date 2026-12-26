@@ -114,9 +114,10 @@ conversations = sa.Table(
     # poll_count, max_polls, is_final}`` so ``/history`` can rebuild the
     # structured watch-result card; other kinds ride generically.  Two of these
     # reach a provider: the user's words in a ``user_interjection``'s
-    # ``message``, which a compaction quotes, and a ``compaction_resume`` row's
-    # ``time``.  A third, ``in_order`` on a ``user_interjection``, decides where
-    # the Messages converter places it.  Added in migration 060.
+    # ``message``, which a compaction quotes, and the ``time`` of a
+    # ``compaction_resume`` row or of a notice that woke the agent.  A third,
+    # ``in_order`` on a ``user_interjection``, decides where the Messages
+    # converter places it.  Added in migration 060.
     sa.Column("meta", sa.Text, nullable=True),
     # Stable idempotency identity for an admitted live conversation commit. A
     # retry after an ambiguous database acknowledgement can recover the original
