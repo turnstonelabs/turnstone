@@ -643,7 +643,7 @@ if (lateOutputs.length !== 1 || lateOutputs[0].output !== "orphan final")
         source,
         "  _fileResultChip(row, isError, denied, effectStatus) {",
     )
-    announce_block = _as_function(source, "  announceToolBlock(items) {")
+    announce_block = _as_function(source, "  announceToolBlock(items, timestamp) {")
     announce_key = _as_function(source, "  _announceKey(items) {")
     _run_module(
         tmp_path,

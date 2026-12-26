@@ -37,6 +37,7 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -997,7 +998,11 @@ class SessionUIBase:
         with self._listeners_lock:
             self._event_id += 1
             event_id = self._event_id
-            data = {**data, "_event_id": event_id}
+            data = {
+                **data,
+                "_event_id": event_id,
+                "_timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S"),
+            }
             if data.get("type") in ("content", "reasoning"):
                 # Preserve the existing dedup contract: only token
                 # events carry the ``_seq`` tag.  Non-token events

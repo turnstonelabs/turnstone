@@ -2325,6 +2325,11 @@ def reconstruct_turns(
             meta.extra["storage_attachment_ids"] = parse_attachment_refs(row[11])
         if len(row) > 12 and isinstance(row[12], str) and row[12]:
             meta.commit_key = row[12]
+        # Per-row timestamp from the conversations table (%Y-%m-%dT%H:%M:%S UTC).
+        # Carried as an internal side channel (meta.extra) so it reaches the
+        # dict bridge as `_timestamp` — never the OpenAI wire or the export.
+        if len(row) > 13 and isinstance(row[13], str) and row[13]:
+            meta.extra["timestamp"] = row[13]
         src = str(source) if source else None
 
         if role == "user":

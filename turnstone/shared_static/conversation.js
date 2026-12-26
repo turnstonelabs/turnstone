@@ -838,12 +838,50 @@ export function buildConvBatchDisclosure() {
   return button;
 }
 
+// Per-batch <time> element — same date-aware label as the message bubble
+// stamp (today → local time; older → "Dec 10, 2026 09:30:00").  The stored
+// stamp is UTC (%Y-%m-%dT%H:%M:%S); parsed as UTC, rendered local.
+export function buildConvBatchTime(ts) {
+  if (typeof window.__turnstoneShowTimestamps === "function" && !window.__turnstoneShowTimestamps()) {
+    return null;
+  }
+  const t = (typeof ts === "string" && ts) ? ts : new Date().toISOString();
+  const time = document.createElement("time");
+  time.className = "conv-batch-time";
+  time.dateTime = t;
+  time.title = t;
+  let label = t;
+  try {
+    const d = new Date(/[+-]\d{2}:?\d{2}$/.test(t) || t.endsWith("Z") ? t : t + "Z");
+    if (!isNaN(d.getTime())) {
+      const now = new Date();
+      const sameDay =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+      const timeStr = d.toLocaleTimeString([], { hour12: false });
+      if (sameDay) {
+        label = timeStr;
+      } else {
+        const dateStr = d.toLocaleDateString([], {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+        });
+        label = dateStr + " " + timeStr;
+      }
+    }
+  } catch (e) { /* keep raw */ }
+  time.textContent = label;
+  return time;
+}
+
 // Empty batch shell (.conv-batch) + header strip (kicker / summary / tier).
 // The caller appends rows + actions/status and flips the state modifier
 // (--pending/--auto/--running/--approved/--denied/--error).  opts:
 //   parallel (bool)  -- >=2 calls: rows share the left rail
 //   stateClass (str) -- e.g. "conv-batch--pending" (omit for the neutral shell)
-//   kickerText / summaryText / tierText
+//   kickerText / summaryText / tierText / timestamp
 export function buildConvBatchShell(opts) {
   opts = opts || {};
   const batch = document.createElement("div");
@@ -870,6 +908,10 @@ export function buildConvBatchShell(opts) {
     tier.className = "conv-batch-tier";
     tier.textContent = opts.tierText;
     head.appendChild(tier);
+  }
+  if (opts.timestamp) {
+    const stamp = buildConvBatchTime(opts.timestamp);
+    if (stamp) head.appendChild(stamp);
   }
   head.appendChild(buildConvBatchDisclosure());
   batch.appendChild(head);

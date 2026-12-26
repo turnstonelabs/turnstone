@@ -670,6 +670,7 @@ export function acceptUserTurnEvent(evt, host) {
       sender: evt.sender || "",
       source: evt.source || "",
       viewer: viewer,
+      timestamp: evt._timestamp || null,
     });
   }
   if (eventId) host.renderedEventIds.add(eventId);

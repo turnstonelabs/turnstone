@@ -734,6 +734,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             conversations.c.meta,
             conversations.c.attachments,
             conversations.c.commit_key,
+            conversations.c.timestamp,
         )
         with self._conn() as conn:
             if limit is not None and limit > 0:

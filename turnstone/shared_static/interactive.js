@@ -29,6 +29,7 @@ import {
   buildSystemNudgeMarker,
   buildConvBatchShell,
   buildConvBatchDisclosure,
+  buildConvBatchTime,
   buildConvRow,
   buildConvCmd,
   attachConvFullCall,
@@ -101,6 +102,48 @@ import {
   shiftToolOccurrence,
 } from "./tool_projection.js";
 import { STREAM_STATUS_TEXT, WorkstreamSync } from "./workstream_sync.js";
+
+// Render a <time> element for a message bubble.  Prefers the stored ISO
+// timestamp (history replay); falls back to the local creation time (live).
+// Shows local wall-clock time; the raw ISO sits in the title attribute.
+function _msgTimeEl(ts) {
+  if (typeof window.__turnstoneShowTimestamps === "function" && !window.__turnstoneShowTimestamps()) {
+    return null;
+  }
+  const t = (typeof ts === "string" && ts) ? ts : new Date().toISOString();
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  const time = document.createElement("time");
+  time.className = "msg-time";
+  time.dateTime = t;
+  time.title = t;
+  let label = t;
+  try {
+    // Stored stamps are UTC (%Y-%m-%dT%H:%M:%S); parse as UTC, render local.
+    const d = new Date(/[+-]\d{2}:?\d{2}$/.test(t) || t.endsWith("Z") ? t : t + "Z");
+    if (!isNaN(d.getTime())) {
+      const now = new Date();
+      const sameDay =
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate();
+      const timeStr = d.toLocaleTimeString([], { hour12: false });
+      if (sameDay) {
+        label = timeStr;
+      } else {
+        const dateStr = d.toLocaleDateString([], {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+        });
+        label = dateStr + " " + timeStr;
+      }
+    }
+  } catch (e) { /* keep raw */ }
+  time.textContent = label;
+  meta.appendChild(time);
+  return meta;
+}
 
 let _paneCounter = 0;
 
@@ -477,7 +520,7 @@ class Pane {
     return el;
   }
 
-  addSystemContext(content, source, meta) {
+  addSystemContext(content, source, meta, timestamp) {
     // First-class operator-context system turn — the consolidation of the
     // legacy metacognition reminders / user interjections / output-guard
     // notes into one role="system" trajectory turn.  Rendered as a distinct
@@ -517,6 +560,8 @@ class Pane {
     const el = document.createElement("div");
     el.className =
       "msg system-context operator-context" + (important ? " important" : "");
+    const stamp = _msgTimeEl(timestamp);
+    if (stamp) el.appendChild(stamp);
     const body = document.createElement("div");
     body.className = "msg-body";
     const labelEl = document.createElement("span");
@@ -580,6 +625,8 @@ class Pane {
     this.removeEmptyState();
     const el = document.createElement("div");
     el.className = "msg user";
+    const stamp = _msgTimeEl(opts.timestamp);
+    if (stamp) el.appendChild(stamp);
     if (opts.clientSendId) el.dataset.clientSendId = opts.clientSendId;
     if (opts.eventId != null) el.dataset.eventId = String(opts.eventId);
     if (opts.sender) el.dataset.sender = opts.sender;
@@ -1498,7 +1545,7 @@ class Pane {
         this._reasoningActivity.finish();
         this.currentReasoningEl = null;
         if (!this.currentAssistantEl) {
-          this._newAssistantBubble();
+          this._newAssistantBubble(evt._timestamp || null);
         }
         this.contentBuffer += evt.text;
         streamingRender(this.currentAssistantBodyEl, this.contentBuffer);
@@ -1595,7 +1642,7 @@ class Pane {
           // when content begins.
           this.currentReasoningEl = null;
           if (!this.currentAssistantEl) {
-            this._newAssistantBubble();
+            this._newAssistantBubble(evt._timestamp || null);
           }
           if (this.contentBuffer.length < evt.content.length) {
             this.contentBuffer = evt.content;
@@ -1663,7 +1710,7 @@ class Pane {
         // place (matched by call_id) rather than appending a duplicate.
         // A sub-agent's steps (parent_call_id set) nest in the task card.
         if (!this._routeAgentItems(evt.items, "pending")) {
-          this.announceToolBlock(evt.items);
+          this.announceToolBlock(evt.items, evt._timestamp || null);
         }
         break;
 
@@ -1678,7 +1725,7 @@ class Pane {
         // instead of painting a duplicate top-level row.  Top-level tool_info
         // (no parent_call_id) falls through to the normal inline block.
         if (!this._routeAgentItems(evt.items, "info")) {
-          this.showInlineToolBlock(evt.items, true);
+          this.showInlineToolBlock(evt.items, true, undefined, undefined, evt._timestamp || null);
         }
         break;
 
@@ -1696,6 +1743,7 @@ class Pane {
             false,
             evt.judge_pending,
             this._cycleKey(evt),
+            evt._timestamp || null,
           );
         }
         break;
@@ -1800,6 +1848,7 @@ class Pane {
           evt.content || "",
           evt.source || "",
           evt.meta || null,
+          evt._timestamp || null,
         );
         if (sysEid) this._renderedSystemEventIds.add(sysEid);
         break;
@@ -1943,9 +1992,11 @@ class Pane {
   // content and in_progress_snapshot branches): bubble + body + the
   // persistent copy action, with the streaming refs assigned as a unit
   // so the two branches cannot drift.
-  _newAssistantBubble() {
+  _newAssistantBubble(ts) {
     this.currentAssistantEl = document.createElement("div");
     this.currentAssistantEl.className = "msg assistant";
+    const stamp = _msgTimeEl(ts);
+    if (stamp) this.currentAssistantEl.appendChild(stamp);
     this.currentAssistantBodyEl = document.createElement("div");
     this.currentAssistantBodyEl.className = "msg-body";
     this.currentAssistantEl.appendChild(this.currentAssistantBodyEl);
@@ -2618,6 +2669,7 @@ class Pane {
           eventId: msg.event_id,
           sender: msg.sender || "",
           source: msg.source || "",
+          timestamp: msg.timestamp || null,
         });
         if (msg.event_id != null)
           this._renderedUserEventIds.add(String(msg.event_id));
@@ -2654,6 +2706,8 @@ class Pane {
         if (msg.content && msg.content.trim()) {
           const el = document.createElement("div");
           el.className = "msg assistant";
+          const stamp = _msgTimeEl(msg.timestamp);
+          if (stamp) el.appendChild(stamp);
           const bodyEl = document.createElement("div");
           bodyEl.className = "msg-body";
           el.appendChild(bodyEl);
@@ -2684,6 +2738,7 @@ class Pane {
               _convApprovalHead(
                 batchKicker("done", msg.tool_calls.length),
                 msg.tool_calls.map((tc) => ({ func_name: tc.name })),
+                msg.timestamp || null,
               ),
             );
             msg.tool_calls.forEach((tc, idx) => {
@@ -2891,6 +2946,7 @@ class Pane {
           msg.content || "",
           msg.source || "",
           msg.meta || null,
+          msg.timestamp || null,
         );
         if (msg.event_id != null) {
           this._renderedSystemEventIds.add(String(msg.event_id));
@@ -3001,7 +3057,7 @@ class Pane {
     }
   }
 
-  announceToolBlock(items) {
+  announceToolBlock(items, timestamp) {
     const list = (items || []).filter(Boolean);
     if (!list.length) return;
     // Key the shell by its call_id set.  A re-announce of the SAME batch
@@ -3032,7 +3088,11 @@ class Pane {
       list.map((it) => it.call_id).filter(Boolean),
     );
     block.appendChild(
-      _convApprovalHead(batchKicker("evaluating", list.length), list),
+      _convApprovalHead(
+        batchKicker("evaluating", list.length),
+        list,
+        timestamp || null,
+      ),
     );
     list.forEach((item, idx) => {
       block.appendChild(buildToolDiv(item, indexLabel(idx, list.length)));
@@ -3072,7 +3132,7 @@ class Pane {
     return block;
   }
 
-  showInlineToolBlock(items, autoApproved, judgePending, cycleId) {
+  showInlineToolBlock(items, autoApproved, judgePending, cycleId, timestamp) {
     // Who held focus before this card empties a shell or disables the
     // composer: the feedback field below takes focus only if no one did.
     const focusBefore = document.activeElement;
@@ -3101,6 +3161,7 @@ class Pane {
           ? batchKicker("done", items.length)
           : batchKicker("pending", items.length),
         items,
+        timestamp || null,
       ),
     );
 
@@ -4602,7 +4663,7 @@ function buildMediaResultsList(results, totalCount) {
 // Converged approval-card head strip (kicker + summary).  Module-level so
 // both showInlineToolBlock and announceToolBlock (and replay) build the same
 // head as the coordinator's buildConvBatchShell, without a fresh shell element.
-function _convApprovalHead(kickerText, items) {
+function _convApprovalHead(kickerText, items, timestamp) {
   const head = document.createElement("div");
   head.className = "conv-batch-head";
   const k = document.createElement("span");
@@ -4618,6 +4679,10 @@ function _convApprovalHead(kickerText, items) {
   summary.textContent =
     items.length >= 2 ? first + " + " + (items.length - 1) + " more" : first;
   head.appendChild(summary);
+  if (timestamp) {
+    const stamp = buildConvBatchTime(timestamp);
+    if (stamp) head.appendChild(stamp);
+  }
   head.appendChild(buildConvBatchDisclosure());
   return head;
 }
