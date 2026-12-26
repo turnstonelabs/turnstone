@@ -3434,3 +3434,30 @@ class TestCompactionActivityPill:
         assert not ui._compaction_activity_live
         assert ui._ws_current_activity == ""  # idle pair, not the orphan's text
         assert ui._ws_activity_state == ""
+
+
+@pytest.mark.parametrize("compactions", [1, 2])
+def test_final_answer_survives_end_of_turn_compaction(session, compactions):
+    """The completion notice reads the answer, not the summary (#1686)."""
+    session.messages = turns_from_dicts([{"role": "user", "content": "task"}])
+    session._msg_tokens = [1]
+    session._title_generated = True
+    summary = SummaryResult(text="## Decisions\n- Cleaned up.", producer="test")
+
+    with (
+        patch.object(session, "_stream_response", return_value=make_result("42 files cleaned")),
+        patch.object(session, "_full_messages", return_value=[]),
+        patch.object(session, "_update_token_table"),
+        patch.object(session, "_print_status_line"),
+        patch.object(session, "_emit_state"),
+        patch.object(session, "_estimated_prompt_tokens", return_value=8_500),
+        patch.object(session._compaction_engine, "summarize_once", return_value=summary),
+        patch.object(session._compaction_engine, "summarize_blocks", return_value=summary),
+        patch("turnstone.core.session.save_message"),
+    ):
+        session.send("go")
+        if compactions == 2:
+            session._compact_messages(auto=True)
+
+    assert session.messages[-1].source == COMPACTION_SOURCE
+    assert session.final_answer_text() == "42 files cleaned"
