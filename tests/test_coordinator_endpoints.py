@@ -687,6 +687,24 @@ def test_command_on_a_busy_coordinator_is_409(storage):
     session.handle_command.assert_not_called()
 
 
+def test_command_refused_while_live_is_409_not_404(storage):
+    """A live coordinator that refuses dispatch (closed under the manager)
+    must answer the retryable 409, not 404 "coordinator not found" — the
+    caller would treat a live coordinator as gone (#1500)."""
+    mgr, ws, session = _quiet_coord(storage)
+    with ws._lock:
+        ws._closed = True
+    try:
+        client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
+        resp = _post_command(client, ws.id, "/model fast")
+    finally:
+        with ws._lock:
+            ws._closed = False
+    assert resp.status_code == 409
+    assert resp.json() == {"error": "Workstream is temporarily busy — retry shortly."}
+    session.handle_command.assert_not_called()
+
+
 def test_active_list_row_shape_includes_unified_fields(storage):
     """Stage 2 list-verb-lift parity regression — coord active-list row
     carries the always-include fields (ws_id, name, state, kind,

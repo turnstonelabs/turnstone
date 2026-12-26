@@ -2454,6 +2454,8 @@ async def command(request: Request) -> JSONResponse:
         ui,
         ws.session,
         cmd,
+        mgr=mgr,
+        not_found_label="Unknown workstream",
         principal_id=_auth_user_id(request).strip(),
     )
 
