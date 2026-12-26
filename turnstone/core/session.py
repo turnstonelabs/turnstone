@@ -336,7 +336,14 @@ from turnstone.core.truncation import (
     truncate_edges,
     truncate_text,
 )
-from turnstone.core.turn_clock import now_iso, read_clock, result_line, with_zone, zone_names
+from turnstone.core.turn_clock import (
+    now_iso,
+    read_clock,
+    received,
+    result_line,
+    with_zone,
+    zone_names,
+)
 from turnstone.core.watch import WATCH_REMINDER_OPTIONAL_KEYS
 from turnstone.core.web import (
     LINK_TARGET_CHAR_CAP,
@@ -12765,8 +12772,9 @@ class ChatSession:
         the LLM wire (``_source_meta`` is a ``_``-prefixed key).
 
         *turn_time* is for a turn the loop goes on from, where a user turn would bring
-        the time.  Like a user turn's it is a fact on the turn and in the row's
-        ``meta``, not one of the per-kind fields.
+        the time, and for the notices of a wake, whose own turn has no text for a summary
+        to keep.  Like a user turn's it is a fact on the turn and in the row's ``meta``,
+        not one of the per-kind fields.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -16913,6 +16921,7 @@ class ChatSession:
         # before that one was answered, and models that saw it quoted did its work
         # a second time.
         last_user_content = None
+        last_user_came = ""
         if auto:
             split = len(to_summarize)  # preserved == self.messages[split:]
             real_users = self._find_turn_boundaries()
@@ -16922,19 +16931,26 @@ class ChatSession:
                 # their words in its metadata.  A "stop" is one of those: quoting only
                 # the request it stopped would undo it.  A compaction that kept nothing leaves
                 # no typed turn, so the next one quotes all that was sent since.
-                said = [words for m in to_summarize[first:] if (words := _words_of_user(m))]
+                said = [m for m in to_summarize[first:] if _words_of_user(m)]
                 # Quoted into the summary's assistant turn, which the wire
                 # passes leave as written: cleaned here, as the fold cleans it
                 # in its own turn.
-                last_user_content = self._clean_incoming_text("\nThen the user sent: ".join(said))
+                last_user_content = self._clean_incoming_text(
+                    "\nThen the user sent: ".join(map(_words_of_user, said))
+                )
+                # "In 20 minutes" means nothing without a time.  It is when the model received
+                # the message: for a comment typed with an approval, the end of the run.  Only
+                # the first can have one, since an operator turn is stored without.
+                if said and (came := said[0].time) is not None:
+                    last_user_came = f", {received(came)},"
 
         # Build summary blocks from ALL of to_summarize (per-message), then
         # summarize via chunked/hierarchical compaction.  Sizing by the actual
         # formatted size (not the per-message token estimate, which disagreed
-        # with the head+tail-capped formatted text) is what bounds the summary
-        # call so it can't overflow self.context_window.  Summarizing the whole
-        # selection — not a fitting prefix — also fixes the latent drop of the
-        # most-recent (unselected) messages.
+        # with the head+tail-capped formatted text) is what keeps the summary
+        # call within self.context_window; one that overflows all the same is
+        # split.  Summarizing the whole selection — not a fitting prefix — also
+        # fixes the latent drop of the most-recent (unselected) messages.
         to_summarize_dicts = dicts_from_turns(to_summarize)
         blocks = self._summary_blocks(to_summarize_dicts)
         if not blocks:
@@ -17096,7 +17112,7 @@ class ChatSession:
             )
             summary += (
                 f"\n\n## Continue\n"
-                f"The user's last message was: {last_user_content}\n"
+                f"The user's last message{last_user_came} was: {last_user_content}\n"
                 f"Continue assisting from where we left off."
             )
 
@@ -22070,6 +22086,8 @@ class ChatSession:
         ``deliver_wake_nudge_from_queue``).
         """
         from_wake = self._wake_drained_reminders is not None
+        # A summary keeps nothing of the wake itself, so its notices are stored with its time.
+        came = self.messages[-1].time if from_wake and self.messages else None
         if from_wake:
             entries = self._wake_drained_reminders or []
             self._wake_drained_reminders = None  # consume — only delivered once
@@ -22091,6 +22109,7 @@ class ChatSession:
                     source,
                     str(entry.get("text") or ""),
                     deferred_persistence=deferred_persistence,
+                    turn_time=came,
                     **meta,
                 )
             except BaseException:

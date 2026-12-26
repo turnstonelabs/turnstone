@@ -799,7 +799,7 @@ class TestTextFromOutsideComposedIntoSkippedTurns:
 
         token = "0123456789abcdef"
         replies = [
-            *(_responses_reply(f"leaf summary {n}", [self._citation(token)]) for n in range(4)),
+            *(_responses_reply(f"leaf summary {n}", [self._citation(token)]) for n in range(2)),
             _responses_reply("merged summary", []),
         ]
         budgets = iter([40])
@@ -817,7 +817,7 @@ class TestTextFromOutsideComposedIntoSkippedTurns:
             session._msg_tokens = [1] * len(session.messages)
             assert session._do_auto_compact("reactive", preserve_tail=0) is True
 
-        merge_input = json.dumps(requests[4]["input"])
+        merge_input = json.dumps(requests[2]["input"])
         assert "leaf summary 0" in merge_input
         assert token not in merge_input
 

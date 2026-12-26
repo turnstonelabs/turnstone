@@ -786,9 +786,9 @@ class TestPackBlocks:
         for batch in batches:
             assert len("\n\n".join(batch)) <= budget
 
-    def test_boundary_block_exactly_at_budget(self, session):
+    def test_boundary_block_exactly_at_half_the_budget(self, session):
         budget = 100
-        exact = "y" * budget  # len == budget: fits a batch, not oversized
+        exact = "y" * 49  # with its separator half of the budget: not oversized
         blocks = ["short", exact, "tail"]
         batches = session._compaction_engine.pack_blocks(blocks, budget_chars=budget)
         flat = [b for batch in batches for b in batch]
@@ -797,19 +797,31 @@ class TestPackBlocks:
         for batch in batches:
             assert len("\n\n".join(batch)) <= budget
 
-    def test_oversized_lone_block_truncated_in_own_batch(self, session):
+    def test_oversized_block_is_truncated(self, session):
         budget = 100
-        huge = "z" * 500  # > budget → its own truncated batch
+        huge = "z" * 500  # > half the budget
         blocks = ["before", huge, "after"]
         batches = session._compaction_engine.pack_blocks(blocks, budget_chars=budget)
         flat = [b for batch in batches for b in batch]
         assert flat[0] == "before" and flat[-1] == "after"  # neighbours survive
         truncated = [b for b in flat if "[truncated" in b]
         assert len(truncated) == 1
-        assert len(truncated[0]) <= budget
+        assert len(truncated[0]) <= budget // 2
         assert truncated[0].startswith("z")  # head preserved
         for batch in batches:
             assert len("\n\n".join(batch)) <= budget
+
+    def test_summaries_as_long_as_allowed_still_merge(self, session):
+        """A model that shortens nothing: each merge still has to take in more than one of its
+        summaries, or the merges never end."""
+        long = SimpleNamespace(content="s" * 30_000, finish_reason="stop", producer="test")
+        engine = session._compaction_engine
+        with (
+            patch.object(engine, "summary_input_budget_chars", return_value=20_020),
+            patch.object(session, "_utility_completion", return_value=long) as asked,
+        ):
+            assert _summarize_blocks(session, ["b" * 2_000] * 100).text
+        assert asked.call_count == 10 + 5 + 3 + 2 + 1
 
 
 class TestSummaryInputBudget:
@@ -896,8 +908,9 @@ class TestChunkedCompaction:
         """Core regression: many messages with a tiny per-message token estimate
         (the OLD prefix budget would pass them all in one shot) but a formatted
         size that needs several batches.  Every summary call's body must fit
-        ``_summary_input_budget_chars`` — the overflow the chunking fixes — and
-        the recursion must terminate with a real, shrunk summary."""
+        ``_summary_input_budget_chars`` — the overflow the chunking fixes — but for
+        the spaces that indent its lines, and the recursion must terminate with a
+        real, shrunk summary."""
         session.context_window = 5_000
         session.compact_max_tokens = 4_000  # squeezes the input budget to the floor
         session._system_tokens = 0
@@ -907,7 +920,7 @@ class TestChunkedCompaction:
             [
                 {
                     "role": "user" if i % 2 == 0 else "assistant",
-                    "content": f"msg-{i:02d} " + "c" * 200,
+                    "content": f"msg-{i:02d}" + "\nc c c c" * 25,
                 }
                 for i in range(30)
             ]
@@ -921,7 +934,7 @@ class TestChunkedCompaction:
             prefix = session._compaction_engine.COMPACT_USER_PREFIX
             if body.startswith(prefix):
                 body = body[len(prefix) :]
-            recorded.append(len(body))
+            recorded.append(len(body.replace("\n    ", "\n")))
             return SimpleNamespace(
                 content="PARTIAL", finish_reason="stop", producer="summary-producer"
             )
@@ -1571,7 +1584,8 @@ class TestChunkerOverflowSplit:
     def test_lone_oversized_block_floored_then_succeeds(self, session):
         # A single block that overflows even by itself is head/tail-truncated to
         # the floor and retried once — not bailed.
-        floor = session._compaction_engine.MIN_SUMMARY_BUDGET_CHARS
+        # The two lines that the cut adds are indented in the request.
+        floor = session._compaction_engine.MIN_SUMMARY_BUDGET_CHARS + 2 * len("    ")
         calls: list[int] = []
 
         def fake_once(_system_prompt, body, runtime):
