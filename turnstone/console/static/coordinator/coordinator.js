@@ -27,6 +27,7 @@
 // shared #toast (the console shell already provides theme + toast).
 // ---------------------------------------------------------------------------
 import { buildToolImages } from "/shared/composer_attachments.js";
+import { showToast } from "/shared/toast.js";
 import {
   buildWatchResultCard,
   buildCompactionCard,
@@ -74,6 +75,7 @@ import { mountConversationScroll } from "/shared/conversation_scroll.js";
 import { tryParseMcpError, buildMcpErrorEmbed } from "/shared/mcp_error.js";
 import {
   acceptUserTurnEvent,
+  checkHistoryAction,
   clientSendMaySettleForViewer,
   createQueueController,
   mergeRejectedComposerText,
@@ -559,12 +561,9 @@ function createCoordinatorPane(root, wsId, opts) {
   // null when idle/error or when the backend sends no acting id
   // (unauthenticated / older backend). Mirrors the interactive pane.
   let actingUserId = null;
-  // Edit-and-resend latch (#549): set by _editAndResend, consumed by the
-  // reset-settled listener once the rewind's clear_ui refetch settles.  The auth
-  // generation it was composed under rides along, so an edit is never sent as a
-  // different signed-in user.
+  // Edit-and-resend (#549) waits for both the rewind result and reset-settled.
+  // Keep the auth generation so it cannot send as a different user.
   let _pendingEditSend = null;
-  let _pendingEditGeneration = 0;
   let cancelTimeoutId = null;
   let forceTimeoutId = null;
   const childrenTreeEl = root.querySelector("#coord-children-tree");
@@ -3071,27 +3070,30 @@ function createCoordinatorPane(root, wsId, opts) {
     currentReasoningBuf = "";
   }
 
-  // A clear_ui (rewind, retry, resume, open, fork) settled.  The rewind already
-  // committed server-side, so a queued edit-and-resend still sends whether the
-  // refetch rendered, failed, was declined or was superseded, and also after the
-  // pane was torn down (the workstream outlives the pane UI); its bubble lands
-  // on whatever transcript is showing and the rewound truth arrives with the
-  // next completed render.  A render throw drops the edit, releases the
-  // composer and says why; so does a changed sign-in, handing the text back.
+  // The reset may settle before the rewind response, even when nothing was
+  // removed. Once confirmed, a failed refetch still allows the edit to send.
   function onResetSettled({ outcome, error }) {
+    const edit = _pendingEditSend;
     if (outcome === "threw") {
       _pendingEditSend = null;
       setBusy(false);
+      if (edit && sync.status !== "destroyed") {
+        composer.value = mergeRejectedComposerText(edit.text, composer.value);
+      }
       appendText("error", "Failed to reload history: " + error.message);
       return;
     }
-    if (!_pendingEditSend) return;
-    const editText = _pendingEditSend;
+    if (!edit) return;
+    if (!edit.rewound) {
+      edit.reset = { outcome };
+      return;
+    }
+    const editText = edit.text;
     _pendingEditSend = null;
     // Signed in as someone else (or signed out) since the edit was composed: the
     // rewind stands, but the text is not sent as whoever is signed in now.  A
     // mounted pane hands it back.
-    if (authGeneration() !== _pendingEditGeneration) {
+    if (authGeneration() !== edit.generation) {
       setBusy(false);
       if (sync.status !== "destroyed") {
         composer.value = mergeRejectedComposerText(editText, composer.value);
@@ -5373,9 +5375,9 @@ function createCoordinatorPane(root, wsId, opts) {
       credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ turns }),
-    }).catch((err) => {
-      appendText("error", "Rewind failed: " + err.message);
-    });
+    })
+      .then((r) => checkHistoryAction(r, "Rewind"))
+      .catch((err) => showToast(err.message, "error"));
   }
 
   function _rewindToMessage(msgEl) {
@@ -5402,9 +5404,9 @@ function createCoordinatorPane(root, wsId, opts) {
     authFetch("/v1/api/workstreams/" + encodeURIComponent(wsId) + "/retry", {
       method: "POST",
       credentials: "include",
-    }).catch((err) => {
-      appendText("error", "Retry failed: " + err.message);
-    });
+    })
+      .then((r) => checkHistoryAction(r, "Retry"))
+      .catch((err) => showToast(err.message, "error"));
   }
 
   function _editAndResend(msgEl, newText) {
@@ -5417,50 +5419,33 @@ function createCoordinatorPane(root, wsId, opts) {
     if (idx < 0) return;
     const turnsToRewind = userMsgs.length - idx;
     setBusy(true);
-    // Latch the edited text — the reset-settled listener sends it once the
-    // rewind's clear_ui refetch settles.
-    _pendingEditSend = newText;
-    _pendingEditGeneration = authGeneration();
+    const edit = { text: newText, generation: authGeneration() };
+    _pendingEditSend = edit;
     authFetch("/v1/api/workstreams/" + encodeURIComponent(wsId) + "/rewind", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ turns: turnsToRewind }),
     })
-      .then(async (r) => {
-        if (r && !r.ok) {
+      .then((r) => checkHistoryAction(r, "Rewind"))
+      .then(
+        () => {
+          if (_pendingEditSend !== edit) return;
+          edit.rewound = true;
+          if (edit.reset) onResetSettled(edit.reset);
+        },
+        (err) => {
+          if (_pendingEditSend !== edit) return;
           _pendingEditSend = null;
           setBusy(false);
-          appendText(
+          if (sync.status === "destroyed") return;
+          composer.value = mergeRejectedComposerText(newText, composer.value);
+          showToast(
+            err.message + " Your edit is back in the composer.",
             "error",
-            "Rewind failed (HTTP " + r.status + " " + r.statusText + ")",
           );
-          return;
-        }
-        // A 200 {"status":"busy"} means the rewind was rejected (a
-        // generation is in flight) — no clear_ui fires, so clear the latch +
-        // busy here or the composer wedges and the latch fires on the next
-        // unrelated clear_ui.
-        let data = null;
-        try {
-          data = await r.json();
-        } catch {
-          data = null;
-        }
-        if (data && data.status === "busy") {
-          _pendingEditSend = null;
-          setBusy(false);
-          appendText(
-            "error",
-            "Cannot edit & resend while the coordinator is processing.",
-          );
-        }
-      })
-      .catch((err) => {
-        _pendingEditSend = null;
-        appendText("error", "Rewind failed: " + err.message);
-        setBusy(false);
-      });
+        },
+      );
   }
 
   function _startEdit(msgEl, originalText) {

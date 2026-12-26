@@ -351,25 +351,42 @@ assert(v.scroller.scrollTop === 1400, 'explicit local send did not resume follow
     )
 
 
-@node_skip
-@pytest.mark.parametrize("surface", ["interactive", "coordinator"])
-def test_edit_resend_resumes_following_even_if_history_refetch_fails(surface: str) -> None:
-    common = """
+def _history_actions(surface: str) -> str:
+    common = (
+        f"""
+const {{ mergeRejectedComposerText, checkHistoryAction }} = await import(
+  {json.dumps((_SHARED / "composer_queue.js").as_uri())}
+);
+"""
+        + """
 const v = view();
-const posts = [];
-const STALE_RETRY_BASE_MS = 2000, STALE_RETRY_JITTER_MS = 0;
+const posts = [], notices = [];
+const showToast = message => notices.push(message);
+const row = document.createElement('div');
+row.classList.add('msg', 'user');
+v.scroller.appendChild(row);
+const sync = { historyStale: false, status: 'live' };
+const composer = { value: '' };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+let reply;
 const mintClientSendId = () => 'edit-send-id';
 const authGeneration = () => 1;
 const parsePriority = text => ({ displayText: text, priority: 'notice' });
 const authFetch = (url, init) => {
+  if (!url.endsWith('/send')) {
+    return new Promise(resolve => {
+      reply = (body, status = 200) => resolve(Response.json(body, { status }));
+    });
+  }
   posts.push({ url, body: JSON.parse(init.body) });
-  return Promise.resolve({ ok: true });
+  return Promise.resolve(Response.json({ status: 'ok' }));
 };
 const postAndSettleSend = () => {};
 const append = v.scroller.appendChild.bind(v.scroller);
 v.scroller.appendChild = el => { v.scroller.scrollHeight += 200; return append(el); };
 v.scroll(200);
 """
+    )
     if surface == "interactive":
         # The interactive pane's clear_ui refetch is its sync core's; the edit-and-resend
         # continuation hangs off the core's reset-settled event (that it fires once with
@@ -380,6 +397,9 @@ v.scroll(200);
             for marker in (
                 "  scrollToBottom(force) {",
                 "  addUserMessage(text, attachments, opts) {",
+                "  _editAndResend(msgEl, newText) {",
+                "  _rewindToTurns(turns) {",
+                "  _retryLast() {",
                 "  _onResetSettled({ outcome, error }) {",
             )
         )
@@ -387,15 +407,14 @@ v.scroll(200);
         source += """
 const pane = new Pane();
 Object.assign(pane, {
-  wsId: 'ws', _base: '', _pendingEditSend: 'edited local message', _pendingEditGeneration: 1,
+  wsId: 'ws', _base: '', sync, composer,
   _scrollFollow: v.follow, messagesEl: v.scroller,
   removeEmptyState() {}, _addUserMsgActions() {},
   setBusy(value, source) { this.busy = value; this.busySource = source; },
-  addErrorMessage(message) { throw Error(message); },
+  addErrorMessage: showToast, addInfoMessage: showToast,
 });
-// A failed refetch keeps the transcript on screen; the committed edit still sends.
-pane._onResetSettled({ outcome: 'failed' });
-await Promise.resolve(); await Promise.resolve();
+const settle = () => pane._onResetSettled({ outcome: 'failed' });
+const busyNow = () => pane.busy;
 """
     else:
         # The coordinator is on the same sync core: its edit-and-resend continuation is the
@@ -405,6 +424,9 @@ await Promise.resolve(); await Promise.resolve();
             extract_braced(body, marker)
             for marker in (
                 "  function onResetSettled({ outcome, error }) {",
+                "  function _editAndResend(msgEl, newText) {",
+                "  function _rewindToTurns(turns) {",
+                "  function _retryLast() {",
                 "  function appendUserMessageWithAttachments(text, attachments, opts) {",
                 "  function appendMsg(role, html, opts) {",
                 "  function appendText(role, text, opts) {",
@@ -412,25 +434,95 @@ await Promise.resolve(); await Promise.resolve();
             )
         )
         source += """
-const wsId = 'ws', queue = {}, composer = { value: '' };
+const wsId = 'ws', queue = {};
 const scrollFollow = v.follow, messagesEl = v.scroller;
 const _MSG_VARIANTS = { user: 'user' }, esc = text => text;
 const setSafeHtml = (el, html) => { el.textContent = html; };
 const _addUserMsgActions = () => {};
-let _pendingEditSend = 'edited local message', _pendingEditGeneration = 1;
+let _pendingEditSend = null, _pendingEditGeneration = 0;
 let busy = false, busySource = '';
 function setBusy(value, source) { busy = value; busySource = source; }
-// A failed refetch keeps the transcript on screen; the committed edit still sends.
-onResetSettled({ outcome: 'failed' });
-await Promise.resolve(); await Promise.resolve();
+const pane = { _editAndResend, _retryLast, _rewindToTurns };
+const settle = () => onResetSettled({ outcome: 'failed' });
+const busyNow = () => busy;
 """
+    return source
+
+
+@node_skip
+@pytest.mark.parametrize("surface", ["interactive", "coordinator"])
+@pytest.mark.parametrize("reset_first", [True, False])
+@pytest.mark.parametrize("removed", [0, 2])
+def test_edit_resend_waits_for_a_real_rewind(surface: str, reset_first: bool, removed: int) -> None:
     _run(
-        source
-        + """
+        _history_actions(surface)
+        + f"const resetFirst = {json.dumps(reset_first)}, removed = {removed};\n"
+        + r"""
+pane._editAndResend(row, 'edited local message');
+composer.value = 'another draft';
+if (resetFirst) settle();
+assert(posts.length === 0, 'sent before learning whether the rewind removed anything');
+reply({ status: 'ok', removed });
+await flush();
+assert(!posts.length || resetFirst, 'sent before history settled');
+if (!resetFirst) settle();
+await flush();
+settle(); // another reset must not replay this edit
 paint();
-assert(posts.length === 1 && posts[0].body.message === 'edited local message', 'edit did not send');
-assert(v.follow.isFollowing() && v.button.hidden, 'local resend left following paused');
-assert(v.scroller.scrollTop === 1000, 'local edited message was left out of view');
+if (!removed) {
+  assert(posts.length === 0, 'an empty rewind sent the edit as a new turn');
+  assert(composer.value === 'edited local message\nanother draft', 'lost the edit or current draft');
+  assert(!busyNow() && notices.length === 1, 'empty rewind left the pane stuck or silent');
+} else {
+  // A failed refetch keeps the transcript on screen; the committed edit still sends.
+  assert(posts.length === 1 && posts[0].body.message === 'edited local message', 'edit did not send');
+  assert(v.follow.isFollowing() && v.button.hidden, 'local resend left following paused');
+  assert(v.scroller.scrollTop === 1000, 'local edited message was left out of view');
+}
+"""
+    )
+
+
+@node_skip
+@pytest.mark.parametrize("surface", ["interactive", "coordinator"])
+def test_rejected_rewind_cannot_resend_on_a_later_reset(surface: str) -> None:
+    _run(
+        _history_actions(surface)
+        + """
+for (const [body, status] of [[{status:'busy'}, 200], [{status:'ok'}, 200], [{error:'gone'}, 404]]) {
+  composer.value = '';
+  pane._editAndResend(row, 'keep this edit');
+  reply(body, status);
+  await flush();
+  assert(!busyNow() && composer.value === 'keep this edit', 'failed rewind swallowed the edit');
+  settle();
+  assert(!posts.length, 'a later reset sent a rejected edit');
+}
+"""
+    )
+
+
+@node_skip
+@pytest.mark.parametrize("surface", ["interactive", "coordinator"])
+def test_empty_history_actions_give_feedback(surface: str) -> None:
+    _run(
+        _history_actions(surface)
+        + """
+pane._retryLast();
+reply({ status: 'ok', retried: false });
+await flush();
+assert(notices.length === 1 && /retry/i.test(notices[0]), 'silent retry');
+pane._rewindToTurns(1);
+reply({ status: 'ok', removed: 0 });
+await flush();
+assert(notices.length === 2 && /rewind/i.test(notices[1]), 'silent rewind');
+pane._retryLast();
+reply({ status: 'ok', retried: true });
+await flush();
+pane._rewindToTurns(1);
+reply({ status: 'ok', removed: 2 });
+await flush();
+assert(notices.length === 2, 'reported a successful action as empty');
 """
     )
 

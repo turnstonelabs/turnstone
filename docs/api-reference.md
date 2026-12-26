@@ -1329,6 +1329,12 @@ the HTTP tenancy gates. Remote callers must use the dedicated create, open,
 fork (`resume_ws` on create), close, and delete endpoints. `/rewind` and
 `/retry` likewise use their path-keyed endpoints rather than `/command`.
 
+A history refresh (`clear_ui`) can arrive before the HTTP response, even
+when the active history has no user turns after compaction. Check the
+response to tell what happened. A retry can return `"retried": false`,
+and a rewind can return `"removed": 0`. The web UI reports both outcomes
+and returns an unsent edit to the composer when the rewind removes nothing.
+
 Coordinators use their own console route, described under
 `POST /v1/api/workstreams/{ws_id}/command` (Console) below.
 
