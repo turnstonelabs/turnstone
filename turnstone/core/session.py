@@ -214,6 +214,7 @@ from turnstone.core.model_turn import (
     resolve_lane,
     resolve_max_tokens_setting,
     resolve_model_binding,
+    resolve_output_budget,
     resolve_temperature_setting,
     same_model_lane_binding,
     serialized_tool_chars,
@@ -345,6 +346,7 @@ from turnstone.core.web import (
 )
 from turnstone.core.workstream import (
     INTERJECTION_CAP_CHARS,
+    INTERJECTION_CUT_MARK,
     PENDING_SENDS_MAX,
     WorkstreamHistoryUnavailableError,
     WorkstreamKind,
@@ -2575,10 +2577,10 @@ _SKILL_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # title text never lands (``finish_reason=length``, empty ``content`` → skip).
 # This hits auto-title and refresh alike (shared path) on any thinking model.
 # Code deliberately does NOT bound the thinking (no effort value survives the
-# assignment scheme unless the operator set one), so the budget must fit a
-# full thinking pass at the MODEL'S OWN default — the prompt's hard word cap
-# keeps the visible answer trivially cheap, and ``_TITLE_MAX_TOKENS`` carries
-# the rest.  Recover the title from ``content`` — TAGGED reasoning is
+# assignment scheme unless the operator set one), so the call takes the reply
+# limit that a main turn has on this lane (``self.max_tokens``): the model's
+# own setting, not a figure of the code's.  The prompt's hard word cap keeps
+# the visible answer trivially cheap.  Recover the title from ``content`` — TAGGED reasoning is
 # segregated at the drain seam (``split_inline_reasoning``) and this lane
 # holds no strip of its own, but a server can also leave reasoning inline
 # and UNMARKED — no tags, no ``reasoning_content`` — which no seam may
@@ -2587,7 +2589,7 @@ _SKILL_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # word character — see the pick loop), then peel a ``Title:`` label and
 # wrapping markdown/quote decoration.  Internal punctuation is preserved
 # so ``.NET``, ``CI/CD``, ``v1.6.0`` survive.
-_TITLE_MAX_TOKENS = 8192
+#
 # Match the manual-rename (alias) cap so generated and hand-set titles share
 # one length bound.
 _TITLE_MAX_CHARS = 80
@@ -2621,7 +2623,8 @@ _WATCH_QUEUE_SOFT_CAP = 50
 # blob can be multi-MB, but the form the model actually sees (perception / STT /
 # extracted text, or rasterized pages) is far smaller and its exact size isn't
 # known until wire build — so the trimming budget charges min(size_bytes, this).
-# Sized to the perception describe cap (max_tokens ~4096 -> ~16K chars).
+# An estimate, not a bound: how long a description or transcript is rests with the reply limit
+# of the model that makes it (its alias's ``max_tokens``), which code doesn't cut.
 _DOC_BUDGET_CHAR_CAP = 16_000
 
 # Fetched and locally extracted document text is presentation data, so size it
@@ -3177,7 +3180,7 @@ class _GenuineUserTurnPlan:
 
 @dataclasses.dataclass(frozen=True)
 class _QueuedFlushPlan:
-    """Immutable, outside-lock plan for one trailing USER turn.
+    """Immutable, outside-lock plan for one USER turn.
 
     Queue rows stay in the live queue until generation admission. The commit
     consumes only rows that still match this snapshot; a retraction therefore
@@ -3185,7 +3188,7 @@ class _QueuedFlushPlan:
     relevance decision for text that was never admitted.
     """
 
-    prefix: str
+    comment: str
     items: tuple[tuple[str, _QueuedRow], ...]
     turn: _GenuineUserTurnPlan
 
@@ -3667,6 +3670,11 @@ class ChatSession:
             str, tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
         ] = collections.OrderedDict()
         self._queued_lock = threading.Lock()
+        # What was in the queue when the latest approval came with a comment: older than it.
+        self._queued_before_comment: frozenset[str] = frozenset()
+        # How often a user has added a message to the queue or taken one back.  A delivery doesn't
+        # count: the intent judge compares it to learn whether the user has spoken since it began.
+        self._queue_changes = 0
         # Wake events of the ``wait_for_workstream`` calls blocked right now.
         # ``_wake_blocked_waits`` sets them, so that a message the user sends
         # (#1339), a Stop and a close end a wait at once instead of at its next
@@ -7161,7 +7169,7 @@ class ChatSession:
                         ),
                         Turn.user(snippet),
                     ],
-                    max_tokens=_TITLE_MAX_TOKENS,
+                    max_tokens=self.max_tokens,
                     lane=title_lane,
                     principal_id=captured_principal,
                 )
@@ -9004,9 +9012,11 @@ class ChatSession:
 
         # Peek before building parts: PDF rendering is expensive, while a memo
         # hit already has the description needed by the primary model.
+        reply_limit = resolve_output_budget(binding, self._config_store)
         text = describe_peek(
             principal_id=effective_principal,
             binding=binding,
+            max_tokens=reply_limit,
             content_hash=content_hash,
         )
         if text is None:
@@ -9020,6 +9030,7 @@ class ChatSession:
             )
             text = describe_cached(
                 binding=binding,
+                max_tokens=reply_limit,
                 principal_id=effective_principal,
                 content_hash=content_hash,
                 parts=built_parts,
@@ -10012,12 +10023,12 @@ class ChatSession:
         inherits the lane's full assignment scheme (operator rungs → model
         definition → omit) with NO code-supplied default: a code-chosen
         effort is an unvetted token on local vocabularies and can flip
-        template thinking toggles the operator never engaged.  These calls
-        run inside small token budgets, so on thinking models the operator
-        must budget effort via the alias/model definition — an unbounded
-        thinking pass consuming the whole budget surfaces as the documented
-        empty-content signature (#676), and the max_tokens here are sized
-        generously for exactly that reason.  A caller that already captured a
+        template thinking toggles the operator never engaged.  A title takes
+        the session's own reply limit and a web_fetch extraction its own
+        budget; on thinking models the operator budgets effort via the
+        alias/model definition, and a thinking pass that uses the whole limit
+        still surfaces as the documented empty-content signature (#676).  A
+        caller that already captured a
         session-model lane can inherit its frozen operator sampling knobs;
         callers without such a snapshot relay any user-facing override
         explicitly.  Extra params resolve inside the lane from the same single config
@@ -14158,6 +14169,7 @@ class ChatSession:
                             received=output,
                             result_index=_ri + 1,
                             result_count=last_idx + 1,
+                            take_queued=not queued_flush.comment,
                         )
 
                         _tname = tc_names.get(tc_id, "")
@@ -14296,20 +14308,23 @@ class ChatSession:
                             **meta,
                         )
                     # Seam 2: fold approval feedback into one trailing USER
-                    # turn. Queued interjections present at admission ride the
-                    # system advisory seam immediately above; later arrivals
-                    # remain queued for the next loop boundary.
+                    # turn, with the messages that were queued when it was
+                    # planned. Without feedback those ride the system advisory
+                    # seam immediately above. Later arrivals remain queued for
+                    # the next loop boundary.
                     self._flush_queued_messages(
                         deferred_persistence=durable,
                         prepared=queued_flush,
                     )
 
-                # Existing queued interjections ride Seam 1 above. Approval
-                # feedback is a genuine USER turn, so rank it outside the
-                # generation publication and commit its pointer alongside it.
+                # Approval feedback is a genuine USER turn, so rank it outside
+                # the generation publication and commit its pointer alongside
+                # it. It takes the queue along, which otherwise rides Seam 1
+                # above: in one turn the user's words stay in the order they
+                # sent them, and Retry sends all of them again.
                 queued_flush = self._prepare_queued_flush(
                     user_feedback or "",
-                    include_queue=False,
+                    include_queue=bool(user_feedback),
                     origin_generation=my_generation,
                 )
                 fold_tool_batch = functools.partial(
@@ -17600,6 +17615,15 @@ class ChatSession:
             remaining -= len(old) + len(new)
         return projected
 
+    def _words_waiting(self, principal: str) -> list[str]:
+        """What *principal* has sent that still waits in the queue."""
+        with self._queued_lock:
+            return [
+                row[0]
+                for row in self._queued_messages.values()
+                if _queued_row_pops_for(row, principal) and _queued_row_has_text(row)
+            ]
+
     def _evaluate_intent(
         self,
         items: list[dict[str, Any]],
@@ -17625,13 +17649,12 @@ class ChatSession:
         the daemon running to completion so every call gets a real
         LLM verdict for the audit trail.
 
-        ``conversation`` is the trajectory the judge grounds intent
-        against — defaults to the session's main messages.  A task
-        agent's gate passes its own sub-trajectory: the task prompt in
-        it is the delegation contract the operator approved when they
-        let ``task_agent`` run, so "does this call serve the task" is
-        the right local alignment question (alignment-to-user was
-        anchored one level up, at the task_agent approval itself).
+        The judge grounds intent against what the user said in the
+        session's main messages, for every call.  A task agent's gate
+        passes its own sub-trajectory as ``conversation``, which is
+        added behind them: its task is what the assistant wrote when it
+        started the agent, so the judge reads it as the assistant's, and
+        a condition the user set holds for the agent's calls too.
 
         ``agent_gate`` marks a sub-agent generation: it must NOT touch
         ``_judge_cancel_event`` — that slot carries the MAIN loop's
@@ -17691,7 +17714,7 @@ class ChatSession:
         # window (registry-sourced, not the static 200k caps default).  Normal
         # args are never clipped; the record/stream copy carries its own OH CRAP
         # backstop in judge.py, and the untruncated args stay in the trajectory.
-        from turnstone.core.judge import honest_truncate
+        from turnstone.core.judge import TASK_SOURCE, honest_truncate
 
         arg_budget = judge.arg_budget_chars()
         for it in pending:
@@ -18023,6 +18046,28 @@ class ChatSession:
             verdict_row = verdict.to_dict()  # type: ignore[attr-defined]
             if judge_principal:
                 verdict_row["execution_principal_id"] = judge_principal
+            # An approval is decided on the live surfaces, so the holds apply to what goes there,
+            # and that row is the one stored.  Only a verdict that comes too late for its
+            # generation is stored as the judge gave it.
+            live_row = dict(verdict_row)
+            hold = ""
+            if self._queue_changes != queue_changes:
+                # The judge read what waited when it began, not what was sent since.
+                hold = "A message was sent to this workstream or taken back since the judge began."
+            elif others_spoke:
+                # Whose condition another person may lift isn't the judge's to decide.
+                hold = (
+                    "Someone besides this workstream's owner has spoken in it, "
+                    "so the judge can't approve."
+                )
+            # Only a ruling of the judge's model is held: a fallback carries the pattern rules'
+            # verdict, which clears no call.
+            held = live_row.get("tier") == "llm" and live_row.get("recommendation") == "approve"
+            if hold and held:
+                live_row["recommendation"] = "review"
+                # In the summary too: the terminal and the channels show no reasoning.
+                for key in ("reasoning", "intent_summary"):
+                    live_row[key] = f"{hold} {live_row.get(key) or ''}".strip()
 
             def _persist_only() -> None:
                 persist_only = getattr(self.ui, "on_superseded_intent_verdict", None)
@@ -18054,7 +18099,7 @@ class ChatSession:
                     try:
                         if ui_can_defer_persistence and base_ui is not None:
                             deferred_persistence = base_ui._publish_intent_verdict_live(
-                                dict(verdict_row),
+                                dict(live_row),
                                 judge_event=cancel_event,
                             )
                         elif ui_takes_event:
@@ -18064,11 +18109,11 @@ class ChatSession:
                             # only the inherited production implementations can
                             # safely split their known storage tail.
                             self.ui.on_intent_verdict(
-                                dict(verdict_row),
+                                dict(live_row),
                                 judge_event=cancel_event,
                             )
                         else:
-                            self.ui.on_intent_verdict(dict(verdict_row))
+                            self.ui.on_intent_verdict(dict(live_row))
                     except Exception:
                         log.debug("judge.verdict_delivery_failed", exc_info=True)
                 else:
@@ -18108,14 +18153,26 @@ class ChatSession:
                 principal_id=judge_principal,
             )
 
-        convo = conversation if conversation is not None else self.messages
+        # A snapshot, because the daemon thread must not see mutations.  What the user said counts
+        # for every call, also for a task agent's, and also while it still waits in the queue.
+        convo = dicts_from_turns(self.messages)
+        for msg in dicts_from_turns(conversation or []):
+            by_assistant = msg["role"] == "user" and not msg.get("_source")
+            convo.append({**msg, "_source": TASK_SOURCE} if by_assistant else msg)
+        # The session's own record that someone besides the owner has spoken here.  Every send
+        # brings it up to date before a call can be judged.
+        others_spoke = self._shared_workstream
+        # Read before the waiting words, so that a message which arrives in between counts as new.
+        queue_changes = self._queue_changes
+        for words in self._words_waiting(judge_principal):
+            convo.append(make_system_turn("user_interjection", words, message=words))
         if owner_cancel_witness.aborted:
             _on_done()
             raise GenerationCancelled()
         try:
             heuristic_verdicts = judge.evaluate(
                 pending,
-                dicts_from_turns(convo),  # snapshot — daemon thread must not see mutations
+                convo,
                 callback=_on_verdict,
                 cancel_event=cancel_event,
                 done_callback=_on_done,
@@ -18797,7 +18854,7 @@ class ChatSession:
                 cleaned,
                 INTERJECTION_CAP_CHARS,
                 mode="head",
-                marker_factory=lambda _omitted, _original, _limit: "…",
+                marker_factory=lambda _omitted, _original, _limit: INTERJECTION_CUT_MARK,
             ).text
         # Full UUID hex (128 bits) rather than a truncated prefix — this id is
         # the ``send_id`` tracking token threaded through the turn, so the wide
@@ -18812,6 +18869,7 @@ class ChatSession:
                 if client_send_id
                 else (cleaned, priority, owner)
             )
+            self._queue_changes += 1
         # After the row is visible: a woken wait re-reads the queue through
         # ``_wait_interrupt_reason`` and must find it there.
         self._wake_blocked_waits()
@@ -18900,6 +18958,7 @@ class ChatSession:
             popped = self._queued_messages.pop(msg_id, None)
             if popped is None and msg_id in self._popped_in_flight:
                 self._retracted_while_popped.add(msg_id)
+            self._queue_changes += popped is not None
         return popped is not None
 
     def flush_queued_messages(self) -> bool:
@@ -18996,7 +19055,7 @@ class ChatSession:
 
     def _flush_queued_messages(
         self,
-        prefix: str = "",
+        comment: str = "",
         *,
         deferred_persistence: list[Callable[[], None]] | None = None,
         prepared: _QueuedFlushPlan | None = None,
@@ -19008,19 +19067,19 @@ class ChatSession:
         so a single combined turn avoids back-to-back user messages
         that some models handle poorly.
 
-        ``prefix`` (when non-empty) is the ``user_feedback`` string from
+        ``comment`` (when non-empty) is the ``user_feedback`` string from
         the post-tool-batch path: text the user typed alongside an
         approval prompt (e.g. "y, use full path").  Folding it into
         the same flush keeps the role sequence to exactly one trailing
         user row whether feedback alone, queued items alone, or both
-        are present.  When both are present the rendered content is
-        ``prefix + "\\n\\n" + "\\n\\n".join(parts)``.
+        are present.  When both are present they stand in the order they
+        were sent (:meth:`_words_in_order`).
 
-        Returns ``True`` when any user row was appended (prefix or
+        Returns ``True`` when any user row was appended (comment or
         items), ``False`` when both were empty.
         """
         if deferred_persistence is None:
-            plan = self._prepare_queued_flush(prefix)
+            plan = self._prepare_queued_flush(comment)
             return bool(
                 self._direct_commit_reentry(
                     "Cannot flush queued messages on a closed session",
@@ -19036,7 +19095,7 @@ class ChatSession:
 
     def _prepare_queued_flush(
         self,
-        prefix: str = "",
+        comment: str = "",
         *,
         include_queue: bool = True,
         origin_generation: int = 0,
@@ -19069,14 +19128,11 @@ class ChatSession:
                 raise RuntimeError("queued flush principal changed during planning")
             principal = item_principal
 
-        queued = collections.OrderedDict(items)
-        queued_text = self._render_queued_messages(queued)
-        content = prefix + "\n\n" + queued_text if prefix and queued_text else prefix or queued_text
         return _QueuedFlushPlan(
-            prefix=prefix,
+            comment=comment,
             items=items,
             turn=self._plan_genuine_user_turn(
-                content,
+                self._words_in_order(comment, dict(items)),
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
@@ -19101,12 +19157,7 @@ class ChatSession:
             for message_id in matched:
                 del self._queued_messages[message_id]
 
-        queued_text = self._render_queued_messages(matched)
-        content = (
-            plan.prefix + "\n\n" + queued_text
-            if plan.prefix and queued_text
-            else plan.prefix or queued_text
-        )
+        content = self._words_in_order(plan.comment, matched)
         if not content:
             return False
 
@@ -19288,6 +19339,17 @@ class ChatSession:
             if _queued_row_has_text(row)
         )
 
+    def _words_in_order(self, comment: str, queued: Mapping[str, _QueuedRow]) -> str:
+        """The text of one USER turn: queued messages, and an approval's comment where it came.
+
+        The queue keeps its own order.  The comment never was in it, so the approval notes what
+        was (``_queued_before_comment``).
+        """
+        before = {key: row for key, row in queued.items() if key in self._queued_before_comment}
+        after = {key: row for key, row in queued.items() if key not in before}
+        render = self._render_queued_messages
+        return "\n\n".join(text for text in (render(before), comment, render(after)) if text)
+
     @staticmethod
     def _client_send_ids_from_queued(
         items: Mapping[str, _QueuedRow],
@@ -19303,6 +19365,7 @@ class ChatSession:
         received: str | list[Any] | None,
         result_index: int,
         result_count: int,
+        take_queued: bool = True,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         """Gather operator context for a tool result as system-turn specs.
 
@@ -19321,8 +19384,10 @@ class ChatSession:
         - **Queued user messages** (Seam 1, ``source="user_interjection"``)
           — drained on the LAST result of a batch.  ``meta`` carries the
           ``priority`` so the UI can frame important interjections
-          distinctly.  Cancel / exception / no-tool-call paths drain the
-          queue as a real user row instead (Seams 2 and 3).
+          distinctly.  A batch that was approved with a comment (which
+          passes *take_queued* False), and the cancel / exception /
+          no-tool-call paths, drain the queue as a real user row instead
+          (Seams 2 and 3).
         - **Tool-channel advisories** (``denial`` / ``skill_hint``) and any-channel nudges
           (``watch_triggered`` / ``background_shell_exit``) — drained on the last result.
           ``meta`` carries the producer's optional fields (e.g. ``watch_triggered``'s
@@ -19363,7 +19428,7 @@ class ChatSession:
             # model side.  Silence + retention is the correct exit.  Sharing
             # the method keeps the security-relevant partition predicate and
             # the ledger/window bookkeeping single-sourced.
-            popped = self._pop_queued_messages()
+            popped = self._pop_queued_messages() if take_queued else {}
             try:
                 for row in popped.values():
                     text, priority = row[:2]
@@ -19387,7 +19452,13 @@ class ChatSession:
                     # system turn, which the wire passes leave as written:
                     # cleaned here, while the card shows them as written.
                     framed = render_user_interjection(self._clean_incoming_text(text), priority)
-                    interjection_meta = {"priority": priority, "message": text}
+                    # ``in_order``: a user turn behind this one was sent later.  Rows stored
+                    # without it can have the comment of an earlier approval there.
+                    interjection_meta: dict[str, Any] = {
+                        "priority": priority,
+                        "message": text,
+                        "in_order": True,
+                    }
                     sender = _queued_row_owner(row)
                     if sender:
                         interjection_meta["sender"] = sender
@@ -19637,6 +19708,9 @@ class ChatSession:
             item["_publish_gate_state"] = _publish_gate_state
         try:
             approved, user_feedback = self.ui.approve_tools(items)
+            if user_feedback:
+                with self._queued_lock:
+                    self._queued_before_comment = frozenset(self._queued_messages)
         except GenerationCancelled:
             _stage_unstarted_tool_calls()
             raise
@@ -27834,11 +27908,11 @@ class ChatSession:
                     # the gate judge-blind — no heuristic verdict on
                     # the card, no LLM verdict, no audit row, and
                     # Smart Approvals could never clear them).  The
-                    # judge grounds intent in the sub-agent's OWN
-                    # trajectory: its task prompt is the delegation
-                    # contract the operator approved, so "does this
-                    # call serve the task" is the local alignment
-                    # question.  ``agent_gate=True`` keeps this
+                    # judge reads what the user said in the main
+                    # session, and the sub-agent's OWN trajectory with
+                    # its task as the assistant's words, so a condition
+                    # of the user's holds here too.
+                    # ``agent_gate=True`` keeps this
                     # generation off the main-loop supersede slot —
                     # parallel siblings each own theirs — and the
                     # config push honours a hot judge.* reload per

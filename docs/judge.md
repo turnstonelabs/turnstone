@@ -43,7 +43,7 @@ judge.enabled = true
 judge.model = ""                    # empty = same alias as the session
 judge.smart_approvals = false       # opt-in automatic approval
 judge.confidence_threshold = 0.95   # Smart Approvals confidence bar
-judge.max_context_ratio = 0.5       # fraction of judge context used for history
+judge.max_context_ratio = 0.5       # fraction of judge context for the user's words and the current turn
 judge.timeout = 120.0               # per judge turn and Smart Approvals wait
 judge.parallel_evaluations = 1      # concurrent calls within one batch, 1-16
 judge.read_only_tools = true        # permit read_file/list_directory evidence
@@ -233,14 +233,86 @@ security audits across three independent auditors:
 
 The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
 
-1. **Context preparation**: Recent conversation history is FIFO-truncated to
-   fit within `max_context_ratio` of the judge's context window. The tool call
-   details (name, approval label, full arguments) are appended as a user message.
+1. **Context preparation**: The judge reads two things that are kept apart.
+   - *What the user said and decided* since the last compaction, as a list: their
+     messages, also one that still waits in the queue, their comments on
+     approvals and their reasons for not approving a call. An entry says when it
+     was made (in reply to the assistant, right after a tool call, while the
+     assistant was working) in fixed words, so nothing but the user's own words
+     stands in the list. A condition such as "don't push until I say so" holds
+     wherever it stands. A task agent's judge gets the same list.
+   - *Everything else*: the current turn from the newest message back, a
+     compaction's summary, a task agent's task, the tool call itself (name,
+     approval label, full arguments) and what the judge looks up. It stands
+     indented in a fence with a random code, and the judge is told that nothing
+     in there is from the user, so a line "USER:" in a web page is not a
+     permission. A bare "yes" to a question of the assistant lifts no condition
+     either: the user has to say what they allow.
+
+   The list, the current turn and the call share `max_context_ratio` of the
+   judge's context window. One tool result gets two fifths of that budget, which
+   is a fifth of the window with the default ratio; as long as the turn fits, it
+   is cut at the same place for every call of the turn, so a model server can
+   keep what it has read. What the assistant called counts against this budget
+   too, which is new: a call is cut only when there is no room left for it, and
+   the oldest steps of a long turn are left out, with a note in their place. On
+   a judge with a small window, an earlier large call of the turn can so be
+   missing from what the judge reads. What the assistant wrote before the user
+   last spoke or decided is not shown at all (its calls and their results are),
+   so that a bare "yes" can't take its meaning from it. A compaction's summary
+   is cut to its share like a result, and a task agent's task only when the room
+   is short. A reason for not approving a call is read from the stored result,
+   which is cut like any tool result when it is very long. What the judge looks
+   up itself is apart from this budget: each lookup gets up to a fifth of the
+   window.
+
+   The judge can't approve a call when it hasn't read all that the user said.
+   That is the case when the user's messages are cut or left out because they
+   don't fit, and when one of them may be a message that the queue cut: a
+   message sent while the assistant works is cut to 2,000 characters, and no
+   record of the cut is kept, so every message of that length or more that has
+   the cut mark ("…") in it counts. An approval of the judge's model doesn't
+   stand either in a shared workstream (one in which someone besides its owner
+   has spoken), or when a message was queued for the workstream or taken back
+   since the judge started. The verdict then reads "review" and says why, and it
+   is stored that way. With Smart Approvals the wait for the judge still runs
+   in a shared workstream, and always ends with a person asked.
+
+   Two things that the user said are not in the list, and the judge can still
+   approve without them. What the user said before the last compaction: for that
+   the judge has only the summary, which the assistant wrote, so a condition
+   that the summary dropped is lost to the judge. And what an attachment holds:
+   the judge reads text, so a document, an image or audio is named in the list
+   ("[document, not shown here]") and not shown. The web client attaches a paste
+   of 2,000 characters or more as a document. With Smart Approvals, keep a
+   condition in a typed message, and repeat it after a compaction.
+
+   What the user types at
+   the approval prompt of a task agent's call is not in the session's list
+   either: a comment there isn't stored, and a reason for not approving reaches
+   only that agent's own judge. A comment typed when approving the call that
+   starts an agent reaches the agent's judge only when the agent is done. An
+   approval that nobody answered in time is listed like a call that the user
+   didn't approve, with a text that says so.
+
+   The judge's model may belong to another provider than the session's. It then
+   receives what the user typed, also a message that still waits and that the
+   user may yet take back.
 2. **Multi-turn loop** (up to 5 turns): The judge can use `read_file` and
    `list_directory` to gather evidence before rendering its verdict. Each tool
    result is appended to the conversation and the judge is called again. On
    the final turn, tools are stripped and a forcing message instructs the
-   judge to render its verdict immediately.
+   judge to render its verdict immediately. The cap on each reply counts the
+   judge's reasoning as well as its verdict, so it is the judge model's own
+   `max_tokens`: the alias's value, else the `model.max_tokens` setting, never
+   above the model's maximum output. It is not fitted to the context window: a
+   judge model whose server refuses a request when prompt and limit together
+   exceed the window needs a `max_tokens` on its alias. A request that the
+   judge's server refuses is logged as a warning (`judge.turn.failed`), and
+   the call gets no verdict from the model. A judge that reasons at length is
+   now ended by `judge.timeout`, which applies to each of its turns (up to five
+   for one call), and not by a small cap: a lower effort or `max_tokens` on the
+   judge's alias shortens the wait.
 3. **Verdict parsing**: The judge's final text response is parsed as JSON using
    a four-stage strategy: direct parse, markdown code block extraction,
    brace-counting, and regex field extraction as a last resort.
@@ -334,9 +406,9 @@ are withheld from the live surfaces (a reused call_id must never ride a stale
 `user_decision = "superseded"` so the audit trail records the judge's answer.
 
 Sub-agent (task agent) tool calls are judge-gated too. Each runs the same
-intent pipeline as its own `agent_gate` generation, grounded in that sub-agent's
-own trajectory -- its task prompt is the delegation contract the operator
-approved, so "does this call serve the task" is the right local question.
+intent pipeline as its own `agent_gate` generation. Its judge reads what the
+user said in the main session, and the sub-agent's own trajectory with its task
+as the assistant's words, so a condition of the user's holds for the agent too.
 Agent-gate generations never occupy the main loop's supersede slot (parallel
 siblings would otherwise make each other's verdicts look stale); per-cycle
 generation checks enforce staleness instead, and `judge.cancel_on_approval`
