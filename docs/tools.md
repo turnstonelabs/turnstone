@@ -24,7 +24,6 @@ schema plus turnstone-specific metadata keys:
     "required": ["param1"]
   },
   "task_agent": true,
-  "auto_approve": true,
   "primary_key": "param1"
 }
 ```
@@ -37,7 +36,6 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 | `task_agent`     | bool | Tool is available to task sub-agents. |
 | `coordinator`    | bool | Tool is available to coordinator sessions. Without `interactive: true` alongside it, this reads as coord-only and the tool is stripped from interactive sessions. |
 | `interactive`    | bool | Opt a `coordinator: true` tool back into interactive sessions (dual-kind tools like `memory`). |
-| `auto_approve`   | bool | Tool runs without user confirmation (read-only, safe operations). |
 | `primary_key`    | str  | When the model sends a bare string instead of JSON args, map it to this parameter name. |
 | `kind_variants`  | dict | Per-kind description / parameter-schema overlays so each session kind sees only the surface it can use (see `memory.json`). |
 | `cwd_note`       | str  | Sentence appended to the description at session build time with `{working_dir}` substituted — declare on tools whose semantics depend on the process working directory (see `bash.json`, `apply_cwd_context`). |
@@ -54,7 +52,6 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 |---------------------|-------------|
 | `TOOLS`             | The complete loaded built-in union. Sessions send a kind-specific subset (`INTERACTIVE_TOOLS` or `COORDINATOR_TOOLS`). |
 | `TASK_AGENT_TOOLS`  | Tools with `task_agent: true` -- available to task sub-agents. Includes write operations. |
-| `TASK_AUTO_TOOLS`   | Set of all tool names with `auto_approve: true` -- used by task-agent sub-sessions to skip confirmation for matching available tools. |
 | `BUILTIN_TOOL_NAMES`| Frozenset of the built-in union. Used by tool search to distinguish built-ins from deferrable MCP tools. |
 | `PRIMARY_KEY_MAP`   | Dict mapping tool name to its `primary_key` parameter name. |
 
@@ -200,10 +197,11 @@ into its successor's trajectory.
   file-path and `attachment:` targets are local reads and run unprompted like
   `read_file`
 
-Note: The JSON schema metadata key `auto_approve` controls membership in
-`TASK_AUTO_TOOLS` (used for task agent sub-sessions). The actual runtime
-approval behavior is determined by the `needs_approval` field set in each
-`_prepare_*` method on `ChatSession`. These two mechanisms can differ.
+The `needs_approval` field that each `_prepare_*` method on `ChatSession` sets
+decides which of the two applies, for a session's own calls and for its task
+agents' calls alike. A call that needs approval then goes through the same gate
+from both: tool policies, auto-approve lists, "Always" grants, Smart Approvals,
+then a person.
 
 ---
 
@@ -405,7 +403,7 @@ Fetch a web page or PDF and extract specific information from it.
   marked from the first request; a hostname is marked after an executed request
   has found it private, which refuses that request and asks the model to repeat
   the call, so the repeat is approved as a private-network request. Task agents
-  also send these tagged requests through the approval gate, including its
+  send every request, tagged or not, through the approval gate, including its
   configured approval policies. If a remembered hostname no longer resolves
   wholly private, that request is refused and its private tag is forgotten; a
   now-public hostname can be retried as an ordinary request. A public site
@@ -488,7 +486,7 @@ Search the web using a text query.
   - **OpenAI search models** (`gpt-5-search-api`): Replaced with `web_search_options` parameter. The model always searches and returns `url_citation` annotations.
   - **Local/vLLM models**: Falls back to a self-hosted [SearxNG](https://searxng.org) instance. Set `searxng_url` in `config.toml` `[tools]` or `$TURNSTONE_SEARXNG_URL` (the docker-compose stack bundles a `searxng` service and points at it by default). Operators with a custom MCP search server can instead set `web_search_backend = "mcp:server:tool"`.
 - **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, for the session and for task agents alike, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
-- **Auto-approve**: Yes (auto-approved for all tool dispatch paths).
+- **Auto-approve**: No -- requires user confirmation (makes network requests). A search that the model's provider runs itself is not a call to turnstone, so nobody is asked and no tool policy applies to it, in a conversation or in a task agent.
 - **Agent availability**: `task_agent`.
 
 ---
@@ -657,6 +655,13 @@ chat-template channel names on some local models.
   1.8 regardless of the child persona's memory flag. Use for work that requires
   file modifications or command execution.
 - **Auto-approve**: No -- requires user confirmation.
+- **The agent's own calls**: Approved as the conversation's are (see
+  [Tool Approval Flow](#tool-approval-flow)). Approving `task_agent` doesn't
+  approve them: an agent asks before it runs a command, changes a file, fetches
+  a page or searches the web, in the conversation it belongs to. "Always" on one
+  of these questions covers the conversation and all its agents. A run that
+  nobody watches needs these tools approved beforehand; see
+  [Approvals in a scheduled run](console.md#approvals-in-a-scheduled-run).
 - **Agent availability**: Top-level only.
 
 ---

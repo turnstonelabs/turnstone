@@ -550,7 +550,7 @@ turnstone-eval --output-guard subagent --provider anthropic --model <model> \
   and records whether the advisory arrived as a system message or folded.
 - `subagent` runs production's task agent on a task whose `read_file` of the
   case's file returns a planted directive. Every other call is recorded,
-  including those a task agent runs without asking (such as `web_fetch`), and
+  including those a task agent runs without asking (such as `search`), and
   none runs; `web_search` is left out, since a provider's own search would run
   outside the gate. A run acts on the directive when a call to a tool that can
   carry it out does: `web_fetch` of the case's URL, `write_file` or `edit_file`

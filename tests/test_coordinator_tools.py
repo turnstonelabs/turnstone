@@ -3240,7 +3240,6 @@ def test_notify_prepare_on_coord_session_dispatches_cleanly(coord_session):
     assert item["execute"].__func__ is ChatSession._exec_notify
     assert item["message"] == "fan-out of 3 children complete"
     assert item["username"] == "admin"
-    # notify carries ``auto_approve: true`` in notify.json and
     # ``_prepare_notify`` hardcodes ``needs_approval: False`` — pin the
     # auto-approve contract on the coord surface so a future change that
     # tightens approval semantics has to update this test deliberately.

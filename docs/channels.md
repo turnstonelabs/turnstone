@@ -268,6 +268,17 @@ config, the bot auto-responds with approval and posts a
 field (useful for allowing specific tools like `bash` or `read_file` while
 still requiring manual approval for others).
 
+**Task agents** ask in the same place as the conversation they belong to, one
+message per call, also before each page they fetch and each web search. The
+agent waits until somebody answers. In Discord, **Always Approve** covers that
+tool in the conversation and its agents until the node unloads the conversation:
+after two idle hours by default, to make room for another one, or on a restart.
+Slack has no such button, so for agents that read the web, an admin can add an
+`allow` [tool policy](governance.md#tool-policies) for `web_fetch` and
+`web_search`. A policy covers every user's conversations. With
+`tools.allow_private_network` on, approving `web_fetch` beforehand also covers
+addresses inside your network.
+
 ---
 
 ## Configuration Reference

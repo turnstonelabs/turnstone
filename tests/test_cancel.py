@@ -1329,7 +1329,6 @@ class TestTaskAgentStreamAbort:
                     session._run_agent(
                         [Turn.user("test")],
                         tools=[{"type": "function", "function": {"name": "read_file"}}],
-                        auto_tools=set(),
                         label="test",
                     )
                 )
@@ -2226,7 +2225,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("go")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools={"read_file"},
             )
 
         assert provider.create_streaming.call_count == 1
@@ -2259,7 +2257,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("fetch the page")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
             )
 
         approve.assert_called_once()
@@ -2305,7 +2302,7 @@ class TestTaskAgentStreamAbort:
                 return_value={
                     "call_id": "web-1",
                     "func_name": "web_fetch",
-                    "needs_approval": False,
+                    "needs_approval": True,
                     "execute": session._exec_web_fetch,
                     "url": "https://example.com",
                     "question": "what?",
@@ -2320,7 +2317,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("go")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
             )
 
         response.raise_for_status.assert_called_once()
@@ -2359,7 +2355,7 @@ class TestTaskAgentStreamAbort:
                 return_value={
                     "call_id": "web-1",
                     "func_name": "web_fetch",
-                    "needs_approval": False,
+                    "needs_approval": True,
                     "execute": session._exec_web_fetch,
                     "url": "https://x",
                     "question": "summarize",
@@ -2374,7 +2370,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("go")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
             )
 
         assert len(seen_refs) == 1
