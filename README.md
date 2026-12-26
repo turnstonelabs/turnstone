@@ -147,8 +147,8 @@ See [QUICKSTART.md](QUICKSTART.md) for the install + troubleshooting walkthrough
 from turnstone.sdk import TurnstoneServer
 
 with TurnstoneServer("http://localhost:8080", token="tok_xxx") as client:
-    ws = client.create_workstream(name="demo")
-    result = client.send_and_wait("Analyze the error logs", ws.ws_id, auto_approve=True)
+    ws = client.create_workstream(name="demo", auto_approve=True)
+    result = client.send_and_wait("Analyze the error logs", ws.ws_id)
     print(result.content)
 ```
 
