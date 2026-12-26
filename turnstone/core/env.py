@@ -102,6 +102,34 @@ def _is_safe(name: str) -> bool:
     return any(name.startswith(pfx) for pfx in _SAFE_PREFIXES)
 
 
+def session_identity_env(
+    *,
+    user_id: str = "",
+    username: str = "",
+    ws_id: str = "",
+) -> dict[str, str]:
+    """Build per-spawn identity variables for bash and watch subprocesses.
+
+    These labels are not secrets. They are injected only into the child
+    environment so concurrent workstreams on one node cannot see each
+    other's values. Empty user fields are omitted (CLI / eval sessions
+    have no authenticated principal). ``TURNSTONE_WS_ID`` is included
+    whenever *ws_id* is non-empty. ``TURNSTONE_USERNAME`` is omitted
+    unless a user id is also present.
+    """
+    env: dict[str, str] = {}
+    uid = (user_id or "").strip()
+    uname = (username or "").strip()
+    wid = (ws_id or "").strip()
+    if uid:
+        env["TURNSTONE_USER_ID"] = uid
+        if uname:
+            env["TURNSTONE_USERNAME"] = uname
+    if wid:
+        env["TURNSTONE_WS_ID"] = wid
+    return env
+
+
 def scrubbed_env(
     extra: dict[str, str] | None = None,
     passthrough: list[str] | None = None,
