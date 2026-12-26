@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import io
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -464,3 +464,19 @@ class BoundedTextBuffer:
             head_fraction=head_fraction,
             marker_factory=marker_factory,
         )
+
+
+def share_room[K](sizes: Mapping[K, int], room: int) -> dict[K, int]:
+    """Split ``room`` between entries of the given ``sizes``, fairly.
+
+    Smallest first, each entry takes what it needs or an even share of the room still left,
+    whichever is less, so entries under an even share take all they need and the larger ones split
+    the rest evenly.
+    """
+    shares: dict[K, int] = {}
+    room = max(0, room)
+    order = sorted(sizes, key=sizes.__getitem__)
+    for left, key in zip(range(len(order), 0, -1), order, strict=True):
+        shares[key] = min(sizes[key], room // left)
+        room -= shares[key]
+    return shares

@@ -3874,12 +3874,12 @@ def test_wait_states_leave_out_the_message_fields():
 
 
 def test_share_room_gives_small_entries_what_they_need():
-    from turnstone.console.coordinator_client import _share_room
+    from turnstone.core.truncation import share_room
 
-    assert _share_room({"a": 10, "b": 50, "c": 100}, 120) == {"a": 10, "b": 50, "c": 60}
-    assert _share_room({"a": 10, "b": 50, "c": 100}, 1000) == {"a": 10, "b": 50, "c": 100}
-    assert _share_room({"a": 10, "b": 50}, 0) == {"a": 0, "b": 0}
-    assert _share_room({"a": 10, "b": 50}, -5) == {"a": 0, "b": 0}
+    assert share_room({"a": 10, "b": 50, "c": 100}, 120) == {"a": 10, "b": 50, "c": 60}
+    assert share_room({"a": 10, "b": 50, "c": 100}, 1000) == {"a": 10, "b": 50, "c": 100}
+    assert share_room({"a": 10, "b": 50}, 0) == {"a": 0, "b": 0}
+    assert share_room({"a": 10, "b": 50}, -5) == {"a": 0, "b": 0}
 
 
 def test_json_text_prefix_stops_before_an_escape_that_would_overflow():
