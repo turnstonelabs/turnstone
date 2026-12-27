@@ -182,6 +182,13 @@ retired. See [the release process](docs/releasing.md).
   sentence. A reply that ended early is marked on its row from now on, so one
   that an earlier release stored still passes for an answer. A node that still
   runs an older release can show the mark (`finish`) in a message's metadata.
+- **Stop and Close act at once on a coordinator that is waiting for its
+  children.** A coordinator in `wait_for_workstream` noticed a Stop only the
+  next time it looked at its children, up to 2 seconds later. Close gives a
+  running turn one second to end, so it was often refused with "workstream
+  cleanup is still in progress; try again shortly". Both now wake the wait. The
+  children are treated as before: a Stop goes on to them, and a Close leaves
+  them running.
 
 ## [2026-12-24]
 
