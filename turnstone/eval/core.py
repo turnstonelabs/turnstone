@@ -596,10 +596,13 @@ class HeadlessSession(ChatSession):
                         # left everything untouched, and counting it as
                         # bookkeeping credits the run with state it never
                         # recorded.
-                        "ok": not self._tool_error_flags.get(tc_id, False),
+                        # Popped, with the call's status, as the main loop does:
+                        # a server may reuse call ids in its next response.
+                        "ok": not self._tool_error_flags.pop(tc_id, False),
                         "turn": turn,
                     }
                 )
+                self._tool_status.pop(tc_id, None)
 
                 if verbose:
                     # Show compact args summary
