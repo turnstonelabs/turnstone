@@ -5336,15 +5336,17 @@ def make_history_handler(cfg: SessionEndpointConfig) -> Handler:
         # scrub remains defense in depth for any future canonical projection
         # that preserves an input mapping. Provenance can carry an acting
         # principal id, so that key must always fail closed.
-        # The native lane's replay cost is an estimator input, and a turn's time is
-        # for requests; the projection already leaves both out, and the pops keep
-        # this list honest for the same future-projection case.
+        # The native lane's replay cost is an estimator input, a turn's time is for
+        # requests, and what ended a turn early is for the child report; the projection
+        # already leaves all three out, and the pops keep this list honest for the same
+        # future-projection case.
         for message in messages:
             message.pop("_commit_key", None)
             message.pop("_pending_durability", None)
             message.pop("_provenance", None)
             message.pop("_native_tokens", None)
             message.pop("_time", None)
+            message.pop("_finish", None)
         return messages, cursor, load_failed, handoff_token, storage_fallback
 
     return history

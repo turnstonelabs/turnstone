@@ -93,8 +93,8 @@ loop until final answer and no queued input
         [summary] + rows after the checkpoint.
       end note
       opt model stopped for compaction
-        Session -> Handoff : admit USER/source=compaction_resume row
-        Session -> Storage : append synthetic compaction_resume Turn
+        Session -> Handoff : admit SYSTEM/source=compaction_resume row,\nthen queued messages as user_interjection rows
+        Session -> Storage : append those Turns
       end
     end
     alt queued messages drained
@@ -134,6 +134,12 @@ loop until final answer and no queued input
     Session -> Session : one generation-fenced batch:\nappend all Tool Turns, advisories, feedback
     Session -> Handoff : admit FIFO TOOL rows\ncommit keys + prefix revisions
     Session -> Storage : FIFO durable tool rows + metadata
+
+    opt results filled the context
+      Session -> Session : compact, preserving nothing
+      Session -> Handoff : admit checkpoint, compaction_resume row,\nthen queued messages as user_interjection rows
+      Session -> Storage : append checkpoint marker and those Turns
+    end
   end
 end
 

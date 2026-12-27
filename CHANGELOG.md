@@ -92,7 +92,56 @@ retired. See [the release process](docs/releasing.md).
     it was made with, so a change of that limit reads each attachment again
     on the next request.
 
+- **A turn goes on after a compaction that replaced the whole conversation.**
+  When a batch of tool results filled the context, or a request overflowed it,
+  the next request ended on the summary. That is an assistant turn, and newer
+  Claude models refuse such a request, so the turn failed. An operator note now
+  follows the summary and says what happened. The transcript shows it.
+- **The go-ahead after a compaction no longer speaks for the user.** When the
+  model had paused for a compaction, a user message told it to "keep going
+  without waiting for further instructions", and some models then did what the
+  user had asked to approve first. That message is the same operator note now.
+  The intent judge reads the summary with the user's request instead of it,
+  which makes its prompts longer by the summary until the user's next turn.
+  `/retry` no longer sends it as the user's: right after a compaction there is
+  nothing to retry.
+- **A compaction passes on what the user sent while the agent was working.** The
+  summary quoted only their last message, without what they sent after it while
+  tools ran, a "stop" for example. The quote has both now. And where the agent
+  goes on by itself, a message sent while the summary was being written goes
+  along at once. It reached the model only after its next step. Like one sent
+  while tools run, it can't be retried or taken back.
+- **`recall` and `/history` searches leave out the operator notes before and
+  after a compaction.** They say the same words every time.
+
 ## [2026-12-25]
+
+> **Before upgrading:** task agents now ask before they fetch a page or search
+> the web (#1296). A run that nobody watches stops at that question and waits,
+> by default without end: a scheduled run, a Discord or Slack conversation whose
+> person has left, a coordinator's child. It keeps its place on the node while
+> it waits, so a schedule can fill the node (see [Approvals in a scheduled
+> run](docs/console.md#approvals-in-a-scheduled-run)). If you approve
+> `task_agent` by name so that such runs go on (an `allow` policy,
+> `auto_approve_tools` on a schedule or workstream, a skill's allowed tools),
+> add `web_fetch` and `web_search` there. With `tools.allow_private_network` on,
+> approving `web_fetch` beforehand also covers addresses inside your network,
+> which agents asked about until now. A run that approves every tool call
+> doesn't stop.
+
+### Security
+
+- **A task agent's `web_fetch` and `web_search` go through the approval gate
+  (#1296).** They ran without a question, so an admin's `deny` policy held in a
+  conversation but not in its agents, and a page that an agent read could steer
+  it to any public URL. Admin policies, auto-approve lists, "Always", Smart
+  Approvals and then a person now decide on them, as on the conversation's own
+  calls. "Always" on one question covers the conversation and its agents. The
+  intent judge, on by default, rates each of these calls, approved beforehand or
+  not. That is one to five requests to its model per call, since it may look at
+  files first. Calls that never ask, such as reading or searching files, still
+  run at once. A search that the model's provider runs itself, as with Claude
+  models, still asks nobody, in a conversation or in an agent.
 
 ### Fixed
 
@@ -114,6 +163,25 @@ retired. See [the release process](docs/releasing.md).
   now go in as one message, in the order you sent them, and Retry sends all of
   it again.
 
+- **A coordinator is told when a child didn't finish.** `wait_for_workstream`
+  gave the last text of a stopped child as its `message`, and what a child says
+  before a command reads like success ("Now the tests; all looks good."). A
+  reply that was cut at the model's length limit, or stopped by a content
+  filter, came back as if it were complete. The child's entry now has an
+  `outcome` (`did not finish`), and its message says why, what the child
+  completed, which calls ended with an error, what had no effect and which
+  outcomes are unknown, and quotes its last words. The message for a child that
+  failed goes on that way after its error. A child that nears its context limit
+  is asked to wrap up for a compaction, with its final answer if it can give
+  one. If it then didn't go on, because it was stopped or the compaction failed
+  or wasn't needed any more, its `outcome` is `may not have finished`. The entry
+  of a child that finished doesn't change, but beside an unfinished child with
+  very long last words its message can be cut where it came whole before. When a
+  child's record can't be read, its `outcome` is `UNKNOWN`; the message was
+  `null`. `inspect_workstream` gives the `outcome` and the reason in one
+  sentence. A reply that ended early is marked on its row from now on, so one
+  that an earlier release stored still passes for an answer. A node that still
+  runs an older release can show the mark (`finish`) in a message's metadata.
 - **Stop and Close act at once on a coordinator that is waiting for its
   children.** A coordinator in `wait_for_workstream` noticed a Stop only the
   next time it looked at its children, up to 2 seconds later. Close gives a

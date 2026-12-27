@@ -320,13 +320,33 @@ Key properties:
   summary spends can end `starting` a moment before the turn's
   `thinking` is stored.
 - **Messages come with a completed wait** — `message` carries each
-  finished child's last assistant text only when the wait completes
-  (or aborts on `not_found`).  A wait that times out or is
-  interrupted returns states only, with `message` null for every
-  child, so a coordinator that waits again never receives the same
-  output twice.  A child that closed before the completing wait
-  shows only the `closed` sentinel there; `inspect_workstream` still
-  reads what it produced.
+  finished child's answer only when the wait completes (or aborts on
+  `not_found`).  A wait that times out or is interrupted returns states
+  only, with `message` null for every child, so a coordinator that
+  waits again never receives the same output twice.  A child that
+  closed before the completing wait shows only the `closed` sentinel
+  there; `inspect_workstream` still reads what it produced.
+- **`idle` doesn't always mean finished** — a child that was stopped, or
+  whose reply was cut at the model's length limit, by a content filter
+  or by the model's provider, goes `idle` as well.  Beside its
+  `message`, its entry then has an `outcome`: `did not finish`, or `may
+  not have finished` when the child was asked to wrap up for a
+  compaction and didn't go on, because its last words can be its answer
+  or only an interim state.  No `outcome` means that nothing on record
+  says it was stopped or cut off: read in the `message` whether the work
+  is done.  With an `outcome`, `message` starts with `(this workstream
+  did not finish: <why>)` and says whether the child had answered
+  before, what it completed since then, which calls ended with an error,
+  what had no effect and which outcomes are UNKNOWN, then its last
+  words.  Some endings leave no trace, such as a Stop between two model
+  requests, a reply that a content filter refused outright, or one that
+  was cut inside a call before its first word, and the `<why>` is then
+  only that the record ends without an answer.  The `message` of a child
+  in `error` starts with its stored error and goes on the same way.
+  `inspect_workstream` gives the `outcome` together with its `<why>`, or
+  without it beside a `last_error`, which is the reason then.  When a
+  child's record can't be read, the wait's `outcome` is `UNKNOWN`, and
+  `inspect_workstream` returns an error.
 - **Messages fit the room one tool result has** — a message comes
   whole when the result has room for it: the coordinator session fits
   the result when it adds it to the coordinator's context, against the
@@ -338,12 +358,12 @@ Key properties:
   `message_chars`, the whole message's length.  Only messages are cut,
   so every child's entry and state survive whenever the result has
   room for them with every message cut to nothing (about 160 to 210
-  characters a child).  A wait wider than that goes out in its shortest
-  form, with the messages that take less room whole than cut kept whole
-  and the rest emptied, and the session's generic cut decides what of it
-  survives.  The `wait_ended` event carries each
-  child's `state`, `tokens`, `updated` and `name`, without the message:
-  the tool result carries the text.
+  characters a child, and up to 34 more for one that didn't finish).  A
+  wait wider than that goes out in its shortest form, with the messages
+  that take less room whole than cut kept whole and the rest emptied,
+  and the session's generic cut decides what of it survives.  The
+  `wait_ended` event carries each child's `state`, `tokens`, `updated`
+  and `name`, without the message: the tool result carries the text.
 - **`since` adds a trigger, not a completion** — given an earlier
   result's `results` as `since`, the wait also returns as soon as a
   listed child differs from its snapshot, naming those children in

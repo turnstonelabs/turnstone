@@ -391,8 +391,8 @@ class TestMemoryOff:
         Mirrors ``test_cooperative_compaction.py``'s end-to-end recipe: the
         model pauses mid-task (latching ``_compaction_advised``), the turn is
         over-threshold, a real summary is produced via ``_utility_completion``,
-        and the loop hands a ``compaction_resume`` user turn back.  Returns the
-        ``_utility_completion`` and ``_append_user_turn`` spies so callers can
+        and the loop goes on from a ``compaction_resume`` note.  Returns the
+        ``_utility_completion`` and ``_append_system_turn`` spies so callers can
         assert the spill happened and which resume-nudge variant fired.
         """
         from types import SimpleNamespace
@@ -434,7 +434,9 @@ class TestMemoryOff:
             patch.object(session, "_emit_state"),
             patch.object(session, "_estimated_prompt_tokens", side_effect=est),
             patch.object(session, "_utility_completion", return_value=summary) as uc,
-            patch.object(session, "_append_user_turn", wraps=session._append_user_turn) as resume,
+            patch.object(
+                session, "_append_system_turn", wraps=session._append_system_turn
+            ) as resume,
         ):
             session.send("go")
         return uc, resume
@@ -445,7 +447,7 @@ class TestMemoryOff:
         # memory-off hides only the memory tool — recall stays visible, so an
         # actual compaction spills a summary AND the resume nudge points at
         # recall (NUDGE_COMPACTION_RESUME).
-        from tests._session_helpers import make_session
+        from tests._session_helpers import make_session, resume_notes
         from turnstone.core.metacognition import NUDGE_COMPACTION_RESUME
 
         session = make_session(
@@ -459,18 +461,14 @@ class TestMemoryOff:
         assert session._persona_tool_visible("recall")
         uc, resume = self._drive_advised_compaction(session)
         assert uc.call_count >= 1  # a real summary was produced (the spill)
-        resume_calls = [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
-        assert len(resume_calls) == 1
-        assert resume_calls[0].args[0] == NUDGE_COMPACTION_RESUME
+        assert resume_notes(resume) == [NUDGE_COMPACTION_RESUME]
 
     def test_real_compaction_recall_pointer_when_recall_hidden(
         self, tmp_db, mock_openai_client
     ) -> None:
         # scribe-shaped empty toolset hides recall — the spill still happens
         # but the resume nudge switches to the no-recall variant.
-        from tests._session_helpers import make_session
+        from tests._session_helpers import make_session, resume_notes
         from turnstone.core.metacognition import NUDGE_COMPACTION_RESUME_NO_RECALL
 
         session = make_session(
@@ -484,11 +482,7 @@ class TestMemoryOff:
         assert not session._persona_tool_visible("recall")
         uc, resume = self._drive_advised_compaction(session)
         assert uc.call_count >= 1
-        resume_calls = [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
-        assert len(resume_calls) == 1
-        assert resume_calls[0].args[0] == NUDGE_COMPACTION_RESUME_NO_RECALL
+        assert resume_notes(resume) == [NUDGE_COMPACTION_RESUME_NO_RECALL]
 
 
 # ---------------------------------------------------------------------------

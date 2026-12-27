@@ -39,6 +39,7 @@ turnstone/
     session_manager.py Workstream lifecycle, deferred create, state publication
     session_ui_base.py Shared SSE state, concurrent approval cycles, verdict bookkeeping
     trajectory.py     Canonical provider-neutral Turn trajectory and effect metadata
+    child_report.py   What a child workstream answered or did, read from its stored rows
     model_turn.py     ModelLane binding + the single lower/sample/re-ingest boundary
     model_backend_auth.py Per-call static/dynamic model-backend credential policy
     model_oauth.py    Model token mints, alias cache keys, memoization, and refusal causes
@@ -878,7 +879,6 @@ turnstone metadata keys:
 | `interactive` | `bool` | Explicitly include a shared tool on the interactive surface |
 | `coordinator` | `bool` | Include the tool on the coordinator surface; without `interactive`, exclude it from interactive sessions |
 | `task_agent` | `bool` | Include this tool when running as a task sub-agent |
-| `auto_approve` | `bool` | Supply the tool-level automatic-approval default; prepare-time policy may refine it per action |
 | `primary_key` | `str` | Fallback argument name for bare-string JSON recovery |
 | `kind_variants` | `object` | Override descriptions or parameter schemas for a workstream kind |
 | `cwd_note` / `workspace_note` | `str` | Append a session-specific path note without mutating the shared schema constants |
@@ -900,7 +900,6 @@ Example (`read_file.json`):
     "required": ["path"]
   },
   "task_agent": true,
-  "auto_approve": true,
   "primary_key": "path"
 }
 ```
@@ -912,7 +911,6 @@ from each schema and builds:
 - `INTERACTIVE_TOOLS` / `COORDINATOR_TOOLS` -- kind-filtered schemas with
   applicable variants already overlaid
 - `TASK_AGENT_TOOLS` -- subset with `task_agent: true`
-- `TASK_AUTO_TOOLS` -- set of tool names with `auto_approve: true`
 - `PRIMARY_KEY_MAP` -- `{name: primary_key}` for JSON fallback recovery
 - `merge_mcp_tools(builtin, mcp_tools)` -- merges built-in + MCP tools at session init
 
@@ -934,8 +932,9 @@ Kind variants narrow descriptions and enums before a session sees them. MCP
 tools are then appended to the applicable session/task-agent base, and dynamic
 tool search may expose only the relevant subset to the model. Approval is
 decided from the prepared action, not merely its verb: for example, `skills`
-has read, activation, and write actions with different policy gates. The JSON
-schemas in `turnstone/tools/` are the authoritative catalog.
+has read, activation, and write actions with different policy gates. A task
+agent's calls are decided the same way. The JSON schemas in `turnstone/tools/`
+are the authoritative catalog.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
 chat-template channels on some local models.
@@ -1872,7 +1871,8 @@ who sent a message in a shared workstream, and the time.
 
 **Time.** The clock is read once, when a user message or a tool result enters
 the conversation, and the time is stored with that turn. A message sent while
-tools run goes in with their results as an operator turn, which stores none.
+tools run goes in with their results as an operator turn, which stores none; the
+operator turn that the loop goes on from after a compaction stores one.
 Lowering (`add_times`) renders it: a tool result closes with when it was
 received and how long the call ran, and the first message, or one that comes ten
 minutes or more after the last time the model was given, is followed by an
@@ -1970,7 +1970,7 @@ conversations
   event_id      BIGINT               -- per-workstream SSE resume cursor
   is_error      BOOLEAN
   attachments   TEXT                 -- ordered content-addressed refs
-  meta          TEXT                 -- source/effect/preview/time/model provenance
+  meta          TEXT                 -- source/effect/preview/time/early finish/model provenance
   commit_key    TEXT                 -- nullable idempotent live-row identity
 
   UNIQUE (ws_id, commit_key) WHERE commit_key IS NOT NULL
@@ -2737,9 +2737,11 @@ the newest messages. The summary preserves:
 - User preferences
 
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the last real user request and a bounded verbatim
-wind-down. Coordinator compaction appends exact task/child handle mappings from
-storage instead of asking the summarizer to transcribe opaque IDs.
+compaction can also carry the user's last words (their last message, and what
+they sent while tools ran after it) and a bounded verbatim wind-down. A second
+compaction quotes only what they sent since the first. Coordinator compaction
+appends exact task/child handle mappings from storage instead of asking the
+summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:
 
@@ -2757,6 +2759,18 @@ after that boundary; `/history`, export, search, and audit retain the full
 transcript and omit or explicitly project checkpoint markers as appropriate.
 A malformed checkpoint falls back to full reconstruction rather than risking
 message loss.
+
+In three places the loop goes on by itself after a compaction that preserved
+nothing: the model had stopped to let it run, a batch of tool results filled the
+context, or the request overflowed. The next request would then end on the
+summary, an assistant turn, which newer Claude models refuse, and hold no
+current time. So a stored operator turn (`source="compaction_resume"`) with the
+time follows. It says what happened and orders nothing: an order to carry on
+would still be in force when the user has stopped the work. A message that waits
+in the queue goes behind it like one sent while tools ran. The note is not a
+user turn: the intent judge, retry, rewind, titles and the next summary never
+take it for the user's words. History search leaves it out, as it does the
+notice before a compaction and the marker.
 
 Cancellation or generation supersession before the final commit leaves both
 the live trajectory and checkpoint untouched. Typed `compaction` lifecycle

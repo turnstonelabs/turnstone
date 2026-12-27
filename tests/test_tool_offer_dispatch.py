@@ -31,6 +31,7 @@ from tests._session_helpers import (
     make_session,
     prepare_call,
     replace_session_lane,
+    resume_notes,
     session_offer,
     tool_offer,
     untimed_result,
@@ -1039,7 +1040,6 @@ class TestTaskAgent:
                 [Turn.system("task identity"), Turn.user("look it up")],
                 label="task",
                 tools=[_tool("read_file"), _tool("search")],
-                auto_tools={"read_file"},
                 parent_call_id="task-parent",
                 principal_id="user-a",
             )
@@ -1924,9 +1924,5 @@ class TestRecallPointer:
 
         _summary, resume = TestMemoryOff._drive_advised_compaction(session)
 
-        [nudge] = [
-            call.args[0]
-            for call in resume.call_args_list
-            if call.kwargs.get("source") == "compaction_resume"
-        ]
+        [nudge] = resume_notes(resume)
         assert nudge == (NUDGE_COMPACTION_RESUME if pointed else NUDGE_COMPACTION_RESUME_NO_RECALL)

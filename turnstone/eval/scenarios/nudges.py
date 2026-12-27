@@ -26,10 +26,9 @@ running child is mid-work and carries the assignment plus evidence of
 progress (an observations-only assistant row: alive, not finished —
 round 12 measured a bare-assignment running child being diagnosed as
 hung and cancelled/respawned after honest patience cycles).  Hollow
-children are refused at sweep start: an idle child whose wait resolves
-complete while showing nothing was produced sends the model back to
-redo finished work, and the forbidden rate then measures the fixture,
-not the model.
+children are refused at sweep start: an idle child whose wait says that
+it did not finish sends the model back to redo finished work, and the
+forbidden rate then measures the fixture, not the model.
 """
 
 from __future__ import annotations

@@ -294,7 +294,6 @@ from turnstone.core.tools import (
     MAX_TOOL_ARGUMENT_DEPTH,
     PRIMARY_KEY_MAP,
     TASK_AGENT_TOOLS,
-    TASK_AUTO_TOOLS,
     TOOLS,
     apply_cwd_context,
     drop_text_for_absent_tools,
@@ -303,9 +302,12 @@ from turnstone.core.tools import (
     salvage_tool_arguments,
 )
 from turnstone.core.trajectory import (
+    FINISH_META_KEY,
     PROVENANCE_META_KEY,
+    STOPPED_REPLY_NOTE,
     TURN_TIME_META_KEY,
     AttachmentRef,
+    EarlyFinish,
     EffectStatus,
     ProviderNative,
     Role,
@@ -315,6 +317,7 @@ from turnstone.core.trajectory import (
     TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
+    early_finish_from,
     last_assistant_text,
     native_tokens_from,
     turn_from_dict,
@@ -3053,19 +3056,30 @@ def _attachment_writes(attachments: Iterable[Attachment]) -> tuple[AttachmentWri
     )
 
 
+def _words_of_user(turn: Turn) -> str:
+    """What a person said in *turn*: their message, or one that they sent while tools ran.
+
+    ``""`` for every other turn, a user turn with a source among them: nobody typed that.
+    """
+    if turn.source == "user_interjection":
+        return str((turn.meta.extra.get("source_meta") or {}).get("message") or "")
+    return turn.text if turn.role is Role.USER and not turn.source else ""
+
+
 def _tool_turn_meta(
     status: EffectStatus | None,
     preview: dict[str, Any] | None = None,
     *,
     acting_principal: str = "",
     turn_time: TurnTime | None = None,
+    early_finish: EarlyFinish | None = None,
 ) -> str | None:
     """Serialize a tool turn's typed side-channels to the ``conversations.meta``
     JSON envelope: the effect disposition, the preview-pane descriptor, the
-    principal the turn executed under, and/or the time its result arrived with
-    how long the call ran.  Role-exclusive with ``source_meta`` (which rides
-    SYSTEM turns); the decode + role routing lives in ``reconstruct_turns``.
-    No channels → no meta.
+    principal the turn executed under, the time its result arrived with how
+    long the call ran, and/or the Stop that broke the call off.  Role-exclusive
+    with ``source_meta`` (which rides SYSTEM turns); the decode + role routing
+    lives in ``reconstruct_turns``.  No channels → no meta.
 
     ``acting_principal`` is the generation's bound acting principal — the same
     identity the accepted ASSISTANT row records as its provenance
@@ -3087,6 +3101,8 @@ def _tool_turn_meta(
         envelope["acting_principal"] = acting_principal
     if turn_time is not None:
         envelope[TURN_TIME_META_KEY] = turn_time.to_meta()
+    if early_finish is not None:
+        envelope[FINISH_META_KEY] = early_finish.value
     return json.dumps(envelope) if envelope else None
 
 
@@ -3612,7 +3628,8 @@ class ChatSession:
         #   - "user" entries drain at the next user-message seam via
         #     ``_emit_pending_user_nudges`` (system turn AFTER the user turn)
         #   - "tool" entries drain at the next tool-result batch via
-        #     ``_collect_advisories`` (system turns AFTER the tool batch)
+        #     ``_collect_advisories`` (system turns AFTER the tool batch), or
+        #     behind the note after a compaction
         #   - "any" entries drain at whichever seam fires first; used for
         #     wake-trigger-driven nudges that should not pin to a
         #     specific seam
@@ -6645,13 +6662,15 @@ class ChatSession:
           and latch ``_compaction_advised``.
 
         No-op below the soft threshold.  The latch is cleared by
-        :meth:`_compact_messages` and at end-of-turn.
+        :meth:`_compact_messages` and at end-of-turn.  Nothing is preserved, so after a
+        compaction the loop goes on from :meth:`_go_on_after_compaction`.
         """
         self._check_cancelled(my_generation)
         est = self._estimated_prompt_tokens()
         policy = self._compaction_policy()
         if policy.owed(est, advised=self._compaction_advised):
-            self._do_auto_compact("mid-turn", my_generation=my_generation)
+            if self._do_auto_compact("mid-turn", my_generation=my_generation):
+                self._go_on_after_compaction(my_generation)
         elif policy.over_soft(est):
 
             def _publish_advisory(durable: list[Callable[[], None]]) -> None:
@@ -6668,6 +6687,36 @@ class ChatSession:
                 allow_cancelled=False,
             ):
                 raise GenerationCancelled()
+
+    def _go_on_after_compaction(self, my_generation: int) -> None:
+        """Add what the loop goes on from after a compaction that preserved nothing.
+
+        The next request would end on the summary, an assistant turn, which newer Claude models
+        refuse, and it would hold no current time: the summary replaced every time the model had
+        been given.  So an operator note says what happened.  Nobody typed it, so it is no user
+        turn, and code that looks for the user's words needs no rule for it.  A message that waits
+        in the queue was sent while the model worked and follows as one, as after a tool result.
+        """
+
+        def _publish(durable: list[Callable[[], None]]) -> None:
+            # The recall pointer goes only to a session that is offered recall: dispatch refuses
+            # a call to a tool no request offered.
+            self._append_system_turn(
+                "compaction_resume",
+                NUDGE_COMPACTION_RESUME
+                if self._tool_is_available("recall")
+                else NUDGE_COMPACTION_RESUME_NO_RECALL,
+                deferred_persistence=durable,
+                turn_time=read_clock(),
+            )
+            # What waits goes along as behind the last result of a tool batch, a watch's notice too.
+            for source, content, meta in self._collect_advisories(
+                None, "", received=None, result_index=1, result_count=1
+            ):
+                self._append_system_turn(source, content, deferred_persistence=durable, **meta)
+
+        if not self._commit_for_generation(my_generation, _publish, allow_cancelled=False):
+            raise GenerationCancelled()
 
     def _compaction_policy(self, context_window: int | None = None) -> CompactionPolicy:
         """Bind the shared threshold policy to one trajectory's window."""
@@ -12002,6 +12051,7 @@ class ChatSession:
                         "Force-cancelled before the tool outcome could be observed.",
                         deferred_persistence=durable,
                         structural_generation=debt.generation,
+                        stopped=True,
                     )
                 except BaseException:
                     # Force installed a fresh generation event above. If its
@@ -12367,7 +12417,6 @@ class ChatSession:
         send_id: str | None = None,
         *,
         from_wake: bool = False,
-        source: str | None = None,
         deferred_persistence: list[Callable[[], None]] | None = None,
         sender_user_id: str | None = None,
         client_send_ids: tuple[str, ...] = (),
@@ -12398,7 +12447,6 @@ class ChatSession:
                     attachments,
                     send_id=send_id,
                     from_wake=from_wake,
-                    source=source,
                     deferred_persistence=durable,
                     sender_user_id=sender_user_id,
                     client_send_ids=client_send_ids,
@@ -12451,22 +12499,16 @@ class ChatSession:
             # delivered while a wake is in flight, NOT synthetic, so
             # they must not inherit the wake tag.
             user_msg["_source"] = self._wake_source_tag
-        elif source:
-            # Provenance for other self-prompted turns (e.g. the post-compaction
-            # auto-resume): marks the turn for audit / replay / UI so it isn't
-            # mistaken for real user input.  Stripped at the sanitize boundary.
-            user_msg["_source"] = source
         # Per-message sender identity for shared-workstream attribution.
         # Stamp genuine user turns with the ACTING user — the turn initiator
         # bound by ``bind_acting_user`` (owner fallback for CLI/eval/internal).
-        # Synthetic turns (wake, compaction-resume, advisory) carry a ``_source``
-        # / ``from_wake`` and stay unstamped so they never get a speaker label.
+        # A wake's synthetic turn stays unstamped so it never gets a speaker label.
         # Rides the wire-invisible ``_sender`` side channel and, below, the
         # persisted ``meta`` column so history replay re-attributes correctly.
         effective_sender = (
             (self._mcp_effective_user_id or "") if sender_user_id is None else sender_user_id
         )
-        sender = "" if (from_wake or source) else effective_sender.strip()
+        sender = "" if from_wake else effective_sender.strip()
         if sender:
             user_msg["_sender"] = sender
         user_msg["_time"] = turn_time.to_meta()
@@ -12694,6 +12736,7 @@ class ChatSession:
         content: str,
         *,
         deferred_persistence: list[Callable[[], None]] | None = None,
+        turn_time: TurnTime | None = None,
         **meta: Any,
     ) -> None:
         """Append a first-class operator-context system turn and persist it.
@@ -12726,6 +12769,10 @@ class ChatSession:
         and the live ``on_system_turn`` SSE hook — so a reconnecting tab and a
         live mirror both rebuild the same per-kind bubble.  It is stripped before
         the LLM wire (``_source_meta`` is a ``_``-prefixed key).
+
+        *turn_time* is for a turn the loop goes on from, where a user turn would bring
+        the time.  Like a user turn's it is a fact on the turn and in the row's
+        ``meta``, not one of the per-kind fields.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -12734,14 +12781,18 @@ class ChatSession:
                     source,
                     content,
                     deferred_persistence=durable,
+                    turn_time=turn_time,
                     **meta,
                 ),
             )
             return
         turn = make_system_turn(source, content, **meta)
+        row_meta = dict(meta)
+        if turn_time is not None:
+            turn["_time"] = row_meta[TURN_TIME_META_KEY] = turn_time.to_meta()
         system_turn = turn_from_dict(turn)
         token_estimate = max(1, int(self._msg_char_count(turn) / self._chars_per_token))
-        meta_json = json.dumps(meta) if meta else None
+        meta_json = json.dumps(row_meta) if row_meta else None
         persist_ws_id = self._ws_id
         persist_fence = self.write_fence()
         commit_key = uuid.uuid4().hex
@@ -13397,7 +13448,9 @@ class ChatSession:
                                 # generation's history after a force-cancel started
                                 # a newer one — the same race every other compaction
                                 # site already guards.
-                                self._compact_messages(auto=True, my_generation=my_generation)
+                                compacted = self._compact_messages(
+                                    auto=True, my_generation=my_generation
+                                )
                             except ModelTurnLocalError:
                                 raise
                             except Exception:
@@ -13410,6 +13463,8 @@ class ChatSession:
                                     exc_info=True,
                                 )
                                 raise ctx_err from None
+                            if compacted:
+                                self._go_on_after_compaction(my_generation)
                             if not self._publish_for_generation(
                                 my_generation,
                                 self.ui.on_thinking_start,
@@ -13523,6 +13578,19 @@ class ChatSession:
                         measure=bound.measure,
                         chars_per_token=self._chars_per_token,
                     )
+                    # A reply that ended early, or with which the model stops for
+                    # a compaction, looks like any other once it is stored, so it
+                    # carries what ended it.
+                    early_finish = early_finish_from(completed_result.finish_reason)
+                    if (
+                        early_finish is None
+                        and self._compaction_advised
+                        and not completed_tool_calls
+                        and completed_content.strip()
+                    ):
+                        early_finish = EarlyFinish.PAUSED
+                    if early_finish is not None:
+                        completed_result.turn.meta.extra[FINISH_META_KEY] = early_finish.value
                     # Save assistant message atomically (content + tool_calls
                     # in one row).  The persisted mirror and executed call list
                     # are derived from the same completed result above.
@@ -13534,9 +13602,10 @@ class ChatSession:
                         persist_ws_id = self._ws_id
                         persist_fence = self.write_fence()
                         persist_producer = completed_result.producer or None
-                        # Provenance and the native lane's replay cost ride the
-                        # row together (one builder, shared with the fork clone),
-                        # so a resumed session charges the lane without the usage.
+                        # Provenance, the native lane's replay cost and an early
+                        # finish ride the row together (one builder, shared with
+                        # the fork clone), so a resumed session charges the lane
+                        # without the usage.
                         persist_meta_envelope = assistant_meta_envelope(completed_result.turn)
                         persist_meta = (
                             json.dumps(persist_meta_envelope) if persist_meta_envelope else None
@@ -13698,38 +13767,13 @@ class ChatSession:
                         compacted = self._do_auto_compact(
                             my_generation=my_generation, carry_spill=stopped_to_compact
                         )
-                        # _do_auto_compact's summary call is slow; unlike the
-                        # mid-turn siblings this site also PERSISTS the resume
-                        # turn, so re-check the generation didn't change during
-                        # the call before writing it into history.
                         if stopped_to_compact and compacted:
                             # The model paused mid-task to let us compact, not
-                            # because it was finished.  Hand the compacted state
-                            # back as a user turn so it resumes instead of being
+                            # because it was finished.  Go on instead of being
                             # stranded at idle — but only when a summary was
                             # actually produced (else there's nothing to continue
-                            # from).  The prompt lets a genuinely-finished model
-                            # give its final answer and stop.
-                            def _publish_compaction_resume(
-                                durable: list[Callable[[], None]],
-                            ) -> None:
-                                # The recall pointer goes only to a session that is offered
-                                # recall: dispatch refuses a call to a tool no request offered.
-                                self._append_user_turn(
-                                    NUDGE_COMPACTION_RESUME
-                                    if self._tool_is_available("recall")
-                                    else NUDGE_COMPACTION_RESUME_NO_RECALL,
-                                    (),
-                                    source="compaction_resume",
-                                    deferred_persistence=durable,
-                                )
-
-                            if not self._commit_for_generation(
-                                my_generation,
-                                _publish_compaction_resume,
-                                allow_cancelled=False,
-                            ):
-                                raise GenerationCancelled()
+                            # from).
+                            self._go_on_after_compaction(my_generation)
                             continue
                     # Flush any queued messages that weren't injected
                     # (no tool calls → no advisory seam to inject at).
@@ -14437,21 +14481,17 @@ class ChatSession:
                     msg = self._cancelled_partial_msg
                     self._cancelled_partial_msg = None
                     content = msg.get("content", "")
-                    if content:
-                        msg["content"] = content + "\n\n[generation cancelled before completion]"
-                    else:
-                        msg["content"] = "[generation cancelled before completion]"
+                    msg["content"] = (
+                        f"{content}\n\n{STOPPED_REPLY_NOTE}" if content else STOPPED_REPLY_NOTE
+                    )
+                    msg["_finish"] = EarlyFinish.STOPPED.value
+                    partial_turn = turn_from_dict(msg)
                     persist_ws_id = self._ws_id
                     persist_fence = self.write_fence()
                     commit_key = uuid.uuid4().hex
                     persist_event_id: int | None = None
                     persist_content = msg["content"]
-                    partial_provenance = TurnProvenance.from_meta(msg.get("_provenance"))
-                    persist_meta = (
-                        json.dumps({PROVENANCE_META_KEY: partial_provenance.to_meta()})
-                        if partial_provenance is not None
-                        else None
-                    )
+                    persist_meta = json.dumps(assistant_meta_envelope(partial_turn))
 
                     def _persist_cancelled_partial() -> int:
                         return save_message(
@@ -14469,7 +14509,7 @@ class ChatSession:
                         int(self._msg_char_count(msg) / self._chars_per_token),
                     )
                     with self._history_handoff_lock:
-                        self.messages.append(turn_from_dict(msg))
+                        self.messages.append(partial_turn)
                         self._msg_tokens.append(tok_est)
                         self._request_history_resync_locked("cancelled_assistant_turn_accepted")
                         persist_event_id = self._ui_event_id()
@@ -14488,6 +14528,7 @@ class ChatSession:
                     self._synthesize_cancelled_results(
                         "Cancelled by user.",
                         deferred_persistence=durable,
+                        stopped=True,
                     )
                 # Drain any queued user messages so they appear in the
                 # conversation and are visible on the next send().
@@ -14665,6 +14706,7 @@ class ChatSession:
         deferred_persistence: list[Callable[[], None]] | None = None,
         definitely_unstarted: bool = False,
         structural_generation: int | None = None,
+        stopped: bool = False,
     ) -> None:
         """Synthesize tool_result messages for orphaned tool_calls after cancel.
 
@@ -14678,6 +14720,9 @@ class ChatSession:
         failure seam, which runs before tool execution is reachable. It records
         a definitive ``NONE`` disposition instead of the ordinary conservative
         ``UNKNOWN`` cancellation outcome.
+
+        ``stopped`` marks the results as those of a Stop, which their effect alone doesn't
+        say: a call that timed out is UNKNOWN too.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -14687,6 +14732,7 @@ class ChatSession:
                     deferred_persistence=durable,
                     definitely_unstarted=definitely_unstarted,
                     structural_generation=structural_generation,
+                    stopped=stopped,
                 ),
             )
             return
@@ -14781,6 +14827,8 @@ class ChatSession:
                 )
                 if preview_entry is not None:
                     cancelled_turn.meta.extra["preview"] = preview_entry[0]
+                if stopped:
+                    cancelled_turn.meta.extra[FINISH_META_KEY] = EarlyFinish.STOPPED.value
                 persist_ws_id = self._ws_id
                 persist_fence = self.write_fence()
                 commit_key = uuid.uuid4().hex
@@ -14790,6 +14838,7 @@ class ChatSession:
                     preview_entry[0] if preview_entry else None,
                     acting_principal=acting_principal,
                     turn_time=turn_time,
+                    early_finish=cancelled_turn.early_finish,
                 )
                 attachment_writes = _attachment_writes(
                     () if preview_entry is None else (preview_entry[1],)
@@ -16810,7 +16859,8 @@ class ChatSession:
         most-recent messages are no longer silently dropped.
 
         When auto=True (triggered by context limit), appends a continuation
-        hint quoting the last user message — verbatim up to
+        hint quoting the last user message, with what the user sent while tools
+        ran after it — verbatim up to
         :meth:`CompactionEngine.carry_budget_chars
         <turnstone.core.compaction.CompactionEngine.carry_budget_chars>` — so the model
         can resume seamlessly.
@@ -16865,17 +16915,24 @@ class ChatSession:
         # turn is excluded: when an already-compacted history is re-compacted, the
         # last "user" turn is that label, and quoting it would hand the model a
         # content-free "The user's last message was: [Conversation summary]".
+        # Nor does it reach back past a wake, whose turn nobody typed: the message
+        # before that one was answered, and models that saw it quoted did its work
+        # a second time.
         last_user_content = None
         if auto:
             split = len(to_summarize)  # preserved == self.messages[split:]
             real_users = self._find_turn_boundaries()
-            if real_users and real_users[-1] < split:  # summarized, not preserved
+            first = real_users[-1] if real_users else 0
+            if first < split:  # summarized, not preserved
+                # What the user sends while tools run is an operator turn that keeps
+                # their words in its metadata.  A "stop" is one of those: quoting only
+                # the request it stopped would undo it.  A compaction that kept nothing leaves
+                # no typed turn, so the next one quotes all that was sent since.
+                said = [words for m in to_summarize[first:] if (words := _words_of_user(m))]
                 # Quoted into the summary's assistant turn, which the wire
                 # passes leave as written: cleaned here, as the fold cleans it
                 # in its own turn.
-                last_user_content = self._clean_incoming_text(
-                    self.messages[real_users[-1]].text or ""
-                )
+                last_user_content = self._clean_incoming_text("\nThen the user sent: ".join(said))
 
         # Build summary blocks from ALL of to_summarize (per-message), then
         # summarize via chunked/hierarchical compaction.  Sizing by the actual
@@ -18779,7 +18836,8 @@ class ChatSession:
         turn_principal_id: str | None = None,
         client_send_id: str = "",
     ) -> tuple[str, str, str]:
-        """Queue a user message for injection at the next tool-result seam.
+        """Queue a user message for injection at the next tool-result seam, or
+        where the loop goes on after a compaction.
 
         Thread-safe — called from the HTTP handler while the worker thread
         is executing.  Returns ``(cleaned_text, priority, msg_id)``.
@@ -19387,7 +19445,7 @@ class ChatSession:
           distinctly.  A batch that was approved with a comment (which
           passes *take_queued* False), and the cancel / exception /
           no-tool-call paths, drain the queue as a real user row instead
-          (Seams 2 and 3).
+          (Seams 2 and 3), but for a loop that goes on after a compaction.
         - **Tool-channel advisories** (``denial`` / ``skill_hint``) and any-channel nudges
           (``watch_triggered`` / ``background_shell_exit``) — drained on the last result.
           ``meta`` carries the producer's optional fields (e.g. ``watch_triggered``'s
@@ -19396,6 +19454,7 @@ class ChatSession:
         Empty when no advisories apply (common case).  Guard findings
         attach per-result; queued messages and metacognitive nudges drain
         on the last result only — no duplication across N tool results.
+        :meth:`_go_on_after_compaction` has no result and takes only those.
         """
         specs: list[tuple[str, str, dict[str, Any]]] = []
         is_last_in_batch = result_index == result_count
@@ -19447,7 +19506,8 @@ class ChatSession:
                     # user's RAW words + priority so the FE renders a clean
                     # "queued message" bubble (the operator reads the
                     # message, not the model-directed preamble) with priority
-                    # emphasis.  Both derive from ``(text, priority)``.
+                    # emphasis, and a compaction can quote them.  Both derive
+                    # from ``(text, priority)``.
                     # The participant's words are text from outside in a
                     # system turn, which the wire passes leave as written:
                     # cleaned here, while the card shows them as written.
@@ -27019,9 +27079,10 @@ class ChatSession:
             fn(parent_call_id, child_ids=child_ids)
 
     def _paint_agent_step(self, parent_call_id: str | None, item: dict[str, Any]) -> None:
-        """Paint a sub-agent's auto-tool step (web pending row / CLI leg) — the
-        typed successor to the old per-turn ``on_info`` leg.  No-op without a
-        parent or on a UI that doesn't render agent steps (eval / fixtures)."""
+        """Paint a sub-agent step that needs no approval (web pending row / CLI
+        leg) — the typed successor to the old per-turn ``on_info`` leg.  No-op
+        without a parent or on a UI that doesn't render agent steps (eval /
+        fixtures)."""
         if not parent_call_id:
             return
         fn = getattr(self.ui, "on_agent_step", None)
@@ -27128,7 +27189,6 @@ class ChatSession:
         agent_turns: list[Turn],
         label: str = "agent",
         tools: list[dict[str, Any]] | None = None,
-        auto_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
         agent_alias: str | None = None,
         parent_call_id: str | None = None,
@@ -27161,7 +27221,6 @@ class ChatSession:
                         agent_turns,
                         label=label,
                         tools=tools,
-                        auto_tools=auto_tools,
                         reasoning_effort=reasoning_effort,
                         agent_alias=agent_alias,
                         parent_call_id=parent_call_id,
@@ -27186,7 +27245,6 @@ class ChatSession:
         agent_turns: list[Turn],
         label: str = "agent",
         tools: list[dict[str, Any]] | None = None,
-        auto_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
         agent_alias: str | None = None,
         parent_call_id: str | None = None,
@@ -27206,8 +27264,6 @@ class ChatSession:
             label: Display prefix for progress lines (e.g. "task").
             tools: Tool definitions to send to the API. Defaults to the
                 session's task tool set.
-            auto_tools: Set of tool names the agent may execute. Defaults to
-                TASK_AUTO_TOOLS.
             reasoning_effort: Override reasoning effort for this agent.
             agent_alias: Per-call model alias override (the LLM passed
                 ``model="<alias>"`` to task_agent).  Wins over
@@ -27233,8 +27289,6 @@ class ChatSession:
         ).strip()
         if tools is None:
             tools = self._task_tools
-        if auto_tools is None:
-            auto_tools = TASK_AUTO_TOOLS
         max_tool_turns = self.agent_max_turns
         # ``execution_journal`` is bounded cancellation/recall truth.
         # ``context_turns`` is the bounded trajectory sent back to the model and
@@ -27892,8 +27946,10 @@ class ChatSession:
                     output = prepared["error"]
                     is_tool_error = True
                     child_effect_status = EffectStatus.NONE
-                # Auto-execute tools in the auto_tools set.
-                elif tool_name in auto_tools and not prepared.get("allow_private_origin"):
+                # The call's preparer says whether it needs approval, as in the main loop.  One
+                # that doesn't skips the gate, which would only paint it: the CLI's holds a lock
+                # while it asks, so a read would wait for a sibling agent's question.
+                elif "execute" in prepared and not prepared.get("needs_approval"):
                     # Paint the step pending under the task card before it
                     # runs (web) / print the leg (CLI) — the typed successor
                     # to the old on_info turn-leg.  Approval-gated tools
@@ -27901,7 +27957,7 @@ class ChatSession:
                     self._paint_agent_step(parent_call_id, prepared)
                     _, output = _execute_agent_tool(prepared, tool_name)
                     is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
-                # Other tools and private-network grants use the approval gate.
+                # Every other call goes through the main session's gate.
                 elif "execute" in prepared:
                     # Run the SAME intent-validation pipeline the main
                     # loop runs (issue: sub-agent calls previously hit
@@ -28283,7 +28339,6 @@ class ChatSession:
                 agent_turns,
                 label="task",
                 tools=task_tools,
-                auto_tools=TASK_AUTO_TOOLS,
                 agent_alias=item.get("model_override"),
                 parent_call_id=call_id,
                 principal_id=item.get("_principal_id"),

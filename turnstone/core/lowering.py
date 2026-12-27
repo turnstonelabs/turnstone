@@ -392,7 +392,10 @@ def add_times(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     A tool result closes with its line, after everything the tool wrote.  The first user turn, and
     any that comes after a break, is followed by an operator turn with the time.  A wake counts: it
-    is a user turn without text.  :mod:`turnstone.core.turn_clock` has the wording and the reasons.
+    is a user turn without text.  The note that the loop goes on from after a compaction
+    (``compaction_resume``) is stored with a time too, and is sent as a wake is, behind a user turn
+    without text.
+    :mod:`turnstone.core.turn_clock` has the wording and the reasons.
 
     What a turn renders depends only on the turns before it, so nothing already sent changes as the
     conversation grows.  A turn stored without a time renders as it is.
@@ -404,7 +407,8 @@ def add_times(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     last_given = ""
     for msg in messages:
         role = msg.get("role")
-        turn_time = TurnTime.from_meta(msg.get("_time")) if role in ("user", "tool") else None
+        timed = role in ("user", "tool", "system")
+        turn_time = TurnTime.from_meta(msg.get("_time")) if timed else None
         if turn_time is None:
             out.append(msg)
             continue
@@ -412,6 +416,8 @@ def add_times(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if role == "tool":
             out.append(_append_text_block(untimed, result_line(turn_time)))
         else:
+            if msg.get("_source") == "compaction_resume" and role == "system":
+                out.append({"role": "user", "content": ""})
             out.append(untimed)
             if not after_break(turn_time.at, last_given):
                 continue
