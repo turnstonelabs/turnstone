@@ -1220,7 +1220,13 @@ def resolve_doctor_brain(
         skipped = registry.skipped_aliases
         # The default a node uses: the setting, else the loader's pick, which
         # names the configured model even when it isn't loaded (#1359).
-        client, model_name, cfg, _ = registry.resolve(registry.effective_default(cs))
+        from turnstone.core.model_turn import resolve_model_binding, resolve_output_budget
+
+        binding = resolve_model_binding(registry, registry.effective_default(cs), config_store=cs)
+        client, model_name, cfg = binding.lane.client, binding.lane.model, binding.config
+        if cfg is None:
+            raise ValueError("the default model has no definition")
+        reply_limit = resolve_output_budget(binding, cs)
     except Exception as exc:  # noqa: BLE001 - any failure means "no usable model"
         from turnstone.core.model_registry import UnknownModelAliasError, describe_skipped
 
@@ -1246,7 +1252,7 @@ def resolve_doctor_brain(
             "falling back to interactive selection",
         )
 
-    brain = _DoctorLLM(fam, client, model_name)
+    brain = _DoctorLLM(fam, client, model_name, reply_limit if fam == "anthropic" else None)
     # Redact any embedded credentials in base_url — this string is printed and
     # also fed to the model as context.
     safe_base = _redact_url_credentials(cfg.base_url) or "default endpoint"
@@ -1875,16 +1881,31 @@ commands.
 
 
 class _DoctorLLM:
-    """Provider-agnostic wrapper for non-streaming tool-calling completions.
+    """Provider-agnostic wrapper for tool-calling completions, each returned whole.
 
     ``provider`` is the wire *family* — ``"anthropic"`` or ``"openai"`` (see
     :func:`family_of`); anything not ``"anthropic"`` uses the OpenAI path.
     """
 
-    def __init__(self, provider: str, client: Any, model: str) -> None:
+    def __init__(
+        self, provider: str, client: Any, model: str, max_tokens: int | None = None
+    ) -> None:
         self.provider = provider
         self.client = client
         self.model = model
+        if max_tokens is None and provider == "anthropic":
+            # No alias (interactive selection), and this API requires the field: the rule of
+            # every framework call, which without an alias or stored settings gives the default
+            # of ``model.max_tokens``, never above the model's maximum output.
+            from turnstone.core.model_turn import lane_output_budget, resolve_lane
+            from turnstone.core.providers import create_provider
+
+            max_tokens = lane_output_budget(
+                resolve_lane(create_provider("anthropic"), client, model)
+            )
+        # The model's own reply limit, not a figure of the doctor's, which would cut a thinking
+        # model off.  Only the Anthropic API takes it: the other path sends no limit.
+        self.max_tokens = max_tokens
 
     def complete(
         self,
@@ -2017,13 +2038,19 @@ class _DoctorLLM:
             for t in tools
         ]
 
-        resp = self.client.messages.create(
+        # Streamed: the client refuses a request that doesn't stream when its reply limit allows
+        # a reply that could take longer than ten minutes.
+        with self.client.messages.stream(
             model=self.model,
-            max_tokens=4096,
+            max_tokens=self.max_tokens,
             system=system_text,
             messages=api_messages,
             tools=api_tools if api_tools else [],
-        )
+        ) as stream:
+            resp = stream.get_final_message()
+        if resp.stop_reason is None:
+            # A stream that ends early and cleanly gives what it had so far: no whole reply.
+            raise RuntimeError("the reply ended before it was complete")
 
         content_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
@@ -2212,29 +2239,42 @@ def _select_provider() -> tuple[str, Any, str]:
     return _setup_local()
 
 
+_CHECK_SECONDS = 10.0
+
+
 def _validate_connection(llm: _DoctorLLM) -> tuple[bool, str]:
     """Validate the LLM connection with a minimal, time-bounded request.
 
     Doctor runs precisely when the backend may be sick, so the probe goes through
     a bounded client (10s, no retries) — without it the SDK's ~600s default could
-    wedge startup / ``--report`` against a reachable-but-hung endpoint.
+    wedge startup / ``--report`` against a reachable-but-hung endpoint.  The ten
+    seconds are also a deadline for the whole check: a streamed reply restarts
+    the client's read timeout with every event.
     """
+    import time
+
+    from turnstone.core.providers._http_client import http_request_deadline
+
     client = llm.client
     with_options = getattr(client, "with_options", None)
     if callable(with_options):
-        client = with_options(timeout=10.0, max_retries=0)
-    probe = _DoctorLLM(llm.provider, client, llm.model)
+        client = with_options(timeout=_CHECK_SECONDS, max_retries=0)
+    # With the model's own reply limit: a server that refuses the limit fails the check, and not
+    # every call after it.
+    probe = _DoctorLLM(llm.provider, client, llm.model, llm.max_tokens)
     try:
-        probe.complete(
-            [
-                {"role": "system", "content": "Reply with exactly: ok"},
-                {"role": "user", "content": "ping"},
-            ],
-            [],
-        )
+        with http_request_deadline(time.monotonic() + _CHECK_SECONDS):
+            probe.complete(
+                [
+                    {"role": "system", "content": "Reply with exactly: ok"},
+                    {"role": "user", "content": "ping"},
+                ],
+                [],
+            )
         return True, ""
     except Exception as exc:  # noqa: BLE001 - any failure means unreachable
-        return False, str(exc)
+        # A reply that is no event stream fails without words of its own.
+        return False, str(exc) or type(exc).__name__
 
 
 # ---------------------------------------------------------------------------

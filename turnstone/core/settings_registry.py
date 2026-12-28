@@ -286,7 +286,8 @@ def _build_registry() -> dict[str, SettingDef]:
             "marks it as a private-network request. A host name is looked up only "
             "after its request is approved, so the first request to a private host "
             "name is refused and the model is asked to repeat it; the repeat is the "
-            "one marked. Task agents use the same approval gate for marked requests. "
+            "one marked. Task agents' requests go through the same approval. If the tool "
+            "is approved beforehand, marked requests run without a prompt too. "
             "Each fetch hop connects only to its screened addresses, keeping the "
             "hostname for HTTP routing and TLS verification. Proxy-routed requests "
             "are refused; hosts excluded by NO_PROXY can connect directly. "
@@ -748,8 +749,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "judge",
             min_value=0.1,
             max_value=1.0,
-            help="How much of the conversation history to show the judge. Lower values are cheaper "
-            "and faster but give the judge less context to evaluate intent.",
+            help="How much of its context window the judge gets for what the user said and the "
+            "current turn. Lower values are cheaper and faster, but when the user's messages no "
+            "longer fit, the judge can't approve a call.",
         ),
         SettingDef(
             "judge.timeout",

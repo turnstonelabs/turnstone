@@ -73,7 +73,7 @@ The internal format is **OpenAI-shaped**, even when the source was Anthropic or 
   databases by ID prefix or by a one-time HRW result: a later membership change
   can route the same full ID to another node.
 - For single-node imports, HRW placement is degenerate; any valid `ws_id` works.
-- **Do not reuse the source platform's IDs as `ws_id`** unless they happen to be 32-char hex. Generate fresh; if you need the old ID for traceability, store it in `workstream_config` under a key like `import.source_id`.
+- **Do not reuse the source platform's IDs as `ws_id`** unless they happen to be 32-char hex. Generate fresh; if you need the old ID for traceability, store it in `workstream_config` under a key like `import.source_id`. Keep to `import.*` keys there. A setting stored on its own, such as `instructions`, counts as saved settings, and the workstream then never saves the model and sampling settings it is first opened with. If you store one, store the model's too: `model`, `model_alias`, `temperature`, `reasoning_effort` and `max_tokens`.
 
 ## Recommended Import Path
 

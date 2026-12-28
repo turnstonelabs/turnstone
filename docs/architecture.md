@@ -39,6 +39,7 @@ turnstone/
     session_manager.py Workstream lifecycle, deferred create, state publication
     session_ui_base.py Shared SSE state, concurrent approval cycles, verdict bookkeeping
     trajectory.py     Canonical provider-neutral Turn trajectory and effect metadata
+    child_report.py   What a child workstream answered or did, read from its stored rows
     model_turn.py     ModelLane binding + the single lower/sample/re-ingest boundary
     model_backend_auth.py Per-call static/dynamic model-backend credential policy
     model_oauth.py    Model token mints, alias cache keys, memoization, and refusal causes
@@ -294,8 +295,9 @@ The engine emits state changes via `_emit_state()` which calls
   (or "error"  --->  exception or KeyboardInterrupt)
 
   cancel() may be called from any state. Cooperative Stop sets the current
-  generation's event, closes registered model streams, wakes retry backoff,
-  aborts child model scopes, and denies that operation's approval cycles.
+  generation's event, closes registered model streams, wakes retry backoff and
+  a blocked wait_for_workstream, aborts child model scopes, and denies that
+  operation's approval cycles.
 
   Force Stop also releases the wedged worker slot so a successor can claim a
   new generation. The abandoned daemon thread may still unwind. Generation and
@@ -877,7 +879,6 @@ turnstone metadata keys:
 | `interactive` | `bool` | Explicitly include a shared tool on the interactive surface |
 | `coordinator` | `bool` | Include the tool on the coordinator surface; without `interactive`, exclude it from interactive sessions |
 | `task_agent` | `bool` | Include this tool when running as a task sub-agent |
-| `auto_approve` | `bool` | Supply the tool-level automatic-approval default; prepare-time policy may refine it per action |
 | `primary_key` | `str` | Fallback argument name for bare-string JSON recovery |
 | `kind_variants` | `object` | Override descriptions or parameter schemas for a workstream kind |
 | `cwd_note` / `workspace_note` | `str` | Append a session-specific path note without mutating the shared schema constants |
@@ -899,7 +900,6 @@ Example (`read_file.json`):
     "required": ["path"]
   },
   "task_agent": true,
-  "auto_approve": true,
   "primary_key": "path"
 }
 ```
@@ -911,7 +911,6 @@ from each schema and builds:
 - `INTERACTIVE_TOOLS` / `COORDINATOR_TOOLS` -- kind-filtered schemas with
   applicable variants already overlaid
 - `TASK_AGENT_TOOLS` -- subset with `task_agent: true`
-- `TASK_AUTO_TOOLS` -- set of tool names with `auto_approve: true`
 - `PRIMARY_KEY_MAP` -- `{name: primary_key}` for JSON fallback recovery
 - `merge_mcp_tools(builtin, mcp_tools)` -- merges built-in + MCP tools at session init
 
@@ -933,8 +932,9 @@ Kind variants narrow descriptions and enums before a session sees them. MCP
 tools are then appended to the applicable session/task-agent base, and dynamic
 tool search may expose only the relevant subset to the model. Approval is
 decided from the prepared action, not merely its verb: for example, `skills`
-has read, activation, and write actions with different policy gates. The JSON
-schemas in `turnstone/tools/` are the authoritative catalog.
+has read, activation, and write actions with different policy gates. A task
+agent's calls are decided the same way. The JSON schemas in `turnstone/tools/`
+are the authoritative catalog.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
 chat-template channels on some local models.
@@ -1233,7 +1233,8 @@ Responses API. These lanes keep using the existing folded operator reminders.
 **AnthropicProvider** (`_anthropic.py`): translates the lowered provider-neutral wire dicts into
 Anthropic content blocks. Leading `system`/`developer` messages go to the `system` parameter; on
 rows with `supports_mid_conversation_system`, later operator turns stay inline as `system` messages
-placed where the API accepts them, while other rows have already had them folded. Consecutive
+placed where the API accepts them (what the user sent while tools ran becomes a user turn if their
+next message follows it), while other rows have already had them folded. Consecutive
 `tool` results are grouped into user-role content blocks (`image_url` parts become Anthropic
 `image` sources), and function-calling tool schemas become `input_schema`. The capability row
 picks manual or adaptive thinking; on rows with `supports_effort`, the requested effort is sent as
@@ -1610,7 +1611,9 @@ matches gets the default row, which thinks adaptively: a model that
 takes a thinking budget needs a name its own row matches, such as
 its Anthropic id, or `thinking_mode` set to `manual` in the
 definition's capabilities, plus `supports_effort` set to `false`
-unless the model accepts `output_config` effort.
+unless the model accepts `output_config` effort. When the models
+load, the registry logs one warning per name that has no row of its
+own, including a newer release that runs on an older model's row.
 
 Verified quirks of vLLM's Anthropic endpoint:
 
@@ -1812,7 +1815,8 @@ is not forced into one shape where doing so would discard semantics:
 | tool results, including `bash`, `bash_output`, and `diff_file` | shared exact-cap head + tail; 20% of the batch's remaining input allowance in automatic mode | preserves setup and terminal disposition without letting one result crowd out its siblings or the model's turn; a result also rides the event stream as one bounded server-sent event |
 | task-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; a task agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
-| compaction blocks | shared exact-cap 2/3 head + 1/3 tail | preserves more opening context while retaining the conclusion |
+| judge conversation | shared exact-cap head + tail: the user's messages share their room, one tool result or notice has a fixed share of the judge's budget, a call of the assistant's is cut only without room | the judge rules on what the user said, so a cut there holds its approval, while a large result must not push out the turn |
+| compaction blocks | shared exact-cap 2/3 head + 1/3 tail; an earlier compaction's summary is read whole, with what was added to it, up to half of what one request of the summarizer holds | preserves more opening context while retaining the conclusion; an earlier summary is all there is left of what came before it |
 | `search`, `inspect_workstream` | bespoke degradation ladder sized to the fold's cap, then the fold's cut as a backstop | generic head/tail would silently drop middle files or middle messages the formatter deliberately kept |
 | `wait_for_workstream` | the executor returns the result whole and admission fits it to the cap the fold applies, after any mid-turn compaction, the batch's earlier results and the structural floor: as many children's messages as fit stay whole, status texts first and then the smallest, and the rest share what is left, each cut from the end and marked `truncated` with `message_chars`; fitted again after redaction lengthens it, with the fold's cut the backstop for a result too wide even with every message cut to nothing | a head/tail cut of the JSON would drop children's entries (their ids and states) along with their text, an estimate made when the wait returns can't see the compaction or the siblings that move the cap, and keeping the smallest whole cuts the fewest messages, so the fewest need a follow-up read |
 | `web_search` snippets and `web_fetch` text | shared exact-cap head within surface-specific result/document budgets | search snippets and top-heavy pages are ordered prefixes; the web document share still scales with the pinned lane |
@@ -1862,7 +1866,22 @@ from `turnstone.core.trajectory`. It is flat and role-discriminated: portable
 text and content-addressed `AttachmentRef` values form `content`; assistant
 turns may carry byte-exact `ToolCall` arguments; tool turns link back by call
 ID; and provenance, SSE cursors, effect records, and display-only facts live in
-wire-invisible `TurnMeta`.
+wire-invisible `TurnMeta`. Lowering tells the model two of its facts in words:
+who sent a message in a shared workstream, and the time.
+
+**Time.** The clock is read once, when a user message or a tool result enters
+the conversation, and the time is stored with that turn. A message sent while
+tools run goes in with their results as an operator turn, which stores none; the
+operator turn that the loop goes on from after a compaction stores one, and the
+notices that woke the agent store the time of the wake.
+Lowering (`add_times`) renders it: a tool result closes with when it was
+received and how long the call ran, and the first message, or one that comes ten
+minutes or more after the last time the model was given, is followed by an
+operator turn with the current time. A turn's rendering depends only on the
+turns before it, so nothing already sent changes. The system prompt holds the
+time the workstream started and the names of the server's time zone, never the
+current time, which would change the cached prefix.
+`turnstone/core/turn_clock.py` has the wording.
 
 `ProviderNative` is the one opaque lane for reasoning and server-side tool
 blocks that cannot be normalized safely. It replays only to its producing
@@ -1952,7 +1971,7 @@ conversations
   event_id      BIGINT               -- per-workstream SSE resume cursor
   is_error      BOOLEAN
   attachments   TEXT                 -- ordered content-addressed refs
-  meta          TEXT                 -- source/effect/preview/model provenance
+  meta          TEXT                 -- source/effect/preview/time/early finish/model provenance
   commit_key    TEXT                 -- nullable idempotent live-row identity
 
   UNIQUE (ws_id, commit_key) WHERE commit_key IS NOT NULL
@@ -2089,7 +2108,10 @@ calls `load_message_turns(checkpointed=True)` and adopts canonical Turns:
 snapshot — see `docs/personas.md`) are persisted to the
 `workstream_config` table on creation and whenever changed via slash
 commands. `rehydrate()` restores these values, with or without stored turns, so
-reopened workstreams behave identically to the original.
+reopened workstreams behave identically to the original. The time the workstream
+started (`started_at`) is saved with them, and a fork keeps its source's. An
+import has none, nor has one saved before starts were recorded, and its prompt
+leaves it out.
 
 **A model that isn't loaded holds the session (#1359):** a reopened workstream
 whose saved model isn't loaded is built on the default as a stand-in, and its
@@ -2706,18 +2728,30 @@ described above.
 Each compaction pins one `ModelLane` for the complete operation. Blocks are
 packed to an estimated window budget; a real provider overflow recursively
 subdivides the batch and merges partial summaries rather than silently dropping
-the newest messages. The summary preserves:
+the newest messages. A block takes at most half of a request, so that each merge
+has fewer summaries than the one before. A longer one, in practice an earlier or
+a partial summary, keeps its head and tail. When one of several requests comes
+back empty, the compaction ends without a summary and the history stays. The
+summary preserves:
 
 - Decisions made (architecture, libraries, approaches)
 - Files read, created, or modified
 - Exact identifiers, paths, and code snippets
 - Important tool results
+- When things happened whose age can matter later
 - Open tasks
 - User preferences
 
+The compaction replaces the turns that hold the times. So the summarizer reads
+each message as a block that opens with who it came from and, where a time is
+stored, when it came. The block's further lines are indented under that one. A
+notice that woke the agent has the time of the wake.
+
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the last real user request and a bounded verbatim
-wind-down. Coordinator compaction appends exact task/child handle mappings from
+compaction can also carry the user's last words (their last message with the
+time it came, and what they sent while tools ran after it) and a bounded
+verbatim wind-down. A second compaction quotes only what they sent since the
+first. Coordinator compaction appends exact task/child handle mappings from
 storage instead of asking the summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:
@@ -2736,6 +2770,18 @@ after that boundary; `/history`, export, search, and audit retain the full
 transcript and omit or explicitly project checkpoint markers as appropriate.
 A malformed checkpoint falls back to full reconstruction rather than risking
 message loss.
+
+In three places the loop goes on by itself after a compaction that preserved
+nothing: the model had stopped to let it run, a batch of tool results filled the
+context, or the request overflowed. The next request would then end on the
+summary, an assistant turn, which newer Claude models refuse, and hold no
+current time. So a stored operator turn (`source="compaction_resume"`) with the
+time follows. It says what happened and orders nothing: an order to carry on
+would still be in force when the user has stopped the work. A message that waits
+in the queue goes behind it like one sent while tools ran. The note is not a
+user turn: the intent judge, retry, rewind, titles and the next summary never
+take it for the user's words. History search leaves it out, as it does the
+notice before a compaction and the marker.
 
 Cancellation or generation supersession before the final commit leaves both
 the live trajectory and checkpoint untouched. Typed `compaction` lifecycle

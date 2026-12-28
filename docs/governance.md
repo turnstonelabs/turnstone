@@ -60,8 +60,10 @@ Admin-defined rules that control tool execution:
 - **Priority**: Higher priority evaluated first, first match wins
 - **Enforcement**: `evaluate_loaded_tool_policies()` called in the approval gate
   (`approve_tools()`, shared by node and coordinator sessions, and the CLI's) before
-  any automatic approval. When the policies cannot be read, every call in the batch
-  that needs approval is refused and the model is told to try again.
+  any automatic approval, for the conversation's calls and its task agents' alike. When
+  the policies cannot be read, every call in the batch that needs approval is refused
+  and the model is told to try again. A web search that the model's provider runs itself
+  is not a tool call, so no policy reaches it.
 - **MCP granular policies**: MCP resources and prompts are evaluated using their
   `approval_label` for fine-grained control:
   - Resource reads: `mcp_resource__{uri}` (e.g., `mcp_resource__file:///docs/*` to allow,

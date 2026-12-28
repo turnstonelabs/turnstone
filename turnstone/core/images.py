@@ -197,7 +197,7 @@ def _tiff_orientation(data: bytes) -> int | None:
     ):
         value_format = _INLINE_VALUE_FORMATS.get(kind)
         if tag == _EXIF_ORIENTATION_TAG and n == 1 and value_format is not None:
-            # A repeated tag's last entry wins, as in Pillow.
+            # A repeated tag's last entry wins; Pillow keeps the first since 13.0.
             (found,) = struct.unpack_from(order + value_format, value)
     return found
 

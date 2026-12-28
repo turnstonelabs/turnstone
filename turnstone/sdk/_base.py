@@ -14,7 +14,7 @@ from turnstone.core.sse_limits import MAX_SSE_EVENT_SIZE
 from turnstone.sdk._types import TurnstoneAPIError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, Callable
 
 T = TypeVar("T")
 
@@ -238,8 +238,12 @@ class _BaseClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
-        """Open an SSE stream and yield parsed JSON dicts."""
+        check_status: bool = False,
+    ) -> AsyncGenerator[dict[str, Any]]:
+        """Open an SSE stream and yield parsed JSON dicts.
+
+        With *check_status*, a refused stream raises :class:`TurnstoneAPIError`.
+        """
         sse_kwargs: dict[str, Any] = {}
         if params:
             sse_kwargs["params"] = params
@@ -248,6 +252,10 @@ class _BaseClient:
         async with self._client.sse(
             path, max_event_size=MAX_SSE_EVENT_SIZE, **sse_kwargs
         ) as source:
+            if check_status and not source.response.is_success:
+                await source.response.aread()
+                msg, code = _error_fields(source.response)
+                raise TurnstoneAPIError(source.response.status_code, msg, code)
             async for sse in source:
                 if sse.data:
                     with contextlib.suppress(ValueError, RecursionError):

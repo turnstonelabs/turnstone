@@ -467,8 +467,9 @@ class StorageBackend(Protocol):
 
         ``meta`` is pre-serialized role-specific conversation metadata
         (operator context, tool disposition/preview plus the tool turn's acting
-        principal, shared-workstream sender, or accepted-assistant model
-        provenance); opaque to storage and NULL when a row has no metadata.
+        principal, shared-workstream sender, the time of a user or tool turn, or
+        accepted-assistant model provenance); opaque to storage and NULL when a
+        row has no metadata.
 
         ``commit_key`` is a caller-generated, non-empty idempotency identity scoped to
         ``ws_id``.  The first save inserts the row; subsequent saves with the
@@ -565,6 +566,7 @@ class StorageBackend(Protocol):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
         """Load messages for a workstream and reconstruct OpenAI message format.
 
@@ -588,6 +590,8 @@ class StorageBackend(Protocol):
         Attachments are resolved to inline content parts (the materialized
         bytes a display/export consumer needs); :meth:`load_message_turns` is
         the unresolved, by-reference counterpart for resume.
+        ``attachments=False`` leaves them in the store, for a caller that
+        reads only the text and the calls of a record that can be long.
 
         ``include_compaction`` (default False) surfaces persisted compaction
         checkpoint markers as in-place ``role="system"`` display rows

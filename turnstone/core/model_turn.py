@@ -109,6 +109,7 @@ from turnstone.core.providers._protocol import (
 from turnstone.core.providers._protocol import (
     serialized_tool_chars as serialized_tool_chars,
 )
+from turnstone.core.settings_registry import SETTINGS
 from turnstone.core.storage._utils import (
     _CLIENT_TOOL_CALL_BLOCK_TYPES,
     strip_orphan_client_tool_blocks,
@@ -412,6 +413,43 @@ def resolve_max_tokens_setting(cfg: Any | None, config_store: Any | None) -> int
     if max_tokens is None and config_store is not None:
         max_tokens = _store_get_or_none(config_store, "model.max_tokens")
     return max_tokens
+
+
+def resolve_output_budget(binding: ResolvedModelBinding, config_store: Any | None) -> int:
+    """The output cap of a model call that the framework makes: the model's own setting.
+
+    The cap counts a model's reasoning as well as its answer, so no fixed figure suits every
+    model: it cuts a thinking model off mid-thought and is arbitrary for one that does not think.
+    It follows the model's own setting instead (:func:`resolve_max_tokens_setting`): the alias's
+    ``max_tokens``, else the ``model.max_tokens`` setting, else, in a process without a settings
+    store, that setting's registered default.  The terminal client is such a process: its
+    ``--max-tokens`` reaches these calls as the ``max_tokens`` of the alias that it makes up
+    for its model.  The model's advertised maximum output bounds the result.  The operator
+    bounds the thinking itself with the effort setting on the alias.
+
+    The result is not fitted to the context window.  The output guard's judge fits it itself;
+    the other callers send it as it is, and an alias whose server refuses that needs a
+    ``max_tokens``.
+    """
+    return lane_output_budget(
+        binding.lane, resolve_max_tokens_setting(binding.config, config_store)
+    )
+
+
+def lane_output_budget(lane: ModelLane, setting: Any = None) -> int:
+    """The rule of :func:`resolve_output_budget` for one lane and one setting.
+
+    A lane without alias or settings store passes what its process has in place of
+    ``model.max_tokens``, such as a command's ``--max-tokens``, or nothing.
+    """
+    ceiling = require_lane_capabilities(lane).max_output_tokens
+    limit: int = setting if _counts(setting) else SETTINGS["model.max_tokens"].default
+    # An alias's capabilities are free-form: a maximum that is no positive number bounds nothing.
+    return min(limit, ceiling) if _counts(ceiling) else limit
+
+
+def _counts(value: Any) -> bool:
+    return isinstance(value, int) and value > 0
 
 
 def resolve_replay_reasoning_to_model(
@@ -1566,7 +1604,7 @@ def model_turn(
     *prepare_wire* is the caller's OWN deterministic lowering, called with
     the serving lane so per-lane capability posture is available, composed
     after the seam passes and before the Phase-5 attach: the main loop's
-    system-message prepend, sender labels, capability-sensitive
+    system-message prepend, times, sender labels, capability-sensitive
     system-turn fold, empty-user drop, and orphan repair live here, each a
     ``lowering.py``-composed pass.  It must be pure lowering — no learned
     selection, no provider calls, no side effects (the session's debug

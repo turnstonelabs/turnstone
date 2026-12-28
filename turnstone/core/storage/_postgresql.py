@@ -122,6 +122,9 @@ from turnstone.core.storage._utils import (
     HEURISTIC_RULE_MUTABLE as _HEURISTIC_RULE_MUTABLE,
 )
 from turnstone.core.storage._utils import (
+    HISTORY_COMPACTION_NOTE_EXCLUSION_SQL as _HISTORY_NOTE_EXCL_SQL,
+)
+from turnstone.core.storage._utils import (
     HISTORY_CONTEXT_EXCLUSION_SQL as _HISTORY_EXCL_SQL,
 )
 from turnstone.core.storage._utils import (
@@ -590,9 +593,10 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 raise
 
     def list_message_senders(self, ws_id: str) -> list[str]:
-        # DISTINCT on the raw meta blob: a user row's meta carries only
-        # {"sender": ...}, so distinct blobs ≈ distinct senders and the JSON
-        # parse (shared, backend-neutral) runs on a handful of rows.
+        # DISTINCT on the raw meta blob folds rows stored before user rows
+        # carried a time.  Later rows are all distinct, so the JSON parse
+        # (shared, backend-neutral) reads one small blob per message; a session
+        # asks once per load.
         with self._conn() as conn:
             rows = conn.execute(
                 sa.select(conversations.c.meta)
@@ -680,7 +684,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             raise RuntimeError("legacy conversation append crossed workstream deletion")
 
     def _conversation_rows(
-        self, ws_id: str, limit: int | None
+        self, ws_id: str, limit: int | None, *, attachments: bool = True
     ) -> tuple[list[tuple[Any, ...]], dict[int, list[dict[str, Any]]] | None]:
         """Fetch a ws's conversation rows + resolved attachment map (shared by
         :meth:`load_messages` and :meth:`load_message_turns`). The trailing
@@ -716,11 +720,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                     .where(conversations.c.ws_id == ws_id)
                     .order_by(conversations.c.id)
                 ).fetchall()
-        attachments = self._resolve_row_attachments(rows)
+        resolved = self._resolve_row_attachments(rows) if attachments else None
         # Preserve the raw ref-list for canonical Turn/fork durability; see
         # the SQLite twin for the source-delete race this closes.
         msg_rows = [tuple(r) for r in rows]
-        return msg_rows, (attachments or None)
+        return msg_rows, (resolved or None)
 
     def load_messages(
         self,
@@ -729,10 +733,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
-        msg_rows, attachments = self._conversation_rows(ws_id, limit)
+        msg_rows, resolved = self._conversation_rows(ws_id, limit, attachments=attachments)
         return _reconstruct_messages(
-            msg_rows, ws_id, attachments, repair=repair, include_compaction=include_compaction
+            msg_rows, ws_id, resolved, repair=repair, include_compaction=include_compaction
         )
 
     def load_message_turns(self, ws_id: str, *, checkpointed: bool = True) -> list[Turn]:
@@ -2009,7 +2014,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         # SQL, not post-filtered in Python, so limit/offset pagination stays
         # honest — a page never silently shrinks because hidden rows were
         # fetched then dropped.
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_CREATING_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
         scope_params: dict[str, Any] = {"scope_user": user_id} if user_id is not None else {}
@@ -2080,7 +2085,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
 
     def search_history_recent(self, limit: int = 20, *, user_id: str | None = None) -> list[Any]:
         capped = min(limit, 100)
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_CREATING_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
         scope_params = {"scope_user": user_id} if user_id is not None else {}

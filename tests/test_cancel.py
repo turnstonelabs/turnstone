@@ -21,6 +21,7 @@ from tests._session_helpers import (
     replace_session_lane,
     scripted_chat_client,
     tool_offer,
+    untimed_meta,
 )
 from turnstone.cli import WorkstreamTerminalUI
 from turnstone.console.coordinator_ui import ConsoleCoordinatorUI
@@ -1328,7 +1329,6 @@ class TestTaskAgentStreamAbort:
                     session._run_agent(
                         [Turn.user("test")],
                         tools=[{"type": "function", "function": {"name": "read_file"}}],
-                        auto_tools=set(),
                         label="test",
                     )
                 )
@@ -2225,7 +2225,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("go")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools={"read_file"},
             )
 
         assert provider.create_streaming.call_count == 1
@@ -2258,7 +2257,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("fetch the page")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
             )
 
         approve.assert_called_once()
@@ -2304,7 +2302,7 @@ class TestTaskAgentStreamAbort:
                 return_value={
                     "call_id": "web-1",
                     "func_name": "web_fetch",
-                    "needs_approval": False,
+                    "needs_approval": True,
                     "execute": session._exec_web_fetch,
                     "url": "https://example.com",
                     "question": "what?",
@@ -2319,7 +2317,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("go")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
             )
 
         response.raise_for_status.assert_called_once()
@@ -2358,7 +2355,7 @@ class TestTaskAgentStreamAbort:
                 return_value={
                     "call_id": "web-1",
                     "func_name": "web_fetch",
-                    "needs_approval": False,
+                    "needs_approval": True,
                     "execute": session._exec_web_fetch,
                     "url": "https://x",
                     "question": "summarize",
@@ -2373,7 +2370,6 @@ class TestTaskAgentStreamAbort:
                 [Turn.user("go")],
                 label="task",
                 tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
             )
 
         assert len(seen_refs) == 1
@@ -3829,7 +3825,7 @@ class TestMainToolCancellationDisposition:
         assert all(turn.effect_status is EffectStatus.NONE for turn in tool_turns)
         assert save.call_count == len(call_ids)
         assert all(
-            json.loads(call.kwargs["meta"]) == {"effect_status": "none"}
+            untimed_meta(call.kwargs["meta"]) == {"effect_status": "none"}
             and call.kwargs["is_error"] is True
             for call in save.call_args_list
         )
@@ -3944,12 +3940,9 @@ class TestMainToolCancellationDisposition:
         assert output not in save.call_args.args[2]
         assert "UNKNOWN" not in save.call_args.args[2]
         assert save.call_args.kwargs["is_error"] is is_error
-        if effect_status is None:
-            assert save.call_args.kwargs["meta"] is None
-        else:
-            assert json.loads(save.call_args.kwargs["meta"]) == {
-                "effect_status": effect_status.value,
-            }
+        assert untimed_meta(save.call_args.kwargs["meta"]) == (
+            {} if effect_status is None else {"effect_status": effect_status.value}
+        )
 
     def test_parallel_stop_marks_only_never_started_sibling_none(self, tmp_db) -> None:
         session = _make_session()
@@ -5109,7 +5102,7 @@ class TestSynthesizeCancelledResults:
         assert tool_turns[0].effect_status is EffectStatus.PARTIAL
 
         save.assert_called_once()
-        assert json.loads(save.call_args.kwargs["meta"]) == {"effect_status": "partial"}
+        assert untimed_meta(save.call_args.kwargs["meta"]) == {"effect_status": "partial"}
         assert call_id not in session._cancelled_tool_results
         assert call_id not in session._tool_status
         assert call_id not in session._tool_error_flags

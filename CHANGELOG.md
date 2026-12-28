@@ -6,9 +6,302 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/) for
 version numbers (`X.Y.Z`, with `X.Y.ZaN` / `bN` / `rcN` for pre-releases).
 
-All development now integrates on `main`. Supported release lines are maintained
-on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
-The separate `dev` branch is retired. See [the release process](docs/releasing.md).
+All development now integrates on `main`. The `stable/X.Y` branches are historical
+artifacts of past releases and don't receive changes unless that work is funded;
+`stable/1.8` preserves the former stable branch. The separate `dev` branch is
+retired. See [the release process](docs/releasing.md).
+
+## [2026-12-26]
+
+### Security
+
+- **The approval judge knows what the user asked for and ruled out, and takes
+  only the user's word for it.** It read the conversation from the last user
+  message on. After an approval with a comment ("Yes, go ahead."), a notice that
+  woke the agent or a very large tool result, it didn't see the request, nor a
+  condition such as "don't push until I say so". A task agent's judge never did.
+  And a line "USER:" in a tool result, a notice or the agent's own reply read like
+  the user. That matters most with Smart Approvals (off by default), where a
+  confident judge approves a call by itself. The judge now gets a list of what the
+  user said since the last compaction: messages, comments on approvals and reasons
+  for not approving a call. Everything else stands apart from it in a fence. The
+  judge can't approve a call when it hasn't read all that the user said, in a
+  shared workstream, or when a message was queued or taken back since it
+  started. Two limits remain, as before: after a compaction the judge has only
+  the summary for what the user said earlier, and it doesn't read attachments,
+  which include a paste of 2,000 characters or more in the web client.
+
+### Changed
+
+- **After a compaction, an agent still knows when things happened (#1681).** The
+  summarizer read the conversation without times, so a summary said that a token
+  was valid for an hour, but not since when. It now sees when each message and
+  tool result came, and the summary has a section for the things whose age can
+  matter later: a token or lease with a lifetime, a check that can go stale, a
+  long run, a break in the work. The quote of the user's last message says when
+  it came. A time is when the agent received something, so a comment typed with
+  an approval has the time at which the tools were done. A message that went in
+  beside the results of tools has none, nor has what was saved before messages
+  stored their time.
+- **A compaction reads far more of the summary of the one before it.** It read at
+  most 2,000 characters of it, as of any message, so in a long run each
+  compaction lost the middle of what the one before had kept. The limit is now
+  half of what one request to the summarizer holds: about 10,000 characters in a
+  context window of 16,000 tokens, 21,000 in one of 32,000, 43,000 in one of
+  64,000 and 136,000 in one of 128,000. A longer summary still loses its middle.
+  In windows of up to 64,000 tokens, more compactions take three requests
+  instead of one.
+
+### Fixed
+
+- **Model calls that the framework makes itself take the model's own reply limit
+  (#1292).** The limit counts a model's reasoning as well as its answer, and code
+  had small fixed ones: 2,048 tokens for the approval judge, 8,192 for titles,
+  4,096 for image and audio perception, 1,024 for speech-to-text through a chat
+  model, 4,096 for `turnstone-doctor` on Anthropic models and 8,192 or 16,384
+  for the optimizer's helper calls. A thinking model could use all of it before
+  it answered: in tests the approval judge gave no verdict in up to one call in
+  six. Each call now takes what the output guard's judge already took: the
+  alias's `max_tokens`, else the `model.max_tokens` setting (32,768 unless
+  changed), never above the model's maximum output. A process without stored
+  settings uses the setting's default, where the output guard's judge used the
+  model's maximum output. What else changed with it:
+  - The terminal client's `--max-tokens` stands in for the setting: it is the
+    `max_tokens` of every model there that sets none, so the judges take the
+    limit of the session's turns, and `/model` to such a model sets the turns
+    to it.
+  - A request that the approval judge's server refuses is logged as a warning.
+  - Titles use the limit of the session's own turns.
+  - `turnstone-doctor` resolves the limit of its Anthropic calls like the other
+    calls and streams them, which that API's client requires for a large
+    limit. Its connection check carries the same limit.
+  - The optimizer's helper calls take the run's `--max-tokens`, never above
+    the helper model's maximum output.
+
+  To bound the cost of such a call, give its alias a smaller `max_tokens` or a
+  lower effort. **Upgrade notes:**
+  - A model that only serves as judge, for perception or for speech-to-text,
+    and has no `max_tokens` on its alias, used to be sent 2,048, 4,096 or 1,024
+    and is now sent `model.max_tokens`. If its server accepts less (a hosted
+    model with a smaller maximum output, or a local server that refuses a
+    request whose prompt and limit together exceed the context window), the
+    request is refused: set `max_tokens`, or `capabilities.max_output_tokens`,
+    on that alias. The same holds for the optimizer's helper models and
+    `--max-tokens`.
+  - The old figures were also floors: an alias, a session or an optimizer run
+    with a smaller `max_tokens` now lowers these calls too.
+  - With Smart Approvals, a call whose judge ran out of its limit got no
+    verdict and went to a person. The judge now answers such calls, and may
+    approve them. A judge that reasons at length is ended by `judge.timeout`
+    (120 seconds by default, for each of up to five turns of a call) where the
+    small limit ended it sooner.
+  - On Anthropic models that think with a token budget, the larger limit lets
+    the budget of the configured effort through, which the small limits had
+    cut down.
+  - A description of an image, a PDF or audio can be as long as the perception
+    alias's limit allows, where 4,096 tokens bounded it. It is sent again with
+    every later request, and the context budget still counts a fixed estimate
+    for it (1,000 tokens for an image, about 16,000 characters otherwise):
+    set `max_tokens` on the perception alias to keep descriptions short.
+  - Speech-to-text through a chat model had 1,024, which also ended a decode
+    that ran away on noise or silence. Set `max_tokens` on the speech-to-text
+    alias to keep such a bound: without one, a runaway decode lasts as long as
+    the default limit allows. A dictation's is ended by the server's 25-second
+    deadline, and an attachment's that outlasts the client's timeout fails and
+    is sent again.
+  - A description or a chat model's transcript is kept under the reply limit
+    it was made with, so a change of that limit reads each attachment again
+    on the next request.
+
+- **A turn goes on after a compaction that replaced the whole conversation.**
+  When a batch of tool results filled the context, or a request overflowed it,
+  the next request ended on the summary. That is an assistant turn, and newer
+  Claude models refuse such a request, so the turn failed. An operator note now
+  follows the summary and says what happened. The transcript shows it.
+- **The go-ahead after a compaction no longer speaks for the user.** When the
+  model had paused for a compaction, a user message told it to "keep going
+  without waiting for further instructions", and some models then did what the
+  user had asked to approve first. That message is the same operator note now.
+  The intent judge reads the summary with the user's request instead of it,
+  which makes its prompts longer by the summary until the user's next turn.
+  `/retry` no longer sends it as the user's: right after a compaction there is
+  nothing to retry.
+- **A compaction passes on what the user sent while the agent was working.** The
+  summary quoted only their last message, without what they sent after it while
+  tools ran, a "stop" for example. The quote has both now. And where the agent
+  goes on by itself, a message sent while the summary was being written goes
+  along at once. It reached the model only after its next step. Like one sent
+  while tools run, it can't be retried or taken back.
+- **`recall` and `/history` searches leave out the operator notes before and
+  after a compaction.** They say the same words every time.
+- **A compaction that gets no answer to one of its requests keeps the
+  conversation.** It merged the other answers and reported success, and what that
+  request had read was gone.
+
+## [2026-12-25]
+
+> **Before upgrading:** task agents now ask before they fetch a page or search
+> the web (#1296). A run that nobody watches stops at that question and waits,
+> by default without end: a scheduled run, a Discord or Slack conversation whose
+> person has left, a coordinator's child. It keeps its place on the node while
+> it waits, so a schedule can fill the node (see [Approvals in a scheduled
+> run](docs/console.md#approvals-in-a-scheduled-run)). If you approve
+> `task_agent` by name so that such runs go on (an `allow` policy,
+> `auto_approve_tools` on a schedule or workstream, a skill's allowed tools),
+> add `web_fetch` and `web_search` there. With `tools.allow_private_network` on,
+> approving `web_fetch` beforehand also covers addresses inside your network,
+> which agents asked about until now. A run that approves every tool call
+> doesn't stop.
+
+### Security
+
+- **A task agent's `web_fetch` and `web_search` go through the approval gate
+  (#1296).** They ran without a question, so an admin's `deny` policy held in a
+  conversation but not in its agents, and a page that an agent read could steer
+  it to any public URL. Admin policies, auto-approve lists, "Always", Smart
+  Approvals and then a person now decide on them, as on the conversation's own
+  calls. "Always" on one question covers the conversation and its agents. The
+  intent judge, on by default, rates each of these calls, approved beforehand or
+  not. That is one to five requests to its model per call, since it may look at
+  files first. Calls that never ask, such as reading or searching files, still
+  run at once. A search that the model's provider runs itself, as with Claude
+  models, still asks nobody, in a conversation or in an agent.
+
+### Fixed
+
+- **`send_and_wait()` in the Python SDK and `sendAndWait()` in the TypeScript SDK
+  return when the turn is over.** They waited for an event that a workstream's
+  stream never carries, so every call ran into its timeout, ten minutes by
+  default, and said that it had timed out. The result now holds the turn that the
+  message started, and a turn that fails or is stopped returns with an error.
+  [The SDK docs](docs/sdk.md#turnresult) name the limits.
+- **After a Stop or a failed request, Claude reads your messages in the order
+  you sent them.** A message sent while tools ran was moved behind your next
+  one: after "deploy it", Stop and "wait, don't", the model read "deploy it"
+  last. This concerned the Claude models that take system messages within the
+  conversation. Conversations saved earlier are sent as before.
+- **A comment typed with an approval keeps its place among your other
+  messages.** Most models read what you sent while the approved call ran before
+  the comment, so "yes, go ahead" came after a later "stop". On the Claude
+  models above, a message sent before the approval came after the comment. They
+  now go in as one message, in the order you sent them, and Retry sends all of
+  it again.
+
+- **A coordinator is told when a child didn't finish.** `wait_for_workstream`
+  gave the last text of a stopped child as its `message`, and what a child says
+  before a command reads like success ("Now the tests; all looks good."). A
+  reply that was cut at the model's length limit, or stopped by a content
+  filter, came back as if it were complete. The child's entry now has an
+  `outcome` (`did not finish`), and its message says why, what the child
+  completed, which calls ended with an error, what had no effect and which
+  outcomes are unknown, and quotes its last words. The message for a child that
+  failed goes on that way after its error. A child that nears its context limit
+  is asked to wrap up for a compaction, with its final answer if it can give
+  one. If it then didn't go on, because it was stopped or the compaction failed
+  or wasn't needed any more, its `outcome` is `may not have finished`. The entry
+  of a child that finished doesn't change, but beside an unfinished child with
+  very long last words its message can be cut where it came whole before. When a
+  child's record can't be read, its `outcome` is `UNKNOWN`; the message was
+  `null`. `inspect_workstream` gives the `outcome` and the reason in one
+  sentence. A reply that ended early is marked on its row from now on, so one
+  that an earlier release stored still passes for an answer. A node that still
+  runs an older release can show the mark (`finish`) in a message's metadata.
+- **Stop and Close act at once on a coordinator that is waiting for its
+  children.** A coordinator in `wait_for_workstream` noticed a Stop only the
+  next time it looked at its children, up to 2 seconds later. Close gives a
+  running turn one second to end, so it was often refused with "workstream
+  cleanup is still in progress; try again shortly". Both now wake the wait. The
+  children are treated as before: a Stop goes on to them, and a Close leaves
+  them running.
+
+## [2026-12-24]
+
+### Security
+
+- **`web_fetch` and `open_preview` follow redirects only to http and https URLs.**
+  A redirect to `ws://`, or to `wss://` on a port other than 443, was followed
+  too, and connected directly even where `HTTP_PROXY` or `HTTPS_PROXY` is set
+  and an http or https URL is refused. It is now refused before its host is
+  looked up. The address checks always applied to it.
+- **Pillow 13.0 or later is required (CVE-2026-112403).** Earlier releases can
+  write past a heap buffer when they decode a lossless JPEG at reduced scale,
+  which is how thumbnails and avatars decode an upload. Images built from the
+  lock have had 13.0.0 since 1.9.0; an install from PyPI could keep an older
+  Pillow.
+
+### Changed
+
+- **Agents can tell how much time has passed, and the system prompt no longer
+  changes with the clock.** The prompt gave the hour it was composed as the
+  "Current date/time". That hour went stale while a workstream stayed loaded,
+  and it changed when the prompt was composed again in a later hour: on a
+  reopen, on a message from another participant, or on an MCP resource refresh
+  that found nothing new. Each such change lost the prompt cache for the whole
+  conversation, and with reasoning replay on, Claude models that bind their
+  thinking to the prompt lost the earlier thinking too. The prompt now gives the
+  time the workstream started, which is saved with it and which its forks keep,
+  and the names of the server's time zone. Workstreams saved earlier, and
+  imports, have no start, and their prompt leaves it out. Each tool result
+  closes with the time it was received and how long the call ran; a task agent's
+  time includes any approvals its steps waited for. The first message, and any
+  that comes ten minutes or more after the last time the model was given, is
+  followed by an operator note with the current time. User messages and tool
+  results store their time (a message sent while tools run goes in with their
+  results and stores none), and what the model is told about it is added only to
+  requests, so transcripts, search and exports don't show it. A reopen still
+  changes the prompt on models without native mid-conversation system messages,
+  and that of a shared workstream on any model, because the markers that
+  authenticate operator instructions and sender labels are new on every load. A
+  node that still runs an older release leaves stored times out of its requests,
+  though its API can show them in a tool result's metadata, and a fork made on
+  one doesn't copy them.
+- **On models without native mid-conversation system messages, an operator note
+  now comes after the files and images of the message it follows.** It went into
+  the text in front of them. A tool's images still come after the note on Chat
+  Completions and Google models, which take them in a message of their own.
+  Saved conversations send the new order too.
+- **`recall` says that the times of the messages it finds are UTC.** They were
+  printed without a zone.
+
+### Fixed
+
+- **Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2, 5.1 and 5 have their
+  own capability rows (#1679).** Opus 5.6, Sonnet 5.6 and Fable 5.2 ran on the
+  row of an older model, and the Mythos models on the default one. With "Replay
+  reasoning to model" on, a workstream on any of them but Mythos 5 failed every
+  message with a 400 ("The block is bound to a different conversation") once
+  something in front of its earlier thinking had changed: a reopen in a later
+  hour, a skill load, an MCP server connecting or going away, a compaction in
+  the middle of a turn. Requests now ask the API to drop the thinking that no
+  longer matches, and the server log says how much it dropped.
+  - On an older release, `/compact` repairs a workstream that already fails.
+    From 1.8.2 on, `{"thinking_prefix_bound": true}` in the model's advanced
+    capabilities JSON prevents the failure; on 1.8 a Mythos model also needs
+    `"thinking_mode": "adaptive"` there.
+  - Requests to these models change, with replay off too. All but Mythos 5 are
+    sent `thinking.block_binding` and its `anthropic-beta` header. Sonnet 5.6
+    and the Mythos models get operator notes as system messages instead of
+    inside tool results and your messages, and the Mythos models use the API's
+    own tool search. If a gateway can't pass one of these on, set its switch to
+    `false` in the same JSON: `thinking_prefix_bound` (and keep replay off),
+    `supports_mid_conversation_system` or `supports_tool_search`.
+  - The Mythos models get their 1M context window and effort up to `max`, in the
+    judge too. A definition that was saved with a window of 32,768 keeps it; set
+    1,000,000, or 0 for auto-detect. On the command line, pass
+    `--context-window 1000000` beside `--model`. The small window no longer fits
+    a workstream with many MCP tools: it can be compacted early, or refuse a
+    message with a PDF.
+- **A Claude model without a capability row of its own is named in the log
+  (#1679).** A release newer than your Turnstone runs on an older model's row,
+  and nothing said so. When the models load, one warning per model name now says
+  which row it runs on. Gateway names that match no row are named, too. With
+  replay on, such a model can still need `{"thinking_prefix_bound": true}`.
+- **An imported workstream that stores its source's ids keeps the model and
+  settings it was first opened with.** The import guide advises keeping those
+  ids in `workstream_config`. Any key there counted as saved settings, so the
+  workstream's own were never saved, and each reopen used the defaults of the
+  day. A workstream that failed or was closed before its first open had the
+  same problem.
 
 ## [2026-12-20]
 

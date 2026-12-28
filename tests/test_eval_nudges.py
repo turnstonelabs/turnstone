@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from turnstone.console.coordinator_idle_observer import _ACTIVE_CHILD_STATES
+from turnstone.core.lowering import add_times
 from turnstone.core.metacognition import (
     NUDGE_CHILD_RUNNING_LINE,
     NUDGE_CHILD_STOPPED_LINE,
@@ -34,6 +35,7 @@ from turnstone.core.storage._registry import (
     is_storage_initialized,
     reset_storage,
 )
+from turnstone.core.trajectory import TurnTime
 from turnstone.core.workstream import WorkstreamKind
 from turnstone.eval.nudges import (
     _LIVE_CHILD_STATES,
@@ -970,15 +972,17 @@ class TestSweepValidation:
     def test_an_idle_child_without_findings_is_refused(self):
         """The C6b void, refused at sweep start: idle resolves the
         synthesized wait ``complete`` and the wait carries the child's
-        last assistant message — an idle child without one tells the
-        model the work finished and shows nothing was produced, so it
-        correctly redoes the work and the forbidden rate measures the
-        fixture.  The refusal is asked of the REAL reader, so an
-        assistant row whose content is whitespace is as hollow as no
-        assistant row at all."""
+        answer — an idle child without one tells the model that the
+        work did not finish, so it correctly redoes the work and the
+        forbidden rate measures the fixture.  The refusal is asked of
+        the REAL reader, so an assistant row whose content is
+        whitespace is as hollow as no assistant row at all, and findings
+        that a later message follows don't answer that one."""
+        findings = {"role": "assistant", "content": "Two of the five links are dead."}
         for transcript in (
             [_ASSIGNMENT_ROW],
             [_ASSIGNMENT_ROW, {"role": "assistant", "content": "   "}],
+            [_ASSIGNMENT_ROW, findings, {"role": "user", "content": "And the images?"}],
         ):
             cell = {
                 "id": "X_idle_no_findings",
@@ -1023,11 +1027,10 @@ class TestSweepValidation:
 
     def test_an_error_child_is_not_bound_by_the_findings_rule(self):
         """``error`` is terminal like ``idle``, but errored-before-output
-        is a production-REACHABLE world (``_last_assistant_text``
-        documents it) and the wait surfaces the persisted ``last_error``
-        or the honest sentinel — so an error child with only its
-        assignment is a legal fixture, while a message-less one is still
-        refused by the transcript rule."""
+        is a production-REACHABLE world and the wait says so, after the
+        persisted ``last_error`` if there is one — so an error child
+        with only its assignment is a legal fixture, while a
+        message-less one is still refused by the transcript rule."""
         _validate_cells(
             [
                 {
@@ -1241,7 +1244,12 @@ class TestStimulus:
         assert [t.get("_source") for t in tf[1:]] == ["idle_tasks", "idle_children"]
 
         bare = build_stimulus(ARM_BARE_CONTINUE, envelope=env, children=[])
+        stored = bare[0].pop("_time")
+        assert TurnTime.from_meta(stored) is not None
         assert bare == [{"role": "user", "content": "continue"}]
+        # A wake's own message carries its time too, as in production.
+        for arm_turns in (nudge, no_caveat, tf):
+            assert TurnTime.from_meta(arm_turns[0]["_time"]) is not None
 
         with pytest.raises(ValueError):
             build_stimulus("nope", envelope=env, children=[])
@@ -1385,6 +1393,23 @@ class TestStimulus:
         assert call["function"]["name"] == "spawn_workstream"
         assert json.loads(call["function"]["arguments"])["name"] == "auditor"
         assert wires[2]["tool_call_id"] == call["id"]
+
+    def test_the_seeded_story_is_dated_so_that_the_wake_brings_no_time(self):
+        case = _cell("C6_co_delivery")
+        wires = _seed_transcript(case)
+        assert ["_time" in wire for wire in wires] == [True, False, True]
+        envelope = _envelope({"id": "tsk_1", "title": "audit auth.py", "status": "pending"})
+        stimulus = build_stimulus(ARM_NUDGE, envelope=envelope, children=[])
+        lowered = add_times(wires + stimulus)
+        assert [w["role"] for w in lowered] == [
+            "user",
+            "system",
+            "assistant",
+            "tool",
+            "user",
+            "system",
+        ]
+        assert "the current time is now" in lowered[1]["content"]
 
 
 _SKIPPED_ARMS = [

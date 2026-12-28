@@ -75,7 +75,7 @@ from turnstone.core.model_turn import (
     ResolvedModelBinding,
     model_turn,
     require_lane_capabilities,
-    resolve_max_tokens_setting,
+    resolve_output_budget,
 )
 from turnstone.core.output_guard import JUDGE_SYMBOLS
 from turnstone.core.trajectory import Turn
@@ -154,27 +154,6 @@ def _estimate_tokens(text: str) -> int:
         ordinary = run_digits + (len(run) - run_digits) / _CHARS_PER_TOKEN
         estimate += max(0.0, _DENSE_TOKENS_PER_CHAR * len(run) - ordinary)
     return int(estimate)
-
-
-def _resolve_output_budget(binding: ResolvedModelBinding, config_store: Any | None) -> int:
-    """The judge's output cap: the guard model's own ``max_tokens`` setting.
-
-    The cap counts the guard model's reasoning as well as its verdict, so no
-    fixed figure suits every model: it cuts a thinking model off mid-thought
-    and is arbitrary for one that does not think.  It follows the guard
-    model's own setting instead (:func:`resolve_max_tokens_setting`): the
-    alias's ``max_tokens``, else the ``model.max_tokens`` setting, whose
-    registered default (32768) applies whenever a settings store is present.
-    The model's advertised maximum output bounds the result, and is the
-    budget only when neither rung gives one, which happens without a store.
-    The operator bounds the thinking itself with the effort setting on the
-    guard's alias.
-    """
-    ceiling = require_lane_capabilities(binding.lane).max_output_tokens
-    budget = resolve_max_tokens_setting(binding.config, config_store)
-    if not isinstance(budget, int) or budget <= 0:
-        budget = ceiling
-    return max(1, min(budget, ceiling) if ceiling > 0 else budget)
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +449,7 @@ class OutputGuardJudge:
             getattr(binding.config, "context_window", None),
             session_window,
         )
-        self._output_budget = _resolve_output_budget(binding, config_store)
+        self._output_budget = resolve_output_budget(binding, config_store)
         # AUDIT label: "" on the inherited path, so recorded verdicts show
         # ``judge_model = self._model`` (the raw model id), not the session alias — threading the
         # alias into this field would silently change recorded judge_model values across the
@@ -515,7 +494,7 @@ class OutputGuardJudge:
         # ``model.max_tokens`` is not part of the lane, so a change to it alone
         # leaves the binding current; the output cap it feeds must not go stale.
         return (
-            _resolve_output_budget(self._binding_state.binding, self._binding_state.config_store)
+            resolve_output_budget(self._binding_state.binding, self._binding_state.config_store)
             == self._output_budget
         )
 
@@ -807,7 +786,7 @@ class OutputGuardJudge:
         # code-chosen effort is an unvetted token on local vocabularies
         # and can flip template thinking toggles the operator never
         # engaged.  The output cap is the guard model's own
-        # (``_resolve_output_budget``), fitted to the window the prompt
+        # (``resolve_output_budget``), fitted to the window the prompt
         # leaves; it counts reasoning too, so a pass that thinks through
         # all of it parses to a labelled llm_error verdict (heuristic tier
         # stands) — the remediation is an effort or max_tokens value on the

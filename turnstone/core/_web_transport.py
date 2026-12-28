@@ -67,17 +67,9 @@ def _map_errors() -> Iterator[None]:
 
 
 class _PinnedBackend(httpcore2.NetworkBackend):
-    def __init__(
-        self,
-        hostname: str,
-        port: int,
-        addresses: tuple[IPAddress, ...],
-        equivalent_port: int | None = None,
-    ) -> None:
+    def __init__(self, hostname: str, port: int, addresses: tuple[IPAddress, ...]) -> None:
         self._hostname = hostname
-        self._ports = {port}
-        if equivalent_port is not None:
-            self._ports.add(equivalent_port)
+        self._port = port
         self._addresses = addresses
         self._backend = httpcore2.SyncBackend()
 
@@ -89,7 +81,7 @@ class _PinnedBackend(httpcore2.NetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[httpcore2.SOCKET_OPTION] | None = None,
     ) -> httpcore2.NetworkStream:
-        if host != self._hostname or port not in self._ports:
+        if host != self._hostname or port != self._port:
             raise httpcore2.ConnectError("Connection target has no matching address screen")
         deadline = None if timeout is None else monotonic() + timeout
         error: httpcore2.ConnectError | httpcore2.ConnectTimeout = httpcore2.ConnectError(
@@ -159,18 +151,15 @@ class PinnedTransport(httpx2.BaseTransport):
             raise ValueError("Blocked: URL has no matching screened addresses")
         self.close()
         self._url = parsed
-        default_port = 443 if parsed.scheme == "https" else 80
-        port = parsed.port if parsed.port is not None else default_port
+        # httpcore2's own answer for the port it will dial, not a copy of its rule: 2.18.2 stopped
+        # taking port 0 for the scheme's default. The guard refuses any scheme but http and https
+        # before this, so ``origin`` knows the scheme.
+        port = httpcore2.URL(
+            scheme=parsed.raw_scheme, host=parsed.raw_host, port=parsed.port
+        ).origin.port
         self._pool = httpcore2.ConnectionPool(
             ssl_context=self._ssl_context,
-            # httpcore versions differ on whether an explicit :0 reaches the
-            # backend as 0 or as the scheme's default port.
-            network_backend=_PinnedBackend(
-                hostname,
-                port,
-                addresses,
-                equivalent_port=default_port if parsed.port == 0 else None,
-            ),
+            network_backend=_PinnedBackend(hostname, port, addresses),
         )
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:

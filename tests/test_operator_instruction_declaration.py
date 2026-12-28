@@ -437,6 +437,18 @@ class TestFoldSystemTurns:
         # Original list/text part untouched.
         assert msgs[0]["content"][0]["text"] == "look"
 
+    def test_two_notes_after_an_attachment_are_both_sent(self) -> None:
+        image = {"type": "image", "attachment_id": "sha256:abc"}
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "look"}, image]},
+            {"role": "system", "_source": "time", "content": "first note"},
+            {"role": "system", "_source": "participant_joined", "content": "second note"},
+        ]
+        (sent,) = fold_system_turns(msgs, supports_mid_conversation_system=False, nonce="n0nce")
+        own, attached, notes = sent["content"]
+        assert (own["text"], attached) == ("look", image)
+        assert 0 < notes["text"].index("first note") < notes["text"].index("second note")
+
 
 class TestEmptyUserTurnDrop:
     """Empty-content user turns are dropped at the wire boundary (known #3)."""
@@ -787,7 +799,7 @@ class TestTextFromOutsideComposedIntoSkippedTurns:
 
         token = "0123456789abcdef"
         replies = [
-            *(_responses_reply(f"leaf summary {n}", [self._citation(token)]) for n in range(4)),
+            *(_responses_reply(f"leaf summary {n}", [self._citation(token)]) for n in range(2)),
             _responses_reply("merged summary", []),
         ]
         budgets = iter([40])
@@ -805,7 +817,7 @@ class TestTextFromOutsideComposedIntoSkippedTurns:
             session._msg_tokens = [1] * len(session.messages)
             assert session._do_auto_compact("reactive", preserve_tail=0) is True
 
-        merge_input = json.dumps(requests[4]["input"])
+        merge_input = json.dumps(requests[2]["input"])
         assert "leaf summary 0" in merge_input
         assert token not in merge_input
 
@@ -845,7 +857,6 @@ class TestTextFromOutsideComposedIntoSkippedTurns:
                 [Turn.system("immutable task identity"), Turn.user("delegated contract")],
                 label="task",
                 tools=TOOLS,
-                auto_tools={TOOL_NAME},
                 parent_call_id="task-parent",
                 principal_id="user-a",
             )

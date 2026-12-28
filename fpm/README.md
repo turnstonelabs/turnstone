@@ -21,23 +21,24 @@ Cosign (keyless) and include an SPDX SBOM attestation.
 
 ## Automation
 
-`.github/workflows/fpm-turnstone-ops.yml`:
+The fork follows a review-first upstream update process:
 
-Triggers: `push` to `main` touching `fpm/**` or the workflow file (rebuild only),
-daily schedule and `workflow_dispatch` (merge upstream `main`, then rebuild;
-`workflow_dispatch` can pass a `turnstone_version`).
+- Upstream source updates are merged on a `turnstone/` branch and submitted as
+  pull requests. `main` is not an automation staging branch.
+- Automated synchronization must never weaken the `main` ruleset or publish an
+  unreviewed image. A failed merge leaves `main` and all mutable image tags
+  unchanged.
+- Ops image publication remains in `.github/workflows/fpm-turnstone-ops.yml`
+  and builds from reviewed `main`.
 
-1. Scheduled / manual runs: merges `turnstonelabs/turnstone:main` into this
-   fork's `main` (`git merge --no-edit`; does not touch `fpm/`).
-2. Checks out the fork's `main`, reads the Turnstone version from
+1. Checks out the reviewed fork `main`, reads the Turnstone version from
    `pyproject.toml` (static `version = "..."`), resolves the upstream
    `ghcr.io/turnstonelabs/turnstone:<version>` digest and builds `fpm/Dockerfile`
    on top of it (`linux/amd64`, the only upstream platform).
-3. Smoke-tests the image (`turnstone` user, all CLIs, entrypoint) and pushes to
+2. Smoke-tests the image (`turnstone` user, all CLIs, entrypoint) and pushes to
    `ghcr.io/fpm-git/turnstone-ops` (GHCR login uses the built-in `GITHUB_TOKEN`
-   with job-level `packages: write`, same as the openbao fork; the sync job
-   pushes `main` with the same token).
-4. Signs the digest with keyless Cosign and verifies it.
+   with job-level `packages: write`, same as the openbao fork).
+3. Signs the digest with keyless Cosign and verifies it.
 
 Build-arg defaults in `fpm/Dockerfile` are the verified 2026-12-20 releases
 (`KUBECTL_VERSION=v1.36.5`, `HELM_VERSION=v4.3.3`, `KUSTOMIZE_VERSION=v5.8.3`,
@@ -73,21 +74,10 @@ merge; these commits sit on top of it):
   `test_litellm_context_window_metadata`, `test_litellm_max_input_tokens`),
   `tests/test_model_probe.py` (`test_context_windows_*`),
   `tests/test_console_available_models.py` (`test_empty_db_still_advertises_registry_aliases`).
-- **`web_fetch` / `web_search` are not in `TASK_AUTO_TOOLS`**
-  (`turnstone/tools/web_fetch.json`, `turnstone/tools/web_search.json`:
-  `"auto_approve": false`, was `true`). Those two names were the only
-  network tools in `TASK_AUTO_TOOLS`, and `ChatSession._run_agent_loop`
-  executes an `auto_tools` call without going through `approve_tools()` or the
-  tool policies - so a task_agent sub-agent could fetch any public URL (or
-  search) with no judge and no policy match, which also made a
-  `deny-web-fetch` tool policy unreachable for sub-agents. With
-  `auto_approve: false` the sub-agent's call takes the normal gate
-  (`_evaluate_intent` + `approve_tools`, `agent_gate=True`), where the
-  operator's tool policies and the Intent Judge apply. The main gate is
-  unchanged (`_prepare_web_fetch` always sets `needs_approval: True`).
-  `tests/test_tools_schema.py::test_auto_approve_sets_match` updated for the
-  fork-only set. Found by the 2026-12-21 approval design audit of the
-  lmg-labs01 deployment (`ghcr.io/fpm-git/turnstone-ops` runs it).
+- **Task-agent web approval is supplied by upstream.** The fork no longer
+  maintains custom `auto_approve: false` entries for `web_fetch` and
+  `web_search`. Deployment policy must still configure finite approval
+  timeouts and explicit allow/deny rules for unattended workstreams.
 - **`loki-query` reads Basic Auth from files when the env is scrubbed**
   (`fpm/bin/loki-query`). Turnstone's bash tool runs commands with
   `core/env.py scrubbed_env()`, which drops any name ending `_PASSWORD`,
@@ -102,9 +92,6 @@ merge; these commits sit on top of it):
   does not pass them - logcli's kingpin refuses a repeated flag ("flag cannot
   be repeated"), so `loki-query '<q>' --since 1h --limit 50` used to error
   (found in the 2026-12-21 capability-probe session).
-- **Unicode lookalike test data** (`turnstone/core/fence.py`): `_LOOKALIKE_RANGES`
-  includes `U+A7F1` (`0xA7F1..0xA7F4`, was `0xA7F2..0xA7F4`), so the upstream
-  fence test passes. One-line change, no behaviour change beyond the range.
 - **GitHub token wrappers** (`fpm/bin/gh`, `fpm/bin/git`; `fpm/Dockerfile`):
   Turnstone's bash tool runs commands with a scrubbed env (`core/env.py` drops
   `*_TOKEN`), so `GH_TOKEN` never reaches a tool call. The real `gh` binary is
@@ -148,19 +135,12 @@ merge; these commits sit on top of it):
     assigned. The bot token needs the `users:read` scope for the display name
     (link still succeeds without it). `_auto_link_slack_user` in bot.py;
     tests in `TestSlackAutoLink` (`tests/test_channel_slack.py`).
-- **CI fixes for the fork (2026-12-22)** - the upstream CI workflow on a forked
-  push failed on these, all fork-side adaptations:
-  - `.github/workflows/ci.yml` security job: `--ignore-vuln CVE-2026-137940`
-    (pillow 13.0.0, no fix version - latest on PyPI; ImageMath divide/modulo by
-    -1 on a mode-`I` image. Turnstone's only ImageMath use is a comparison in
-    `avatars._to_8_bit_grey`, no divide/modulo). Remove when pillow ships a fix.
-  - `tests/test_eval_output_guard.py`: upstream
-    `TestSubagentHarness::test_a_call_the_task_agent_runs_unasked_is_recorded_too`
-    became `test_a_web_fetch_call_by_the_task_agent_is_recorded_as_gated`
-    (`auto: False`) - web_fetch is no longer in TASK_AUTO_TOOLS in this fork.
-  - `turnstone/core/model_registry.py` `_probe_litellm_context_windows`:
-    the `json.loads` guard also catches `RecursionError`
-    (`tests/test_json_decode_guards.py` AST test requires it).- **Deterministic read-only bash label + sensitive-write label (2026-12-24)**
+- **Dependency audit exception:** `.github/workflows/ci.yml` temporarily
+  ignores Pillow `CVE-2026-137940` because the only reachable `ImageMath`
+  expression in this fork uses comparison and multiplication, not the
+  vulnerable divide/modulo operations. Remove the ignore after the fixed
+  Pillow release is locked.
+- **Deterministic read-only bash label + sensitive-write label (2026-12-24)**
   - `turnstone/core/bash_readonly.py` (new): a fail-closed strict-POSIX-subset
     lexer (`tokenize_strict_posix`) plus a closed per-command flag/path
     allowlist (`is_safe_read_only_bash`). It accepts only words, '...',

@@ -1091,6 +1091,33 @@ class TestLoadModelRegistryWithDB:
         assert cfg.surface_persisted_reasoning is True
         assert cfg.replay_reasoning_to_model is False
 
+    def test_the_made_up_default_carries_the_clients_reply_limit(self) -> None:
+        """The terminal client has no stored settings.  Its ``--max-tokens`` is the limit of its
+        session's turns, and as the alias's ``max_tokens`` it is also the limit of the framework's
+        own calls on that model (the judges), which would otherwise send the setting's default
+        to a server that the user lowered the limit for."""
+        with patch("turnstone.core.model_registry.load_config", return_value={}):
+            lowered = load_model_registry("http://x/v1", "x", "m", max_tokens=4_096)
+            plain = load_model_registry("http://x/v1", "x", "m")
+        assert lowered.get_config("default").max_tokens == 4_096
+        assert plain.get_config("default").max_tokens is None
+
+    def test_the_clients_reply_limit_stands_in_on_every_model_that_sets_none(self) -> None:
+        """It is what the client has in place of the ``model.max_tokens`` setting.  A model
+        under ``[models.*]`` keeps a limit of its own."""
+        defined = {
+            "models": {
+                "local": {"base_url": "http://x/v1", "model": "m", "context_window": 32_768},
+                "small": {"base_url": "http://x/v1", "model": "s", "max_tokens": 2_000},
+            }
+        }
+        with patch("turnstone.core.model_registry.load_config", return_value=defined):
+            reg = load_model_registry("http://x/v1", "x", "m", max_tokens=8_000)
+            server = load_model_registry("http://x/v1", "x", "m")
+        assert reg.get_config("local").max_tokens == 8_000
+        assert reg.get_config("small").max_tokens == 2_000
+        assert server.get_config("local").max_tokens is None
+
     def test_db_default_alias_not_clobbered(self) -> None:
         """DB model with alias='default' is not overwritten by CLI args."""
         storage = _MockStorage(
@@ -6388,6 +6415,45 @@ class TestContextWindowAutoDetect:
             for r in caplog.records
         )
         assert any("'gemini'" in _rendered(r) for r in caplog.records)
+
+    def test_anthropic_model_on_a_borrowed_row_is_named_once(self) -> None:
+        """A newer release runs on an older model's row without any other sign (#1679)."""
+
+        def entry(model: str, provider: str = "anthropic") -> dict[str, Any]:
+            url = "http://localhost:8000"
+            return {
+                "provider": provider,
+                "model": model,
+                "base_url": url,
+                "context_window": 200000,
+            }
+
+        fake_cfg: dict[str, Any] = {
+            "models": {
+                "listed": entry(_ANTHROPIC_ID),
+                "dated": entry("claude-haiku-4-5-20251001"),
+                "newer": entry("claude-opus-5-99"),
+                "same-model-again": entry("claude-opus-5-99"),
+                "gateway": entry("gateway/claude-opus-5"),
+                "local": entry("claude-opus-5-98", "anthropic-compatible"),
+            }
+        }
+        mr_module._warn_borrowed_row_once.cache_clear()
+        with (
+            patch("turnstone.core.model_registry.load_config", return_value=fake_cfg),
+            patch("turnstone.core.model_registry.log") as log,
+        ):
+            load_model_registry()
+            load_model_registry()  # a reload says nothing new
+        named = [
+            (call.kwargs["model"], call.kwargs["capability_row"])
+            for call in log.warning.call_args_list
+            if call.args == ("model_registry.borrowed_capability_row",)
+        ]
+        assert named == [
+            ("claude-opus-5-99", "claude-opus-5"),
+            ("gateway/claude-opus-5", "default"),
+        ]
 
     def test_explicit_value_is_taken_verbatim(self) -> None:
         with (

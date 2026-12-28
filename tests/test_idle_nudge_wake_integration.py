@@ -275,11 +275,7 @@ def test_idle_event_through_real_session_manager_drives_wake_send(real_mgr, tmp_
         assert wake_msg.get("_source") == "system_nudge"
         assert "_reminders" not in wake_msg
         sys_turns = [m for m in msgs if m.get("role") == "system"]
-        assert {
-            "role": "system",
-            "_source": "idle_children",
-            "content": "your kids",
-        } in sys_turns
+        assert ("idle_children", "your kids") in [(m["_source"], m["content"]) for m in sys_turns]
 
         # The wake-source tag is reset post-send so subsequent activity
         # behaves normally.

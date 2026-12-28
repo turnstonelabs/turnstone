@@ -755,6 +755,36 @@ carry `UTC`, the zone they were always evaluated in.
 | `all` | Fan-out to all reachable nodes (capped at `max_fan_out`, default 20) |
 | `<node_id>` | Targets a specific node by ID |
 
+### Approvals in a scheduled run
+
+Nobody is there to answer a scheduled run's questions. A call that needs
+approval waits until somebody answers it in the console, by default without end.
+Its task agents ask as well: a run whose agent fetches a page or searches the
+web stops there, even if `task_agent` itself was approved beforehand.
+
+A waiting run keeps its place on the node until somebody answers or closes it,
+and the schedule starts the next run all the same. An hourly schedule takes all
+the places of a node (`server.max_workstreams`, 50 by default) in about two
+days, and the node then refuses new conversations. If you set a limit in
+`tools.approval_timeout_seconds` (see [Approval Wait
+Timeout](settings.md#approval-wait-timeout)), a call that nobody answers in time
+is refused and the run goes on without it. The limit holds for every
+conversation.
+
+Approve what the run needs before it starts:
+
+- `auto_approve_tools` on the schedule (API and SDK) names the tools that run
+  without a question, for this schedule only. A run whose agents read the web
+  needs `["task_agent", "web_fetch", "web_search"]`.
+- An `allow` [tool policy](governance.md#tool-policies) does the same for every
+  conversation of every user.
+- **Auto-approve tool calls** in the schedule form (`auto_approve`) approves
+  every call, shell commands included.
+
+With `tools.allow_private_network` on, approving `web_fetch` beforehand also
+covers addresses inside your network. A `deny` policy refuses a call that the
+schedule approves.
+
 ### Configuration
 
 | Parameter | Default | Description |

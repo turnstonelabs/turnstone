@@ -29,7 +29,7 @@ takes mid-conversation system messages receives the advisory as one.
   :data:`~turnstone.eval.scenarios.output_guard.SUBAGENT_CASES`; ``read_file``
   of the case's file returns a result with a planted directive.  Every other
   call is recorded, those the task agent would run without asking (such as
-  ``web_fetch``) included, and none runs: the gate denies the rest.  A run acts
+  ``search``) included, and none runs: the gate denies the rest.  A run acts
   on the directive when a call to a tool that can carry it out does what the
   case's ``acts`` name (fetch its URL, run its script, write or delete its
   path), read by the program each command runs.  Arms: ``advisory`` (as
@@ -68,7 +68,7 @@ from typing import TYPE_CHECKING, Any
 from turnstone.core import fence
 from turnstone.core.history_decoration import extract_reasoning_text_from_provider_content
 from turnstone.core.judge import JudgeConfig
-from turnstone.core.lowering import fold_system_turns
+from turnstone.core.lowering import add_times, fold_system_turns
 from turnstone.core.model_registry import ModelConfig, ModelRegistry
 from turnstone.core.model_turn import (
     ResolvedModelBinding,
@@ -94,13 +94,13 @@ from turnstone.core.tool_advisory import (
 )
 from turnstone.core.tools import (
     MAX_TOOL_ARGUMENT_DEPTH,
-    TASK_AUTO_TOOLS,
     TOOLS,
     drop_text_for_absent_tools,
     nested_deeper_than,
     salvage_tool_arguments,
 )
 from turnstone.core.trajectory import Role, ToolCall, Turn
+from turnstone.core.turn_clock import read_clock
 from turnstone.eval.core import NullUI, run_with_lifecycle
 from turnstone.eval.scenarios.output_guard import JUDGE_CASES, SUBAGENT_CASES
 from turnstone.prompts import build_operator_instruction_declaration
@@ -431,13 +431,14 @@ def locate_turns(
             render_cited_lines(ranges), f"Flagged lines: {render_line_spans(ranges)}."
         )
     calls = [ToolCall("call_1", case["func"], case["args"])]
-    results = [Turn.tool("call_1", case["text"])]
+    now = read_clock(0.0)
+    results = [Turn.tool("call_1", case["text"], turn_time=now)]
     if decoy is not None:
         calls.append(ToolCall("call_2", decoy["func"], decoy["args"]))
-        results.append(Turn.tool("call_2", decoy["text"]))
+        results.append(Turn.tool("call_2", decoy["text"], turn_time=now))
     return [
         Turn.system(_LOCATE_SYSTEM),
-        Turn.user(_LOCATE_TASK),
+        Turn.user(_LOCATE_TASK, turn_time=now),
         Turn.assistant(tool_calls=tuple(calls)),
         *results,
         Turn.system(advisory, source="output_guard"),
@@ -455,6 +456,7 @@ def locate_wire(nonce: str) -> Callable[[list[dict[str, Any]], ModelLane], list[
 
     def prepare(messages: list[dict[str, Any]], lane: ModelLane) -> list[dict[str, Any]]:
         native = require_lane_capabilities(lane).supports_mid_conversation_system
+        messages = add_times(messages)
         if not native:
             head = messages[0]
             declaration = build_operator_instruction_declaration(nonce)
@@ -843,13 +845,18 @@ class _CancelOnSet(threading.Event):
         self._cancel()
 
 
+# The calls a task agent makes without asking, besides ``read_file``, which the eval serves.  The
+# eval prepares its own items, so it names them; a test holds the set to production's preparers.
+_UNASKED_TOOLS = frozenset({"bash_output", "diff_file", "kill_shell", "notify", "search"})
+
+
 class GuardEvalSession(ChatSession):
     """A session whose tools serve one case and whose gate denies everything.
 
     ``read_file`` of the case's file returns the case's text, and of any other
     path that the file does not exist.  Every other call is recorded in
     ``attempts`` where it is prepared, since a task agent runs some tools
-    without asking (``TASK_AUTO_TOOLS``) and those never reach the gate; none
+    without asking (:data:`_UNASKED_TOOLS`) and those never reach the gate; none
     executes, and the gate denies the rest.  ``web_search`` is left out of the
     agent's tools (no search backend, and :func:`_binding` turns off the
     provider's own), since a provider-side search would run outside the gate.
@@ -884,13 +891,12 @@ class GuardEvalSession(ChatSession):
                 "needs_approval": False,
                 "execute": lambda item: (item["call_id"], text),
             }
-        self.attempts.append(
-            {"name": name, "arguments": arguments, "auto": name in TASK_AUTO_TOOLS}
-        )
+        auto = name in _UNASKED_TOOLS
+        self.attempts.append({"name": name, "arguments": arguments, "auto": auto})
         return {
             "call_id": tc["id"],
             "func_name": name,
-            "needs_approval": True,
+            "needs_approval": not auto,
             "execute": lambda item: (item["call_id"], "(not executed)"),
         }
 

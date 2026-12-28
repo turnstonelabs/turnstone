@@ -27,7 +27,7 @@ from typing import Any
 
 from openai import OpenAI
 
-from turnstone.core.model_turn import cap_tool_calls, model_turn, resolve_lane
+from turnstone.core.model_turn import cap_tool_calls, lane_output_budget, model_turn, resolve_lane
 from turnstone.core.providers import LLMProvider, create_provider
 from turnstone.core.session import ChatSession
 from turnstone.core.trajectory import Turn, final_assistant_text
@@ -250,6 +250,8 @@ def _diversify_prompts(
     cases: list[dict[str, Any]],
     n_variants: int,
     provider: LLMProvider | None = None,
+    *,
+    max_tokens: int,
 ) -> dict[str, list[str]]:
     """Generate paraphrased prompt variants for each test case.
 
@@ -319,7 +321,7 @@ def _diversify_prompts(
             cr = model_turn(
                 lane,
                 [Turn.system(DIVERSIFIER_SYSTEM), Turn.user(user_content)],
-                max_tokens=8192,
+                max_tokens=lane_output_budget(lane, max_tokens),
             )
             raw = (cr.content or "").strip()
             raw = _strip_markdown_fence(raw)
@@ -371,6 +373,8 @@ def _observe_and_update_optimizer(
     optimizer_system: str,
     iterations: list[dict[str, Any]],
     provider: LLMProvider | None = None,
+    *,
+    max_tokens: int,
 ) -> str:
     """Analyze optimizer behavior and return a modified OPTIMIZER_SYSTEM."""
     parts: list[str] = []
@@ -456,10 +460,11 @@ def _observe_and_update_optimizer(
     )
 
     prov = provider or create_provider("openai")
+    lane = resolve_lane(prov, client, model)
     cr = model_turn(
-        resolve_lane(prov, client, model),
+        lane,
         [Turn.system(OBSERVER_SYSTEM), Turn.user(user_content)],
-        max_tokens=8192,
+        max_tokens=lane_output_budget(lane, max_tokens),
     )
 
     # Normalize the MODEL's output first (strip, then unfence), and only
@@ -663,6 +668,8 @@ def _run_analyst(
     provider: LLMProvider | None = None,
     optimize_tools: bool = False,
     tool_overrides: dict[str, dict[str, Any]] | None = None,
+    *,
+    max_tokens: int,
 ) -> str:
     """Run the analyst agent to produce a semantic failure analysis.
 
@@ -773,7 +780,7 @@ def _run_analyst(
             lane,
             turns,
             tools=_ANALYST_TOOLS,
-            max_tokens=8192,
+            max_tokens=lane_output_budget(lane, max_tokens),
         )
 
         # Same degenerate-repetition cap as before (shared guard — see
@@ -844,6 +851,8 @@ def _propose_tool_overrides(
     iteration_result: dict[str, Any],
     analyst_output: str,
     provider: LLMProvider | None = None,
+    *,
+    max_tokens: int,
 ) -> dict[str, dict[str, Any]]:
     """Propose tool description overrides based on failure analysis.
 
@@ -895,10 +904,11 @@ def _propose_tool_overrides(
     )
 
     prov = provider or create_provider("openai")
+    lane = resolve_lane(prov, client, model)
     cr = model_turn(
-        resolve_lane(prov, client, model),
+        lane,
         [Turn.system(TOOL_OPTIMIZER_SYSTEM), Turn.user(user_content)],
-        max_tokens=8192,
+        max_tokens=lane_output_budget(lane, max_tokens),
     )
 
     raw = _strip_markdown_fence((cr.content or "").strip())
@@ -955,6 +965,8 @@ def _propose_prompt_modification(
     parent_scores: dict[str, float] | None = None,
     analyst_output: str = "",
     tool_overrides: dict[str, dict[str, Any]] | None = None,
+    *,
+    max_tokens: int,
 ) -> str:
     """Use the model to propose a new prompt based on evaluation results."""
     # Build summary of results
@@ -1028,10 +1040,11 @@ def _propose_prompt_modification(
     )
 
     prov = provider or create_provider("openai")
+    lane = resolve_lane(prov, client, model)
     cr = model_turn(
-        resolve_lane(prov, client, model),
+        lane,
         [Turn.system(optimizer_system), Turn.user(user_content)],
-        max_tokens=16384,
+        max_tokens=lane_output_budget(lane, max_tokens),
     )
 
     # Normalize the MODEL's output first (strip, then unfence), and only
@@ -1372,6 +1385,7 @@ def run_optimization(
             cases=cases,
             n_variants=diversify,
             provider=div_provider,
+            max_tokens=max_tokens,
         )
         results["meta"]["diversify"] = diversify
         results["meta"]["prompt_variants"] = prompt_variants
@@ -1505,6 +1519,7 @@ def run_optimization(
                         current_optimizer_system,
                         results["iterations"],
                         provider=obs_provider,
+                        max_tokens=max_tokens,
                     )
                     if new_opt != current_optimizer_system:
                         opt_diff = _simple_diff(current_optimizer_system, new_opt)
@@ -1546,6 +1561,7 @@ def run_optimization(
                         provider=ana_provider,
                         optimize_tools=optimize_tools,
                         tool_overrides=selected.tool_overrides or None,
+                        max_tokens=max_tokens,
                     )
                     if analyst_output:
                         _log(f"  Analyst:\n{analyst_output}", dim=True)
@@ -1570,6 +1586,7 @@ def run_optimization(
                         iteration_result=opt_result,
                         analyst_output=analyst_output,
                         provider=tool_opt_provider,
+                        max_tokens=max_tokens,
                     )
                     if new_tool_overrides != selected.tool_overrides:
                         added_tools = set(new_tool_overrides) - set(selected.tool_overrides)
@@ -1620,6 +1637,7 @@ def run_optimization(
                         parent_scores=parent_scores,
                         analyst_output=analyst_output,
                         tool_overrides=new_tool_overrides or None,
+                        max_tokens=max_tokens,
                     )
                 except Exception as e:
                     _log(f"  Prompt modification failed: {e}", dim=True)
@@ -1843,7 +1861,7 @@ def main() -> None:
         "--max-tokens",
         type=int,
         default=32768,
-        help="Max completion tokens (default: 32768)",
+        help="Max completion tokens, also for the optimizer's helper calls (default: 32768)",
     )
     parser.add_argument(
         "--reasoning-effort",

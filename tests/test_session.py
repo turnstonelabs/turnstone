@@ -33,6 +33,7 @@ from tests._session_helpers import (
     scripted_chat_client,
     seam_provider,
     tool_offer,
+    untimed_result,
 )
 from turnstone.core.model_turn import (
     ModelTurnResult,
@@ -316,6 +317,7 @@ class TestSkillCommand:
         session.messages = [turn_from_dict({"role": "user", "content": "prior work"})]
         session._msg_tokens = [2]
         session._chars_per_token = 4.0
+        session._started_at = "2026-12-24T14:05-08:00"
         session._ws_id = "test-workstream"
         session.ui = MagicMock()
         session.ui.on_system_turn.return_value = None
@@ -1379,8 +1381,9 @@ class TestTaskExec:
         stale to the previous sibling's callback — while the generation
         is stamped on the items for the UI's origin checks, registered
         for ``close()``'s sweep, delivered alongside the verdict, and
-        grounded on the SUB-AGENT's trajectory (its task prompt is the
-        delegation contract), not the parent conversation."""
+        grounded on the parent conversation, for what the user said, with
+        the SUB-AGENT's trajectory behind it and its task marked as the
+        assistant's."""
         import threading
 
         from turnstone.core.session_ui_base import SessionUIBase
@@ -1424,8 +1427,10 @@ class TestTaskExec:
         assert item["_judge_event"] is ev
         assert ev in session._judge_cancel_events
         assert captured["cancel_event"] is ev
-        # Judge grounded on the sub-agent trajectory, not session.messages.
-        assert any("reindex the docs tree" in str(m) for m in captured["convo"])
+        # The session's messages first, then the sub-agent's with its task marked.
+        tasks = [m for m in captured["convo"] if m.get("_source") == "task"]
+        assert [m["role"] for m in tasks] == ["user"] and "reindex the docs tree" in str(tasks)
+        assert captured["convo"].index(tasks[0]) >= len(session.messages)
         # Delivery rides the generation into the UI.
         captured["callback"](fake_verdict)
         assert ui.on_intent_verdict.call_args.kwargs.get("judge_event") is ev
@@ -4279,14 +4284,14 @@ class TestTitleRetry:
         """A reasoning model's answer can arrive wrapped in an unparsed
         ``<think>`` span (lanes that don't split it into reasoning_content)
         plus markdown / quotes. There is no portable switch to disable thinking,
-        so the title pass gives reasoning room (raised max_tokens), relies on
+        so the title pass gives reasoning the model's own reply limit, relies on
         the drain seam's segregation (``split_inline_reasoning`` — this lane
         holds no strip of its own), and peels wrapping decoration — keeping
         INTERNAL punctuation (the hyphen survives)."""
         from turnstone.core.providers._protocol import ModelCapabilities
-        from turnstone.core.session import _TITLE_MAX_TOKENS
 
         session = _make_session()
+        session.max_tokens = 12_345
         storage = _bind_mock_storage(session)
         session._title_generated = True
         session.messages = turns_from_dicts([{"role": "user", "content": "hi"}])
@@ -4312,7 +4317,8 @@ class TestTitleRetry:
         # the think pass swallows whole (the empty-content regression); and the
         # title call forces no temperature — it defers to the session value.
         _, kw = provider.create_streaming.call_args
-        assert kw["max_tokens"] == _TITLE_MAX_TOKENS
+        # The reply limit that a main turn has on this lane, not a figure of the code's.
+        assert kw["max_tokens"] == 12_345
         assert kw["temperature"] == session.temperature
 
     def test_title_skipped_when_reasoning_consumes_whole_budget(self, tmp_db):
@@ -4766,7 +4772,6 @@ class TestAgentOutputGuard:
                 session._run_agent(
                     [Turn.user("test")],
                     tools=[{"type": "function", "function": {"name": "read_file"}}],
-                    auto_tools=set(),
                     label="test",
                 )
 
@@ -4845,7 +4850,6 @@ class TestAgentOutputGuard:
             session._run_agent(
                 [Turn.system("You are a task agent."), Turn.user("Summarize the files.")],
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools={"read_file"},
                 label="test",
             )
         return create
@@ -4921,13 +4925,12 @@ class TestAgentOutputGuard:
             session._run_agent(
                 [Turn.system("You are a task agent."), Turn.user("Write the file.")],
                 tools=[{"type": "function", "function": {"name": "write_file"}}],
-                auto_tools=set(),
                 label="test",
             )
 
         messages = create.calls[1]["messages"]
         assert messages[-1]["role"] == "tool"
-        assert messages[-1]["content"] == f"Denied by user: {feedback}"
+        assert untimed_result(messages[-1]["content"]) == f"Denied by user: {feedback}"
         # Only the agent's own synthesis is guarded, never the denial.
         assert [call.args[0] for call in evaluate.call_args_list if call.args[0] == "call_w"] == []
 
@@ -4966,11 +4969,12 @@ class TestAgentOutputGuard:
             session._run_agent(
                 [Turn.system("You are a task agent."), Turn.user("Read the file.")],
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools=set(),
                 label="test",
             )
 
-        results = [m["content"] for m in create.calls[1]["messages"] if m["role"] == "tool"]
+        results = [
+            untimed_result(m["content"]) for m in create.calls[1]["messages"] if m["role"] == "tool"
+        ]
         assert results[0].startswith("Tool 'task_agent' is not available now.")
         assert results[1].startswith("Tool 'rm_everything' is not available now.")
         # The agent's own offer, through the path the main loop uses.
@@ -5145,7 +5149,6 @@ class TestAgentOutputGuard:
                     {"type": "function", "function": {"name": "read_file"}},
                     {"type": "function", "function": {"name": "write_file"}},
                 ],
-                auto_tools={"read_file"},
                 label="test",
             )
 
@@ -5262,7 +5265,6 @@ class TestAgentOutputGuard:
             result = session._run_agent(
                 [Turn.user("test")],
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools=set(),
                 label="test",
             )
 
@@ -5967,7 +5969,6 @@ class TestAgentContextReporting:
             output = session._run_agent(
                 [Turn.user("test")],
                 tools=[],
-                auto_tools=set(),
                 parent_call_id="task-A",
             )
 
@@ -5990,7 +5991,6 @@ class TestAgentContextReporting:
             session._run_agent(
                 [Turn.user("test")],
                 tools=[],
-                auto_tools=set(),
                 parent_call_id="task-A",
             )
 
@@ -6010,7 +6010,7 @@ class TestAgentContextReporting:
             patch.object(session, "_context_window_for_lane", return_value=128_000) as window,
             patch("turnstone.core.session.model_turn", return_value=result),
         ):
-            session._run_agent([Turn.user("test")], tools=[], auto_tools=set())
+            session._run_agent([Turn.user("test")], tools=[])
 
         window.assert_called_once()
         assert ui.context_calls == []
@@ -6039,7 +6039,6 @@ class TestAgentContextReporting:
             session._run_agent(
                 [Turn.user("test")],
                 tools=[],
-                auto_tools=set(),
                 parent_call_id="task-A",
                 origin_generation=generation,
             )
@@ -6630,7 +6629,6 @@ class TestRunAgentDenialMessage:
             session._run_agent(
                 agent_turns,
                 tools=[{"type": "function", "function": {"name": "notify"}}],
-                auto_tools=set(),  # nothing auto -> notify routes through approval
                 label="task",
                 parent_call_id="task-1",
             )
@@ -7097,7 +7095,6 @@ class TestSubAgentErrorRecall:
                 turns,
                 tools=[{"type": "function", "function": {"name": "bash"}}],
                 label="task",
-                auto_tools={"bash"},
                 parent_call_id="t1",
             )
 
@@ -11366,7 +11363,7 @@ class TestMetacognitiveBuffers:
         # Meta carries the priority AND the user's raw words, so the FE renders
         # a clean "queued message" bubble while ``content`` keeps the framed,
         # model-facing wording.
-        assert meta == {"priority": "notice", "message": "hows it going?"}
+        assert meta == {"priority": "notice", "message": "hows it going?", "in_order": True}
         # Framed as the user's words (known #2 — keeps user, not operator,
         # authority, especially on the native path), not the raw text.
         assert content.endswith("User message: hows it going?")
@@ -11403,6 +11400,7 @@ class TestMetacognitiveBuffers:
         assert meta == {
             "priority": "notice",
             "message": "still working?",
+            "in_order": True,
             "sender": "alice",
             "client_send_id": "shared-token",
         }
@@ -12053,27 +12051,27 @@ class TestMetacognitiveBuffers:
         # Queue cleared.
         assert session._queued_messages == {}
 
-    def test_flush_queued_messages_with_prefix_only(self, tmp_db):
-        """Empty queue + non-empty prefix produces one user row
-        carrying the prefix verbatim.  Returns True so the caller
+    def test_flush_queued_messages_with_comment_only(self, tmp_db):
+        """Empty queue + non-empty comment produces one user row
+        carrying the comment verbatim.  Returns True so the caller
         knows a turn was appended."""
         session = _make_session()
         pre_count = len(session.messages)
-        appended = session._flush_queued_messages(prefix="hello")
+        appended = session._flush_queued_messages(comment="hello")
         assert appended is True
         assert len(session.messages) == pre_count + 1
         last = turn_to_dict(session.messages[-1])
         assert last["role"] == "user"
         assert last["content"] == "hello"
 
-    def test_flush_queued_messages_with_prefix_and_items(self, tmp_db):
-        """Both prefix and queued items produce ONE user row joining
-        prefix + items with the canonical ``\\n\\n`` separator.  Queue
+    def test_flush_queued_messages_with_comment_and_items(self, tmp_db):
+        """Both comment and queued items produce ONE user row joining
+        comment + items with the canonical ``\\n\\n`` separator.  Queue
         is cleared on drain so a re-entry doesn't double-deliver."""
         session = _make_session()
         session.queue_message("a", queue_msg_id="q-a")
         session.queue_message("b", queue_msg_id="q-b")
-        appended = session._flush_queued_messages(prefix="approve")
+        appended = session._flush_queued_messages(comment="approve")
         assert appended is True
         last = turn_to_dict(session.messages[-1])
         assert last["role"] == "user"
@@ -12375,7 +12373,7 @@ class TestPostExecuteBoundary:
             wire_results = [msg for msg in requests[1]["messages"] if msg["role"] == "tool"]
             assert len(wire_results) == 1
             assert wire_results[0]["tool_call_id"] == result.tool_call_id
-            assert wire_results[0]["content"] == result.text
+            assert untimed_result(wire_results[0]["content"]) == result.text
             assert all(turn.source != "tool_error" for turn in session.messages)
             assert all(call.args[1] != "tool_error" for call in system_turn.call_args_list)
 
@@ -12750,7 +12748,7 @@ class TestDeliverWakeNudge:
         assert wake_msg["content"] == ""
         assert "_reminders" not in wake_msg
         sys_turns = [m for m in msgs if m.get("role") == "system"]
-        assert {"role": "system", "_source": "idle_children", "content": "your kids"} in sys_turns
+        assert ("idle_children", "your kids") in [(m["_source"], m["content"]) for m in sys_turns]
 
     def test_foreign_retained_input_does_not_kill_the_wake(self, tmp_db):
         """Round-4 review pin: a persistence-retained FOREIGN queued entry
@@ -12777,7 +12775,7 @@ class TestDeliverWakeNudge:
             session.deliver_wake_nudge_from_queue()
         # The nudge drained onto the synthetic turn...
         sys_turns = [m for m in dicts_from_turns(session.messages) if m.get("role") == "system"]
-        assert {"role": "system", "_source": "idle_children", "content": "your kids"} in sys_turns
+        assert ("idle_children", "your kids") in [(m["_source"], m["content"]) for m in sys_turns]
         # ...and alice's entry is retained, never consumed under bob.
         assert "qa" in session._queued_messages
         assert not any(
@@ -14349,7 +14347,6 @@ def test_task_agent_static_auth_fallback_never_reresolves_as_successor():
     result = session._run_agent(
         [Turn.user("finish the task")],
         tools=[],
-        auto_tools=set(),
         principal_id="user-a",
     )
 
@@ -14411,7 +14408,6 @@ def test_task_agent_defers_pinned_auth_resolution_until_model_admission():
         result = session._run_agent(
             [Turn.user("finish the task")],
             tools=[],
-            auto_tools=set(),
             principal_id="user-a",
         )
 
@@ -14446,7 +14442,6 @@ def test_already_cancelled_task_agent_does_not_resolve_backend_auth():
         session._run_agent(
             [Turn.user("finish the task")],
             tools=[],
-            auto_tools=set(),
             principal_id="user-a",
         )
 
@@ -16126,7 +16121,6 @@ class TestInlineReasoningSeamLanes:
             [Turn.system("You are a test agent."), Turn.user("Report findings.")],
             label="task",
             tools=[],
-            auto_tools=set(),
         )
         assert out == "Sub-agent findings."
 
@@ -16143,7 +16137,6 @@ class TestInlineReasoningSeamLanes:
                 [Turn.system("You are a test agent."), Turn.user("Report findings.")],
                 label="task",
                 tools=[],
-                auto_tools=set(),
             )
 
 
@@ -16161,7 +16154,6 @@ class TestWhitespaceOnlyBlanknessGates:
                 [Turn.system("You are a test agent."), Turn.user("Report findings.")],
                 label="task",
                 tools=[],
-                auto_tools=set(),
             )
 
     def test_web_fetch_whitespace_only_extraction_is_honest_error(self, monkeypatch, tmp_db):

@@ -92,8 +92,9 @@ def render_output_guard_text(meta: dict[str, Any]) -> str:
 # What a label may print as a tool's name: the characters registered names
 # use.  The advisory reaches the model with operator authority, so a name with
 # anything else (a newline in an MCP server's tool name, say) is left out, and
-# the label names the result by position alone.
-_LABEL_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# the label names the result by position alone.  The summarizer's blocks do the
+# same: their first line says which tool a result came from.
+LABEL_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 # Added to an output_guard advisory when the result was cut after the guard read
 # it: the task-agent guard reads past the clip so it can redact a credential
@@ -177,7 +178,7 @@ def output_guard_advisory(
         "redacted": assessment.sanitized is not None,
     }
     if count > 1:
-        label_tool = tool if _LABEL_TOOL_NAME.fullmatch(tool) else ""
+        label_tool = tool if LABEL_TOOL_NAME.fullmatch(tool) else ""
         meta["result"] = {"index": index, "count": count, "tool": label_tool}
     return render_output_guard_text(meta), meta
 
@@ -225,6 +226,7 @@ SYSTEM_TURN_SOURCES: Final = frozenset(
         "denial",
         "completion",
         "compaction_pending",
+        "compaction_resume",
         "idle_children",
         "idle_tasks",
         "watch_triggered",
@@ -255,8 +257,9 @@ def make_system_turn(source: str, content: str, **meta: Any) -> dict[str, Any]:
     ``/history`` projection hand the frontend so it can rebuild per-kind rendering
     (the ``watch_triggered`` card).  Being a ``_``-prefixed key, ``_source_meta``
     is stripped before the LLM wire by ``sanitize_messages`` (and the Anthropic
-    native mid-conversation path copies only ``role`` + ``content``), so the
-    structured fields never reach the model.
+    native mid-conversation path copies only ``role`` + ``content``), so no
+    request holds the structured fields.  Only a compaction reads one for the
+    model: its summary quotes a ``user_interjection``'s ``message``.
 
     ``content`` is stored and — on the native mid-conversation-system path
     (any row with supports_mid_conversation_system) — sent verbatim, so

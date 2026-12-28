@@ -3215,8 +3215,8 @@ async def _interactive_create_post_install(
                 # combined arm stamped idle unconditionally, clobbering the
                 # error row send had just written, so the coord's wait/inspect
                 # (which reads last_error only for state=="error") saw an empty
-                # "successful" turn ("no recent assistant output") and the real
-                # failure stayed invisible until a manual nudge re-ran it.
+                # "successful" turn and the real failure stayed invisible until
+                # a manual nudge re-ran it.
                 # ensure_error_recorded is a no-op when send already recorded
                 # the error in-line (no double state emit) and the recorder when
                 # a pre-try exception bypassed send's handler (so state=error

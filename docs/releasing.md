@@ -1,29 +1,31 @@
 # Release Process
 
 All development integrates on `main`. Feature work and user escalations share
-one development flow; selected fixes are backported to supported stable lines.
+one development flow. Stable branches are kept as historical artifacts of past
+releases and don't receive changes unless that work is funded.
 
 ## Branch Roles
 
 | Branch | Purpose | Release versions |
 |--------|---------|------------------|
 | `main` | Default branch, ongoing development, and source install path | Final releases and pre-releases |
-| `stable/X.Y` | Maintenance of a supported release line | Matching final `X.Y.Z` releases |
+| `stable/X.Y` | Historical artifact of a past release line | Matching final `X.Y.Z` releases, for funded work |
 
 The former `main` became `stable/1.8`, and the former `dev` became `main`.
 The separate `dev` branch is retired and must not be recreated.
 
-Source downloads and the installer target `main`. Users who need the 1.8 line
-must select `stable/1.8` explicitly. Versioned release archives continue to refer
-to their immutable release tags. Archived branches and artifacts may remain
-available after support ends without being active release targets.
+Source downloads and the installer target `main`. The 1.8 code remains available
+on `stable/1.8`. Versioned release archives continue to refer to their immutable
+release tags. Stable branches and their artifacts may remain available without
+being active release targets.
 
 ## Pull Requests and Backports
 
-Features, refactors, dependency updates, and fixes target `main`. Backport a
-focused fix to a supported `stable/X.Y` branch when that line needs it, preserving
-its version metadata and recording the source commit with `git cherry-pick -x`.
-Do not merge ongoing development wholesale into a stable maintenance branch.
+Features, refactors, dependency updates, and fixes target `main`. When a backport
+to a `stable/X.Y` branch is funded, keep it to a focused fix, preserving the
+branch's version metadata and recording the source commit with
+`git cherry-pick -x`. Do not merge ongoing development wholesale into a stable
+branch.
 
 Before backporting, check whether the fix is already present by inspecting the
 code. Generated lockfile changes can make equivalent commits have different
@@ -95,7 +97,8 @@ minor. Continue development on `main`; no new development branch is created.
 
 ### Stable maintenance release
 
-After backporting and validating the selected fixes:
+For funded work on a stable branch, after backporting and validating the selected
+fixes:
 
 ```bash
 git switch stable/1.8
@@ -133,5 +136,5 @@ that the other completed.
 
 ## Dependency Updates
 
-Dependency update automation targets `main`. Backport dependency and supply-chain fixes to supported
-stable lines through the same focused backport process as other fixes.
+Dependency update automation targets `main`. On stable branches, dependency and
+supply-chain fixes are funded work like any other backport.

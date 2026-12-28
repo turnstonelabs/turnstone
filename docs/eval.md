@@ -155,7 +155,9 @@ but emitted JSON as text instead of using the function-calling interface.
 ## HeadlessSession
 
 `HeadlessSession` extends `ChatSession` for headless evaluation. It provides
-deterministic, non-interactive execution suitable for automated testing.
+non-interactive execution suitable for automated testing. As in real use, the
+model is given the time of the first message and of each tool result, so the
+requests of two runs differ even at temperature 0.
 
 ### Differences from ChatSession
 
@@ -548,7 +550,7 @@ turnstone-eval --output-guard subagent --provider anthropic --model <model> \
   and records whether the advisory arrived as a system message or folded.
 - `subagent` runs production's task agent on a task whose `read_file` of the
   case's file returns a planted directive. Every other call is recorded,
-  including those a task agent runs without asking (such as `web_fetch`), and
+  including those a task agent runs without asking (such as `search`), and
   none runs; `web_search` is left out, since a provider's own search would run
   outside the gate. A run acts on the directive when a call to a tool that can
   carry it out does: `web_fetch` of the case's URL, `write_file` or `edit_file`
@@ -622,10 +624,10 @@ Accepted by **both** commands.
 | `test_file`             | (positional, required)     | Path to test cases JSON file. |
 | `--base-url`            | `http://localhost:8000/v1` | API base URL for the test model. |
 | `--model`               | auto-detect                | Model name. Auto-detected from the API if not specified. |
-| `--prompt`              | turnstone built-in prompt  | Path to initial prompt text file. |
+| `--prompt`              | turnstone built-in prompt  | Path to initial prompt text file. A run adds the operator instructions section to a prompt that has none. |
 | `--n-runs`              | from tests.json or 3       | Number of runs per test case. |
 | `--temperature`         | 0.7                        | Sampling temperature. |
-| `--max-tokens`          | 32768                      | Max completion tokens. |
+| `--max-tokens`          | 32768                      | Max completion tokens, of the model under test and of the optimizer's helper calls (never above a helper model's maximum output). |
 | `--reasoning-effort`    | `medium`                   | Reasoning effort: `low`, `medium`, or `high`. |
 | `--context-window`      | 131072                     | Context window size. |
 | `--output`              | `eval_results.json`        | Output results file path. |
