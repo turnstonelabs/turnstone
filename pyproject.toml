@@ -137,6 +137,7 @@ include = [
   "turnstone/deploy/*.yaml",
   "turnstone/deploy/Caddyfile",
   "turnstone/deploy/searxng/settings.yml",
+  "turnstone/deploy/searxng/limiter.toml",
 ]
 
 [tool.pytest.ini_options]

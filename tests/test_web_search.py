@@ -136,8 +136,7 @@ class TestSearXNGClient:
         def handler(request: httpx2.Request) -> httpx2.Response:
             captured["url"] = str(request.url)
             captured["params"] = {
-                key: values[-1]
-                for key, values in parse_qs(request.content.decode()).items()
+                key: values[-1] for key, values in parse_qs(request.content.decode()).items()
             }
             return httpx2.Response(200, json=SEARXNG_JSON)
 

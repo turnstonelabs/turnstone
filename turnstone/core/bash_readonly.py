@@ -319,10 +319,10 @@ def _validate_git(args: list[Token]) -> bool:
         return False
     i = 0
     while i < len(args) and args[i].text.startswith("-"):
-        tok = args[i].text
-        if tok == "--no-pager":
+        flag = args[i].text
+        if flag == "--no-pager":
             i += 1
-        elif tok == "-C":
+        elif flag == "-C":
             if i + 1 >= len(args) or not _is_safe_workspace_dir(args[i + 1].text):
                 return False
             i += 2
