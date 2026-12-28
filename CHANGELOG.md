@@ -11,6 +11,16 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-28]
+
+### Fixed
+
+- **Long answers with code arrive whole in Discord and Slack.** Where a code
+  block went on in the next message, the first one could get a few characters too
+  long. Discord refuses such a message, and the rest of the answer was lost. Some
+  answers with code stopped the gateway for everybody until it was restarted.
+  Messages also no longer end or begin with an empty code box.
+
 ## [2026-12-26]
 
 ### Security

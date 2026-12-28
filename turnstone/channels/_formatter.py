@@ -15,13 +15,19 @@ if TYPE_CHECKING:
     import httpx2
 
 
+def _has_text(chunk: str) -> bool:
+    """Whether *chunk* isn't blank and, if it ends inside a code block, holds some of the code."""
+    if chunk.count("```") % 2 != 0:
+        chunk = chunk.rpartition("```")[2].partition("\n")[2]
+    return bool(chunk.strip())
+
+
 def chunk_message(text: str, max_length: int = 2000) -> list[str]:
     """Split *text* into chunks that fit within *max_length*.
 
-    Respects code-block boundaries: if a fenced code block (````` ```)
-    spans a chunk boundary the current chunk is closed with ````` ``` ``
-    and the next chunk reopens it.  Prefers splitting at newline
-    boundaries, then word boundaries, then hard-splits.
+    Respects code-block boundaries: if a fenced code block (````` ```) spans a chunk boundary the
+    current chunk is closed with ````` ``` `` and the next chunk reopens it.  Prefers splitting at
+    newline boundaries, then word boundaries, then hard-splits.  Drops the line breaks at a split.
     """
     if len(text) <= max_length:
         return [text]
@@ -47,48 +53,43 @@ def chunk_message(text: str, max_length: int = 2000) -> list[str]:
 
     chunks = []
     remaining = text
-    in_code_block = False
+    # What reopens a code block in the next chunk.  Not a part of *remaining*, so that each round
+    # takes at least one character off it.
+    reopen = ""
 
     while remaining:
-        if len(remaining) <= max_length:
-            chunks.append(remaining)
+        if len(reopen) + len(remaining) <= max_length:
+            chunks.append(reopen + remaining)
             break
 
-        # Reserve space for a closing ``` if we're inside a code block.
-        limit = max_length - 4 if in_code_block else max_length
-        limit = max(limit, 1)
-
+        # Reserve space for a closing ``` in case the split falls inside a code block.
+        limit = max(max_length - len(reopen) - 4, 1)
         candidate = remaining[:limit]
 
-        # Prefer a newline boundary.
-        split_idx = candidate.rfind("\n")
-        if split_idx <= 0:
-            # Fall back to a word boundary.
-            split_idx = candidate.rfind(" ")
-        if split_idx <= 0:
-            # Hard split.
-            split_idx = limit
+        # Prefer a newline boundary, then a word boundary, but not one that leaves the chunk blank,
+        # which a chat refuses, or that parts an opening ``` from its code.
+        for boundary in ("\n", " "):
+            split_idx = candidate.rfind(boundary)
+            while split_idx > 0 and not _has_text(reopen + candidate[:split_idx]):
+                split_idx = candidate[:split_idx].rstrip().rfind(boundary)
+            if split_idx > 0:
+                break
+        else:
+            # Hard split, but not inside a ```.
+            split_idx = len(candidate.rstrip("`")) or limit
 
-        chunk = remaining[:split_idx]
+        chunk = reopen + remaining[:split_idx]
         remaining = remaining[split_idx:].lstrip("\n")
-
-        # Track code-block fences in this chunk.
-        fence_count = chunk.count("```")
-        block_open = in_code_block
-
-        if fence_count % 2 != 0:
-            in_code_block = not in_code_block
+        reopen = ""
 
         # If we end inside a code block, close it in this chunk and
-        # reopen in the next.
-        if in_code_block:
+        # reopen in the next, unless the block ends here anyway.
+        if chunk.count("```") % 2 != 0:
             chunk += "\n```"
-            remaining = "```\n" + remaining
-            in_code_block = False
-        elif block_open and fence_count % 2 != 0:
-            # We were inside a code block and the chunk closed it
-            # properly -- nothing extra needed.
-            pass
+            if remaining.lstrip().startswith("```"):
+                remaining = remaining.lstrip()[3:].lstrip("\n")
+            else:
+                reopen = "```\n"
 
         chunks.append(chunk)
 
