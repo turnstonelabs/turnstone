@@ -11,7 +11,7 @@ the same PR as any change to a listed item.
 | LiteLLM discovery | `turnstone/core/model_registry.py` | Discover wildcard model IDs and context-window metadata from a LiteLLM gateway | Upstream the provider behavior |
 | Slack operations | `turnstone/channels/slack/` | Auto-link users and create workstreams for configured alert channels | Convert to supported configuration or upstream |
 | Ops image | `fpm/`, `.github/workflows/fpm-turnstone-ops.yml` | Add operational CLIs, credential wrappers, and publish the derivative image | Permanent deployment layer |
-| Upstream synchronization | `.github/workflows/fpm-upstream-sync.yml` | Keep fork updates reviewable without pushing protected `main` | Permanent fork automation |
+| Upstream synchronization | Manual `turnstone/` PR | Keep fork updates reviewable without granting a bot workflow-write access | Reconsider automation only when a dedicated maintained identity is available |
 
 ## Retired fork workarounds
 
@@ -25,7 +25,8 @@ Do not reintroduce these during an upstream merge:
 
 ## Merge procedure
 
-1. Start from current fork `main` and merge upstream `main` with `--no-ff`.
+1. Start from current fork `main` on a `turnstone/` branch and merge upstream
+   `main` with `--no-ff`.
 2. Resolve each conflict by preserving the active item above or adopting a
    verified upstream replacement, never by selecting an entire file blindly.
 3. Run the focused tests for the affected divergence plus the complete CI
