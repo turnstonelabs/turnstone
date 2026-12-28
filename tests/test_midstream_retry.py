@@ -169,7 +169,7 @@ class TestMidStreamRetry:
         ]
         notice = seq[2][1]
         assert "(ReadError)" in notice
-        assert "(1/2)" in notice
+        assert f"(1/{session._MID_STREAM_RETRIES})" in notice
         assert ("state", "idle") in ui.events
         assert not ui.of("error")
         assert any("stream.retry" in r.message for r in caplog.records)
@@ -177,8 +177,10 @@ class TestMidStreamRetry:
     def test_exhaustion_surfaces_stream_death_wording(self, tmp_db, caplog):
         ui = RecordingUI()
         session = _make_session(ui)
+        attempts = 1 + session._MID_STREAM_RETRIES
         streams = [
-            _dying_stream("a", exc=httpx2.ReadError("[SSL] record layer failure")) for _ in range(3)
+            _dying_stream("a", exc=httpx2.ReadError("[SSL] record layer failure"))
+            for _ in range(attempts)
         ]
         create = arm_session(session, *streams).create_streaming
         with (
@@ -202,8 +204,8 @@ class TestMidStreamRetry:
         # error-state drain wipes them anyway, and an overflow recovered by
         # compact-and-retry would otherwise concatenate dead text into the
         # idle payload).  No commit ever happens.
-        assert ui.kinds().count("stream_end") == 3
-        assert ui.kinds().count("stream_discarded") == 3
+        assert ui.kinds().count("stream_end") == attempts
+        assert ui.kinds().count("stream_discarded") == attempts
         assert ui.kinds().count("turn_committed") == 0
 
     def test_cancel_during_backoff_stops_without_recreate(self, tmp_db):
@@ -273,7 +275,6 @@ class TestMidStreamRetry:
         session = _make_session(ui)
         streams = [
             _dying_stream("x", exc=httpx2.ReadError("wire died")),
-            _dying_stream("y", exc=httpx2.ReadError("wire died again")),
             _good_stream("ok"),
         ]
         create = arm_session(session, *streams).create_streaming
@@ -286,11 +287,11 @@ class TestMidStreamRetry:
         ):
             session.send("test")
 
-        assert create.call_count == 3
+        assert create.call_count == 2
         # Once at the top of send() (the per-send driver), once at the top of
         # every model round (#1359), and once per re-issue in its backoff (#937
         # recreate hardening), which the next round's own refresh backs up.
-        assert refresh.call_count == 6
+        assert refresh.call_count == 4
 
     def test_retry_window_restarts_spinner(self, tmp_db):
         ui = RecordingUI()

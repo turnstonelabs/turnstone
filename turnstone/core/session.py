@@ -91,7 +91,6 @@ from turnstone.core.completion_recovery import (
     BACKEND_STREAM_EXC_NAMES,
     BACKEND_TIMEOUT_EXC_NAMES,
     BACKEND_TRANSIENT_EXC_NAMES,
-    MAX_COMPLETION_REISSUES,
     CompletionRecovery,
     CompletionRecoveryError,
     EmptyCompletionError,
@@ -10296,8 +10295,10 @@ class ChatSession:
     # Mid-stream re-issues of the interactive turn after a wire death DURING
     # body iteration (see _stream_response) — the consumer-side twin of
     # model_turn's _DRAIN_RETRIES, distinct from the creation-time
-    # _MAX_RETRIES above.
-    _MID_STREAM_RETRIES = MAX_COMPLETION_REISSUES
+    # A visible stream retry repeats the entire prompt, which can contain
+    # hundreds of thousands of tokens. One reissue is enough to recover a
+    # transient disconnect without amplifying an overloaded inference host.
+    _MID_STREAM_RETRIES = 1
     _RETRY_BASE_DELAY = 1.0  # seconds
 
     def _get_health_tracker(self) -> BackendHealthTracker | None:
