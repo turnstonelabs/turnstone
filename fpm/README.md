@@ -21,15 +21,13 @@ Cosign (keyless) and include an SPDX SBOM attestation.
 
 ## Automation
 
-The fork follows a review-first upstream update process:
+The fork follows a simple review-first upstream update process:
 
-- Upstream source updates are merged on a `turnstone/` branch and submitted as
-  pull requests. `main` is not an automation staging branch.
-- Automated synchronization must never weaken the `main` ruleset or publish an
-  unreviewed image. A failed merge leaves `main` and all mutable image tags
-  unchanged.
-- Ops image publication remains in `.github/workflows/fpm-turnstone-ops.yml`
-  and builds from reviewed `main`.
+- Upstream synchronization is performed manually on a `turnstone/` branch and
+  submitted as a pull request. This keeps automation simple and avoids granting
+  a bot permission to modify workflow files or bypass protected `main`.
+- Ops image publication remains in `.github/workflows/fpm-turnstone-ops.yml`.
+  It runs after successful `main` CI, or by manual dispatch from `main`.
 
 1. Checks out the reviewed fork `main`, reads the Turnstone version from
    `pyproject.toml` (static `version = "..."`), resolves the upstream
@@ -38,7 +36,20 @@ The fork follows a review-first upstream update process:
 2. Smoke-tests the image (`turnstone` user, all CLIs, entrypoint) and pushes to
    `ghcr.io/fpm-git/turnstone-ops` (GHCR login uses the built-in `GITHUB_TOKEN`
    with job-level `packages: write`, same as the openbao fork).
-3. Signs the digest with keyless Cosign and verifies it.
+3. Signs the exact image digest with keyless Cosign, verifies it, and only then
+   promotes `latest` and `<version>-fpm`.
+
+To synchronize with upstream:
+
+```sh
+git fetch origin upstream
+git switch -c turnstone/upstream-sync-YYYY-MM-DD origin/main
+git merge --no-ff upstream/main
+```
+
+Resolve conflicts according to `fpm/DIVERGENCE.md`, run CI locally, and open a
+reviewed pull request. Merge with a merge commit so upstream ancestry remains
+available for the next synchronization.
 
 Build-arg defaults in `fpm/Dockerfile` are the verified 2026-12-20 releases
 (`KUBECTL_VERSION=v1.36.5`, `HELM_VERSION=v4.3.3`, `KUSTOMIZE_VERSION=v5.8.3`,

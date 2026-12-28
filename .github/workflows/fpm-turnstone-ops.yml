@@ -1,197 +1,160 @@
 name: Floatplane Turnstone ops image
 
-# Builds ghcr.io/fpm-git/turnstone-ops: the pinned upstream Turnstone image plus
-# this fork's Python source, Floatplane ops CLIs, and observability wrappers
-# (fpm/Dockerfile). Also keeps this fork's main in sync with upstream.
-#
-# Triggers:
-#   push (main, source/fpm, or this file) - rebuild only, no upstream merge
-#   schedule (daily)                  - merge upstream main into fork main, then rebuild
-#   workflow_dispatch                 - same as schedule; optional turnstone_version
-
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "fpm/**"
-      - "turnstone/**"
-      - "docker/**"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/fpm-turnstone-ops.yml"
-  schedule:
-    - cron: "23 6 * * *"
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      turnstone_version:
-        description: Turnstone version without the v prefix; blank uses the version in pyproject.toml
-        required: false
-        type: string
 
-# One run at a time per event class; never cancel a build mid-push (an
-# interrupted multi-tag push can leave :latest moved and :<version> stale).
 concurrency:
-  group: fpm-turnstone-ops-${{ github.repository }}-${{ github.event_name }}
+  group: fpm-turnstone-ops
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 env:
-  # Upstream project: the ghcr image ghcr.io/turnstonelabs/turnstone:<version>.
   UPSTREAM_REPO: turnstonelabs/turnstone
-  UPSTREAM_REF: main
-  # ghcr package built by this workflow: ghcr.io/<owner>/turnstone-ops.
   IMAGE: ghcr.io/${{ github.repository_owner }}/turnstone-ops
 
 jobs:
-  sync-upstream:
-    name: Sync upstream
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Merge upstream main
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch upstream "${UPSTREAM_REF}"
-          if git merge-base --is-ancestor "upstream/${UPSTREAM_REF}" HEAD; then
-            echo "Fork main already contains upstream/${UPSTREAM_REF}"
-            exit 0
-          fi
-          git merge --no-edit "upstream/${UPSTREAM_REF}"
-          git push origin main
-
   build:
-    name: Build and publish
-    needs:
-      - sync-upstream
-    # Run on push/un-dispatch (sync skipped), and after a successful or
-    # skipped sync. A failed merge must not publish an image from the old tree.
-    if: always() && (needs.sync-upstream.result == 'success' || needs.sync-upstream.result == 'skipped')
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (
+        github.event_name != 'workflow_run' ||
+        (
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
       id-token: write
-      attestations: write
     steps:
-      - name: Checkout latest main
+      - name: Checkout exact source revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Select Turnstone version
-        id: version
-        env:
-          REQUESTED_VERSION: ${{ inputs.turnstone_version }}
+      - name: Resolve immutable source and base references
+        id: refs
         run: |
-          if [ -n "$REQUESTED_VERSION" ]; then
-            version="${REQUESTED_VERSION#v}"
-          else
-            version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n1)"
-          fi
-          test -n "$version"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          # The commit actually built (after a sync push it differs from github.sha).
-          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve upstream image digest
-        id: base
-        run: |
-          ref="ghcr.io/${UPSTREAM_REPO}:${{ steps.version.outputs.version }}"
-          digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          test -n "$digest"
-          echo "ref=${ref}@${digest}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n1)"
+          revision="$(git rev-parse HEAD)"
+          base_tag="ghcr.io/${UPSTREAM_REPO}:${version}"
+          base_digest="$(docker buildx imagetools inspect "$base_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          case "$base_digest" in
+            sha256:*) ;;
+            *) echo "::error::Unable to resolve immutable upstream digest for $base_tag"; exit 1 ;;
+          esac
+          short_revision="${revision:0:12}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "base_ref=${base_tag}@${base_digest}" >> "$GITHUB_OUTPUT"
+          echo "immutable_tag=${version}-sha-${short_revision}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          # Built-in token (job-level `packages: write`), same as the openbao
-          # fork's fpm-openbao.yml. A fine-grained PAT cannot be used with GHCR.
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Image metadata
-        id: metadata
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=raw,value=${{ steps.version.outputs.version }}
-            type=raw,value=${{ steps.version.outputs.version }}-${{ steps.version.outputs.revision }}
-            type=raw,value=latest
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
-            org.opencontainers.image.revision=${{ steps.version.outputs.revision }}
+      - name: Check immutable tag
+        id: existing
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${{ steps.refs.outputs.immutable_tag }}"
+          if digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Build and push
+      - name: Build and push immutable tag
         id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        if: steps.existing.outputs.present != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: fpm/Dockerfile
           push: true
           platforms: linux/amd64
           build-args: |
-            TURNSTONE_BASE=${{ steps.base.outputs.ref }}
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
+            TURNSTONE_BASE=${{ steps.refs.outputs.base_ref }}
+          tags: ${{ env.IMAGE }}:${{ steps.refs.outputs.immutable_tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.refs.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.refs.outputs.revision }}
+            org.opencontainers.image.base.name=ghcr.io/${{ env.UPSTREAM_REPO }}:${{ steps.refs.outputs.version }}
+            org.opencontainers.image.base.digest=${{ steps.refs.outputs.base_ref }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: mode=max
           sbom: true
 
-      - name: Smoke test amd64 image
+      - name: Smoke test exact image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
         run: |
-          image="${IMAGE}@${{ steps.build.outputs.digest }}"
+          set -euo pipefail
+          image="${IMAGE}@${IMAGE_DIGEST}"
+          docker pull "$image"
           docker run --rm --entrypoint /bin/sh "$image" -ec \
             'id turnstone && for b in tini kubectl helm kustomize kubeconform yq logcli promtool gh gh-bin prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
-          # GitHub wrappers: /usr/local/bin/gh is the fpm wrapper around gh-bin, /usr/local/bin/git the
-          # git wrapper; with no token mounted they must still run the real CLIs unchanged.
           docker run --rm --entrypoint /bin/sh "$image" -ec \
             'test -x /usr/local/bin/gh && test -x /usr/local/bin/git && test -x /usr/local/bin/gh-bin && gh --version >/dev/null && git --version >/dev/null'
-          docker run --rm --entrypoint /bin/sh "$image" -ec 'test -x /usr/local/bin/entrypoint.sh'
+          docker run --rm --entrypoint /bin/sh "$image" -ec \
+            'test -x /usr/local/bin/entrypoint.sh'
           docker run --rm --entrypoint /bin/sh "$image" -ec \
             'grep -q "discovery_base_url" /app/turnstone/core/model_registry.py'
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Sign and verify image
+      - name: Sign and verify exact digest
         env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
         run: |
-          cosign sign --yes "${IMAGE}@${IMAGE_DIGEST}"
+          set -euo pipefail
+          image="${IMAGE}@${IMAGE_DIGEST}"
+          cosign sign --yes "$image"
           cosign verify \
             --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
             --certificate-identity-regexp="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/fpm-turnstone-ops.yml@.*" \
+            "$image"
+
+      - name: Promote mutable tags by verified digest
+        env:
+          IMAGE_DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --prefer-index=false \
+            --tag "${IMAGE}:latest" \
+            --tag "${IMAGE}:${{ steps.refs.outputs.version }}-fpm" \
             "${IMAGE}@${IMAGE_DIGEST}"
 
       - name: Write job summary
         run: |
           {
             echo "### ${IMAGE}"
-            echo ""
-            echo "- Turnstone version: \`${{ steps.version.outputs.version }}\`"
-            echo "- Revision: \`${{ steps.version.outputs.revision }}\`"
-            echo "- Upstream base: \`${{ steps.base.outputs.ref }}\`"
-            echo "- Digest: \`${IMAGE}@${{ steps.build.outputs.digest }}\`"
+            echo
+            echo "- Turnstone version: \`${{ steps.refs.outputs.version }}\`"
+            echo "- Revision: \`${{ steps.refs.outputs.revision }}\`"
+            echo "- Immutable tag: \`${{ steps.refs.outputs.immutable_tag }}\`"
+            echo "- Upstream base: \`${{ steps.refs.outputs.base_ref }}\`"
+            echo "- Digest: \`${IMAGE}@${{ steps.existing.outputs.digest || steps.build.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
