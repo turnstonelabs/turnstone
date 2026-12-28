@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import signal
+import textwrap
+from typing import TYPE_CHECKING
+
 import pytest
 
 from tests._channel_markup import FORGED_TEXT, as_one_line, unescape, unescaped_markup
@@ -13,12 +17,52 @@ from turnstone.channels._formatter import (
     truncate,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 # ---------------------------------------------------------------------------
 # chunk_message
 # ---------------------------------------------------------------------------
 
 
+def _shown(*messages: str) -> list[tuple[str, bool]]:
+    """Every visible character of *messages*, and whether a chat shows it as code."""
+    return [
+        (char, i % 2 == 1)
+        for message in messages
+        for i, part in enumerate(message.split("```"))
+        for char in part
+        if not char.isspace()
+    ]
+
+
+def _assert_arrives_whole(answer: str, limit: int) -> None:
+    """A chat with *limit* takes every message, and together they show *answer*, code as code."""
+    messages = chunk_message(answer, max_length=limit)
+    for message in messages:
+        assert message.strip() and len(message) <= limit
+        _, *blocks = message.split("```")
+        assert len(blocks) % 2 == 0, f"Unmatched code fence in message: {message!r}"
+        for code in blocks[::2]:
+            # Behind the opening ``` and its language.
+            assert code.partition("\n")[2].strip(), f"Block without its code: {message!r}"
+    assert _shown(*messages) == _shown(answer)
+
+
 class TestChunkMessage:
+    @pytest.fixture(autouse=True)
+    def _ends(self) -> Iterator[None]:
+        """A split that never ends fails its test, where it would hang the whole run."""
+
+        def stop(*_: object) -> None:
+            raise TimeoutError("chunk_message didn't end")
+
+        previous = signal.signal(signal.SIGALRM, stop)
+        signal.alarm(5)
+        yield
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
     def test_empty_string(self) -> None:
         assert chunk_message("") == [""]
 
@@ -69,6 +113,36 @@ class TestChunkMessage:
         for chunk in chunks:
             fence_count = chunk.count("```")
             assert fence_count % 2 == 0, f"Unmatched code fence in chunk: {chunk!r}"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            pytest.param(
+                "Here it is:\n```json\n{" + '"a": 1, ' * 500 + "}\n```\nDone.", id="long line"
+            ),
+            pytest.param("```\n" + "x" * 5000 + "\n```", id="long line without a space"),
+            pytest.param("\n\n```json\n" + "x" * 5000 + "\n```", id="line breaks first"),
+            pytest.param(
+                "1. Save this:\n   ```json\n   " + "x" * 5000 + "\n   ```\n2. Start it.",
+                id="inside a list",
+            ),
+            pytest.param("```\n" + "a line\n" * 900 + "```", id="short lines"),
+            pytest.param("```\n" + "x" * 3986 + "\n```", id="last message at the limit"),
+        ],
+    )
+    def test_long_code_arrives_whole(self, answer: str) -> None:
+        _assert_arrives_whole(answer, 2000)
+
+    def test_a_long_line_of_code_is_cut_between_words(self) -> None:
+        messages = chunk_message("```\n" + "number " * 900 + "\n```", max_length=2000)
+        assert set(" ".join(messages).replace("```", "").split()) == {"number"}
+
+    def test_a_message_can_end_anywhere_in_a_block(self) -> None:
+        blocks = ("```python\n" + "a line of code\n" * 3 + "```\n") * 3
+        for size in range(1900, 2000):
+            _assert_arrives_whole("x" * size + "\n" + blocks, 2000)
+            _assert_arrives_whole("x" * size + "\n" + textwrap.indent(blocks, "   "), 2000)
+            _assert_arrives_whole("```\n" + "x" * size + "```\n" + blocks, 2000)
 
     def test_custom_max_length(self) -> None:
         text = "hello world"
