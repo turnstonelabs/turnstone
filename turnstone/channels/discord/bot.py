@@ -61,14 +61,22 @@ def _risk_rank(verdict: dict[str, Any]) -> int:
     return _RISKS.index(risk) if risk in _RISKS else _MEDIUM
 
 
-def _question_color(ranks: Iterable[int]) -> discord.Color:
-    """The colour of a question about calls of these risks: one Approve runs them all, so the
-    strictest counts."""
+def _part_hidden(text: str | None) -> bool:
+    """Whether *text*, a question's, warns that redaction hides part of a call."""
+    from turnstone.channels._formatter import REDACTION_WARNING
+
+    return REDACTION_WARNING in (text or "")
+
+
+def _question_color(ranks: Iterable[int], text: str | None) -> discord.Color:
+    """The colour of a question with this *text* about calls of these risks: one Approve runs them
+    all, so the strictest counts, and a part that nobody sees is never green."""
     import discord
 
     color = discord.Color
     by_rank = (color.green(), color.orange(), color.red(), color.dark_red())
-    return by_rank[max(ranks, default=_MEDIUM)]
+    rank = max(ranks, default=_MEDIUM)
+    return by_rank[max(rank, _MEDIUM) if _part_hidden(text) else rank]
 
 
 def _add_verdict(
@@ -781,7 +789,7 @@ class TurnstoneBot:
             embed = discord.Embed(
                 title="Tool Approval Required",
                 description=text,
-                color=_question_color(rank for rank, _ in rated),
+                color=_question_color((rank for rank, _ in rated), text),
             )
             for _, item in rated:
                 verdict = item.get("heuristic_verdict")
@@ -798,7 +806,8 @@ class TurnstoneBot:
                 route.get("channel_user_id", "") if route is not None else _thread_owner_id(thread)
             )
             embed.set_footer(text=f"{ws_id}|{cycle_id}|{owner_id}")
-            msg = await thread.send(embed=embed, view=ApprovalView(self)._view)
+            view = ApprovalView(self, part_hidden=_part_hidden(text))._view
+            msg = await thread.send(embed=embed, view=view)
             risks = {str(it["call_id"]): rank for rank, it in rated if it.get("call_id")}
             self._pending_approval_msgs[(ws_id, cycle_id)] = (msg, risks)
 
@@ -839,7 +848,7 @@ class TurnstoneBot:
             if risks:
                 before = risks[event.call_id]
                 risks[event.call_id] = max(before, rank) if before >= _HIGH else rank
-            embed.color = _question_color(risks.values() or [rank])
+            embed.color = _question_color(risks.values() or [rank], embed.description)
             _add_verdict(embed, f"Judge Verdict: {name}", verdict_data, fields=25, length=6000)
             try:
                 await approval_msg.edit(embed=embed)

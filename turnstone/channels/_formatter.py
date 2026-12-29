@@ -11,9 +11,12 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from turnstone.ui.colors import visible
+from turnstone.core.output_guard import redact_credentials
+from turnstone.ui.colors import PROSE_PREVIEWS, visible
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import httpx2
 
 
@@ -98,6 +101,55 @@ def chunk_message(text: str, max_length: int = 2000) -> list[str]:
     return chunks
 
 
+# Each backtick that follows two others gets a zero-width space before it, so no run of
+# backticks, however long, holds a fence delimiter.  Splicing each disjoint triple instead left
+# one in a run of five.
+_FENCE_RUN = re.compile(r"(?<=``)`")
+
+
+def break_fences(text: str) -> str:
+    """*text* with nothing left in it that could end the code block around it."""
+    return _FENCE_RUN.sub("\u200b`", text)
+
+
+def fenced(text: str) -> str:
+    """*text* as a Discord code block, where nothing in it renders."""
+    return f"```\n{break_fences(text)}\n```"
+
+
+def cut_to_fit(text: str, length: int, shown: Callable[[str], str]) -> str:
+    """*text* as *shown* puts it, in at most *length* characters, saying how many are missing."""
+    result, end = shown(text), len(text)
+    while len(result) > length and end:
+        end = min(end - 1, end * max(length - 50, 0) // len(result))
+        missing = f" \u2026 {len(text) - end:,} more characters in the web UI"
+        result = shown(text[:end]) + missing
+    return result
+
+
+# Beside the name of a call that ``redacted`` changed.
+REDACTION_NOTE = " (redacted)"
+# At the top of a question about such a call.  A rule can hide more than a secret, such as all of a
+# quoted value, and the call runs as it was written.
+REDACTION_WARNING = "\U0001f7e0 Approve runs the unredacted call."
+
+
+def asks(item: dict[str, Any]) -> bool:
+    """Whether a person decides about *item*: it waits for an approval and wasn't refused."""
+    return bool(item.get("needs_approval") and not item.get("error"))
+
+
+def redacted(item: dict[str, Any]) -> dict[str, Any]:
+    """*item* without the credentials in its texts: a chat's servers and its other members read a
+    question too."""
+    texts = {key: item[key] for key in ("approval_label", "header", "preview") if item.get(key)}
+    return {**item, **{key: redact_credentials(str(text)) for key, text in texts.items()}}
+
+
+# A Discord embed's text takes 4,096 characters, and one Approve runs every call of a question.
+_QUESTION_LENGTH = 4000
+
+
 def format_approval_request(items: list[dict[str, Any]]) -> str:
     """Format tool-approval *items* into a human-readable message.
 
@@ -105,34 +157,52 @@ def format_approval_request(items: list[dict[str, Any]]) -> str:
     ``approval_label``, ``header``.  Falls back to the nested
     ``function.name`` format for compatibility.
     """
-    lines: list[str] = ["**Tool approval required:**"]
-    for item in items:
-        # Server SSE format: top-level func_name / preview
-        name = item.get("func_name") or item.get("approval_label", "")
-        if not name:
-            # Fallback: nested function.name (SDK / older format)
-            func = item.get("function", {})
-            name = func.get("name", "unknown")
-        preview = item.get("preview", "")
-        if not preview:
-            args = item.get("function", {}).get("arguments", "")
-            if isinstance(args, dict):
-                args = json.dumps(args, ensure_ascii=False)
-            preview = str(args)
-        preview = escape_inline(preview, max_length=200)
-        # The command shows as written, uncut: Discord would hide ``b`` in ``a || b || c`` as a
-        # spoiler, and the approver has to see the whole header.
-        header = escape_inline(str(item.get("header") or ""), max_length=None)
-        # The name sits in a code span, where a backslash escapes nothing, so no backtick of its
-        # own may end the span early (an unknown tool's name is whatever the model sent).
-        name = truncate(" ".join(visible(name).splitlines()).replace("`", "'"), 100)
-        if header:
-            lines.append(f"\u2022 `{name}`: {header}")
-        elif preview:
-            lines.append(f"\u2022 `{name}`: {preview}")
-        else:
-            lines.append(f"\u2022 `{name}`")
-    return "\n".join(lines)
+    shown = [redacted(item) for item in items]
+    notes = [REDACTION_NOTE if new != old else "" for new, old in zip(shown, items, strict=True)]
+    head = ["**Tool approval required:**"]
+    length = _QUESTION_LENGTH
+    if any(note and asks(item) for note, item in zip(notes, items, strict=True)):
+        head.insert(0, REDACTION_WARNING)
+        length -= len(REDACTION_WARNING)
+    entries = [_question_entry(*call, length) for call in zip(shown, notes, strict=True)]
+    if len("\n".join(entries)) > length:
+        share = max(length // len(items) - 1, 100)
+        entries = [_question_entry(*call, share) for call in zip(shown, notes, strict=True)]
+    left_out = 0
+    while len("\n".join(entries)) > length:
+        left_out += 1
+        entries[len(items) - left_out :] = [f"\u2026and {left_out} more, in the web UI"]
+    return "\n".join([*head, *entries])
+
+
+def _question_entry(item: dict[str, Any], note: str, length: int) -> str:
+    """One call of a question, in about *length* characters: its name, and what decides about it."""
+    # Server SSE format: top-level func_name / preview
+    name = item.get("func_name") or item.get("approval_label", "")
+    if not name:
+        # Fallback: nested function.name (SDK / older format)
+        func = item.get("function", {})
+        name = func.get("name", "unknown")
+    preview = item.get("preview", "")
+    if not preview:
+        args = item.get("function", {}).get("arguments", "")
+        if isinstance(args, dict):
+            args = json.dumps(args, ensure_ascii=False)
+        preview = redact_credentials(str(args))
+    header = str(item.get("header") or "")
+    # The name sits in a code span, where a backslash escapes nothing, so no backtick of its
+    # own may end the span early (an unknown tool's name is whatever the model sent).
+    name = truncate(" ".join(visible(name).splitlines()).replace("`", "'"), 100)
+    entry = f"\u2022 `{name}`{note}"
+    if not header:
+        return f"{entry}: {escape_inline(preview, max_length=200)}" if preview else entry
+    below = visible(preview, prose=name in PROSE_PREVIEWS) if asks(item) else ""
+    # The command shows as written: Discord would hide ``b`` in ``a || b || c`` as a spoiler.
+    room = (length - len(entry)) // (2 if below else 1)
+    entry += ": " + cut_to_fit(header, room, lambda text: escape_inline(text, max_length=None))
+    if below:
+        entry += "\n" + cut_to_fit(below, length - len(entry) - 1, fenced)
+    return entry
 
 
 def format_verdict(verdict: dict[str, Any]) -> str:
@@ -150,7 +220,7 @@ def format_verdict(verdict: dict[str, Any]) -> str:
     # The summary is model-authored: the judge's own words, or a heuristic template quoting
     # the call's arguments.  One escaped line behind a label it can't change, it can't add a
     # line, markup or a link to the card an approver acts on, or pass for the verdict line.
-    summary = escape_inline(str(verdict.get("intent_summary") or ""))
+    summary = escape_inline(redact_credentials(str(verdict.get("intent_summary") or "")))
     tier = verdict.get("tier", "")
 
     emoji_map = {

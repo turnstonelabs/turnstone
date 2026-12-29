@@ -139,6 +139,15 @@ retired. See [the release process](docs/releasing.md).
   one Approve runs all of its calls and another was rated HIGH. A question is
   now as red as its strictest call, and a rule's HIGH stays when the judge rates
   the same call lower.
+- **Discord and Slack show the text of a question, not only its first line.**
+  Discord showed a call's header alone, so an MCP call without its values, a
+  watch without its command and a script by its first line. Slack showed a file
+  change without its path. Both now show the header and the text below it. What
+  doesn't fit a card is counted there, whole calls too, and the web UI has all of
+  it. A question with a very long command is no longer refused by Discord.
+  Credentials that Turnstone recognizes are redacted in a question and in its
+  verdicts there, as in the web UI. A question with a hidden part warns in orange
+  that Approve runs that part too, and its Approve button isn't green.
 
 ## [2026-12-26]
 
