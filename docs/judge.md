@@ -631,6 +631,12 @@ exactly one of these markers holds no secret, so text redacted once, such as a
 child's tool result that `inspect_workstream` reads back, is not reported as a
 credential leak again.
 
+The main loop cuts a long result to its share of the context before the guard
+reads it. No pattern matches what a cut leaves of a private key or a token, so
+the loop puts the marker in its place while the rest of the credential is still
+at hand, and the guard reports it like a whole one. With `redact_secrets` off
+the piece stays, and the finding still reports it.
+
 A URL query or fragment parameter named `token`, `access_token`,
 `refresh_token`, `id_token`, `auth_token`, `api_token`, `session_token`,
 `bearer_token` or `secret_token` (also without the underscore, as in

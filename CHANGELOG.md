@@ -28,6 +28,13 @@ retired. See [the release process](docs/releasing.md).
   whitespace and took the others with it. So the value of a `DB_PASSWORD` behind
   `LANG=C` reached the model without a finding. The guard now reads on inside a
   harmless value, and the browser's copy of the rules does the same.
+- **A key or token that the cut of a long tool result runs through no longer
+  reaches the model in pieces.** The main loop cuts a result to its share of the
+  context before the output guard reads it. What a cut left of a private key or
+  a token matched no pattern, so it passed without a finding. It is now redacted
+  and reported like a whole one, and the text beside it stays. A result whose
+  cuts run through one long key also keeps the marker that says how much is
+  missing.
 
 ### Fixed
 

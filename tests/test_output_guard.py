@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import random
+import string
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -12,13 +15,22 @@ from turnstone.core.output_guard import (
     JUDGE_SYMBOLS,
     MAX_CITED_RANGES,
     MAX_JUDGE_SYMBOLS,
+    CutText,
     evaluate_output,
     judge_symbol,
     merge_guard_display_payload,
     project_model_finding,
+    redact_at_cuts,
     redact_credentials,
     surviving_line_ranges,
 )
+from turnstone.core.truncation import truncate_text
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from turnstone.core.output_guard import OutputAssessment
+    from turnstone.core.truncation import TruncationResult
 
 
 class TestBenignOutput:
@@ -1057,6 +1069,261 @@ def test_each_string_gets_what_is_left_of_the_document_budget(monkeypatch) -> No
     monkeypatch.setattr(output_guard, "evaluate_output", spy)
     real(json.dumps(["a", "b", "c", "d", "e"]), json_document=True, budget_seconds=1.0)
     assert budgets == pytest.approx([1.0, 0.7, 0.4, 0.1])
+
+
+# -- Credentials that a cut runs through ------------------------------------
+
+_random = random.Random(1074)
+
+
+def _made_up(chars: int) -> str:
+    return "".join(_random.choices(string.ascii_letters + string.digits, k=chars))
+
+
+_PASSWORD, _TOKEN = _made_up(16), _made_up(40)
+_KEY_LINES = [_made_up(64), _made_up(27) + "="]
+_PEM = "\n".join(["-----BEGIN PRIVATE KEY-----", *_KEY_LINES, "-----END PRIVATE KEY-----"]) + "\n"
+# Of these nobody may see six characters, wherever a cut runs.
+_PIECES = {
+    secret[i : i + 6] for secret in (_PASSWORD, _TOKEN, *_KEY_LINES) for i in range(len(secret) - 5)
+}
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _cut_off_key(name: str) -> str:
+    """What ``grep -A1`` prints of a key file: no END line."""
+    return f"{name}:-----BEGIN PRIVATE KEY-----\n{name}-{_KEY_LINES[0]}\n--\n"
+
+
+# No rule lists the last name, so only the GCP_KEY= in front tells that this is a secret.
+_SERVICE_ACCOUNT = {
+    "type": "service_account",
+    "project_id": "shop",
+    "private_key_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+    "private_key": _PEM,
+    "client_email": "svc@shop.example",
+    "session": _TOKEN,
+}
+# Files as people have them, and ordinary words of each.
+FILES_WITH_SECRETS = {
+    ".env": (
+        f"LANG=C\nTLS_KEY={json.dumps(_PEM)}\nAPI_TOKEN={_TOKEN}\n"
+        f"DATABASE_URL=postgresql://svc:{_PASSWORD}@db:5432/app\nTZ=UTC\n",
+        "LANG=C TLS_KEY API_TOKEN DATABASE_URL TZ=UTC",
+    ),
+    ".env, a key with line breaks": (
+        f'LANG=C\nexport TLS_KEY="{_PEM}"\nPORT=8080\n',
+        "LANG=C export TLS_KEY PORT=8080",
+    ),
+    ".env, a service account": (
+        f"LANG=C\nGCP_KEY={_compact(_SERVICE_ACCOUNT)}\nPORT=8080\n",
+        "LANG=C GCP_KEY PORT=8080",
+    ),
+    "PEM": (f"subject=shop\n{_PEM}issuer=ca.example\n", "subject=shop issuer=ca.example"),
+    "cut-off keys": ("".join(map(_cut_off_key, ["a", "b", "c"])) + _PEM + "done\n", "done"),
+    "a container's log": (
+        "".join(
+            _compact({"log": line, "stream": "stdout", "time": "2025-12-25T10:00:00.123456789Z"})
+            + "\n"
+            for line in ["starting\n", *_PEM.splitlines(keepends=True), "ready\n"]
+        ),
+        "starting ready",
+    ),
+    "JSON": (
+        json.dumps({"name": "shop", "password": _PASSWORD, "tls": _PEM, "port": 8080}, indent=2),
+        "name shop password port 8080",
+    ),
+    "one-line JSON": (
+        _compact(
+            [
+                {"url": "http://inventory:8080/api", "mail": "ops@example.com"},
+                {"dsn": f"amqp://svc:{_PASSWORD}@mq/v", "env": ["LANG=C", f"API_KEY={_TOKEN}"]},
+                {"set": f"MODE=a,DB_PASSWORD={_PASSWORD},TZ=UTC", "token": _TOKEN, "port": 8080},
+            ]
+        ),
+        "inventory:8080/api ops@example.com dsn mq/v LANG=C API_KEY MODE=a DB_PASSWORD TZ=UTC port",
+    ),
+    "one-line CSV": (
+        f"id,1,DB_PASSWORD={_PASSWORD}," + ",".join(f"word{i:03d}" for i in range(50)),
+        "id,1 DB_PASSWORD word000 word001 word025 word049",
+    ),
+    "a log": (
+        f"10:01 GET /cb?state=ready&access_token={_TOKEN}&lang=en 200\n"
+        f"10:02 headers {{'Authorization': 'Bearer {_TOKEN}'}}\n"
+        f"10:03 body {{'user': 'svc', 'password': '{_PASSWORD}'}} accepted\n10:04 done\n",
+        "10:01 state=ready lang=en 10:02 headers 10:03 user svc accepted 10:04 done",
+    ),
+}
+
+# The guard itself leaves a secret in these, and a cut may not show more of it.
+FILES_WITH_A_SECRET_THE_GUARD_MISSES = {
+    "a cut-off key in front of other text": (
+        f"==> a.pem <==\n{_cut_off_key('a')}==> b.conf <==\nLANG=C\n\n==> c.pem <==\n{_PEM}"
+    ),
+    "JSON with spaces in .env": f'LANG=C\nAPP_KEY={{"password": "{_PASSWORD}", "port": 8080}}\n',
+}
+
+_COMMIT = "commit 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b\nDate: Thu Dec 25 10:00:00 2025\n\n    "
+FILES_WITHOUT_SECRETS = {
+    "a git log": (
+        f"{_COMMIT}find -----BEGIN PRIVATE KEY----- in prose\n\n{_COMMIT}cache the rules\n\n"
+        f"{_COMMIT}and -----END PRIVATE KEY----- as well\n\n{_COMMIT}rename a test\n\n"
+    ),
+    "addresses": (
+        '[{"url":"http://inventory:8080","mail":"ops@example.com"},'
+        '{"url":"https://api.example.com/items/1","mail":"ops@example.com"}]\n'
+        "GET http://inventory:8080/items?by=ops@example.com\n"
+        "GET http://shop.example/items?sort=name:up&by=ops@example.com\n"
+        "HTTP_PROXY=http://proxy:3128\0EMAIL=ops@example.com\0LANG=C\0"
+    ),
+    "a quote left open": (
+        'Write "password": " and the value,\nor "token": "" if there is none.\n'
+        "In Python it's 'password': ' and the value,\nor 'token': '' if there is none.\n"
+    ),
+    "settings": "LANG=C\nKEYBOARD=us\nMONKEY=banana\nPATH=/usr/bin\n",
+}
+
+
+def cut_inside(edge: str, text: str, kept: int, limit: int, total: int = 60_000) -> str:
+    """A result of ``total`` characters whose cut at ``limit`` keeps ``kept`` characters of
+    ``text`` at its head or its tail."""
+    plain = 'it\'s "plain" text\n' * (total // 18 + 1)
+    cut = truncate_text(plain[:total], limit)
+    if edge == "head":
+        lead = plain[: cut.head_chars - kept - 1] + "\n"
+        return (lead + text + "\n" + plain)[:total]
+    trail = "\n" + plain[: cut.tail_chars - kept - 1]
+    return plain[: total - len(text) - len(trail) - 1] + "\n" + text + trail
+
+
+def _every_cut(text: str) -> Iterator[tuple[str, TruncationResult, str]]:
+    """``text`` in a result that is cut at each place of it: at the head, then at the tail."""
+    limit = 2 * len(text) + 200
+    for edge in ("head", "tail"):
+        for kept in range(1, len(text)):
+            source = cut_inside(edge, text, kept, limit, limit + 500)
+            place = text[:kept][-30:] + "|" if edge == "head" else "|" + text[-kept:][:30]
+            yield source, truncate_text(source, limit), place
+
+
+def _guarded(text: str, patterns, findings=()) -> tuple[str, OutputAssessment]:
+    """What the model gets of a cut result, and what the guard says of it."""
+    cut = CutText(text)
+    cut.findings = findings
+    assessment = cut.with_findings(evaluate_output(text, patterns=patterns))
+    return assessment.sanitized or text, assessment
+
+
+@pytest.mark.parametrize(
+    ("name", "mode"),
+    [*((name, "configurable") for name in FILES_WITH_SECRETS), ("a log", "builtin")],
+)
+def test_no_place_of_a_cut_leaves_a_piece_of_a_secret(name, mode) -> None:
+    """Where the plain cut left one, the finding says so.  What it left of the text beside the
+    secret, and the marker that tells how much is missing, are still there, and nothing else."""
+    text, words = FILES_WITH_SECRETS[name]
+    patterns = _builtin_registry_patterns() if mode == "configurable" else None
+    left_before = 0
+    for source, cut, place in _every_cut(text):
+        before, _ = _guarded(cut.text, patterns)
+        redacted, findings = redact_at_cuts(cut, source, patterns)
+
+        received, assessment = _guarded(redacted.text, patterns, findings)
+
+        assert not any(piece in received for piece in _PIECES), place
+        assert "chars truncated" in received, place
+        assert not [w for w in words.split() if w in before and w not in received], place
+        assert not [w for w in words.split() if w in received and w not in cut.text], place
+        if any(piece in before for piece in _PIECES):
+            left_before += 1
+            assert assessment.risk_level == "high", place
+    assert left_before
+
+
+@pytest.mark.parametrize(
+    "text",
+    FILES_WITH_A_SECRET_THE_GUARD_MISSES.values(),
+    ids=FILES_WITH_A_SECRET_THE_GUARD_MISSES,
+)
+def test_no_place_of_a_cut_shows_more_than_the_plain_cut(text) -> None:
+    patterns = _builtin_registry_patterns()
+    for source, cut, place in _every_cut(text):
+        before, _ = _guarded(cut.text, patterns)
+        redacted, findings = redact_at_cuts(cut, source, patterns)
+
+        received, assessment = _guarded(redacted.text, patterns, findings)
+
+        pieces_before = {piece for piece in _PIECES if piece in before}
+        pieces = {piece for piece in _PIECES if piece in received}
+        assert pieces <= pieces_before, place
+        assert pieces == pieces_before or assessment.risk_level == "high", place
+
+
+@pytest.mark.parametrize("text", FILES_WITHOUT_SECRETS.values(), ids=FILES_WITHOUT_SECRETS)
+def test_text_without_a_secret_is_cut_as_it_was(text) -> None:
+    patterns = _builtin_registry_patterns()
+    for source, cut, place in _every_cut(text):
+        assert redact_at_cuts(cut, source, patterns) == (cut, []), place
+
+
+@pytest.mark.parametrize("edge", ["head", "tail"])
+def test_a_long_secret_is_found_by_the_other_end_of_it(edge) -> None:
+    secret = _made_up(15_900)
+    source = cut_inside(edge, f'{{"password": "{secret}"}}', 30, 3000)
+
+    redacted, findings = redact_at_cuts(truncate_text(source, 3000), source)
+
+    assert secret[:6] not in redacted.text and secret[-6:] not in redacted.text
+    assert findings[0].flags == ["credential_leak", "json_secret_leak"]
+
+
+@pytest.mark.parametrize(("before", "behind"), [(0, 3000), (3000, 0)])
+def test_a_longer_secret_through_both_cuts_is_found_from_either(before, behind) -> None:
+    """The guard hid it from the plain cut, whose two halves it read as one value."""
+    secret = _made_up(20_000)
+    source = "." * before + f'"password": "{secret}"' + "." * behind
+
+    redacted, _ = redact_at_cuts(truncate_text(source, 10_000), source)
+
+    marker = truncate_text(source, 10_000).marker
+    expected = f'"password": "[REDACTED:secret]"{marker}[REDACTED:secret]"'
+    assert redacted.text == "." * before + expected + "." * behind
+
+
+def test_a_cut_off_key_stays_hidden_when_the_key_at_the_tails_cut_goes() -> None:
+    """``head old.pem``, a build's log and ``cat new.pem``: from the plain cut the guard hid the old
+    key up to the new one's END line, which goes with the new key."""
+    old, new = ([_made_up(64) for _ in range(20)] for _ in range(2))
+    begin, end = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    lead = "\n".join(["$ head old.pem", begin, *old, "$ make", "compiled\n" * 2000, begin]) + "\n"
+    whole_key = "\n".join([*new, end])
+    for kept in range(100, len(whole_key), 100):
+        source = lead + whole_key + "\n" + "." * (3950 - kept)
+        cut = truncate_text(source, 8000)
+        assert end in cut.text and begin not in cut.text[-cut.tail_chars :]
+
+        redacted, findings = redact_at_cuts(cut, source)
+        read = evaluate_output(redacted.text)
+        shown = read.sanitized or redacted.text
+
+        assert not [line for line in old + new if line[:6] in shown or line[-6:] in shown], kept
+        assert "$ make\ncompiled" in shown and cut.marker in shown
+        assert "private_key_leak" in findings[0].flags
+
+
+def test_a_value_redacted_before_is_no_new_finding_at_a_cut() -> None:
+    """A child's result can hold some.  ``DB_PASSWORD=[REDACTED:sec`` alone would be a secret."""
+    text = (
+        "DB_PASSWORD=[REDACTED:secret]\nmysql://svc:[REDACTED:password]@db/app\n"
+        '{"token": "[REDACTED:secret]", "port": 8080}\n'
+    )
+    for source, cut, place in _every_cut(text):
+        redacted, findings = redact_at_cuts(cut, source)
+        assert findings == [], place
+        assert evaluate_output(redacted.text).flags == [], place
 
 
 class TestEncodedPayloads:
