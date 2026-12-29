@@ -75,6 +75,9 @@ retired. See [the release process](docs/releasing.md).
   - When it is stopped, the call says what was done, what failed and what is
     UNKNOWN. Ctrl-C in the terminal now stops a single one too.
   - The tool calls of a conversation no longer include those of its sub-agents.
+- **`turnstone-eval --output-guard subagent` measures a sub-agent as it is now.**
+  It has the prompt, the tools and the loop that a `task_agent` call gives one,
+  so don't compare its rates with those of earlier runs.
 
 ### Fixed
 

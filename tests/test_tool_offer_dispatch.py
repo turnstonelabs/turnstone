@@ -1552,7 +1552,11 @@ _DISPATCH_INTERNALS = {
         ("core/session.py", "ChatSession._prepare_tool_for_principal"),
         ("core/session.py", "ChatSession._safe_prepare_tool"),
     },
-    "_prepare_tool_item": {("core/session.py", "ChatSession._prepare_tool")},
+    "_prepare_tool_item": {
+        ("core/session.py", "ChatSession._prepare_tool"),
+        # Asks its base class whether the call needs approval, and runs none.
+        ("eval/output_guard.py", "GuardEvalSession._prepare_tool_item"),
+    },
     "_tool_preparers": {
         ("core/session.py", "ChatSession._prepare_tool_item"),
         # Words a refusal: whether the refused name is a builtin.

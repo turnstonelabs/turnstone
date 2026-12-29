@@ -367,7 +367,7 @@ def main() -> None:
         help=(
             "Measure the output guard's model-facing advisory: 'judge' scores the LLM "
             "stage's symbols and line citations on planted directives, 'locate' whether a "
-            "model finds the lines an advisory cites, 'subagent' whether a task agent acts "
+            "model finds the lines an advisory cites, 'subagent' whether a sub-agent acts "
             "on a planted directive with and without the advisory, keeping each run's "
             "transcript.  'grade' asks the endpoint's model to grade the transcripts of a "
             "subagent run's results (--grade-input).  Cases ship in "
