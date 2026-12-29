@@ -157,7 +157,8 @@ without exposing unreviewed model output as a tool result.
 
 After `_execute_tools()` returns, the main `send()` loop compacts/truncates
 completed results to the remaining shared budget and then runs the heuristic
-and optional LLM output guard. The task-agent loop deliberately guards the
+and optional LLM output guard. What a cut leaves of a credential is redacted
+first. The task-agent loop deliberately guards the
 observed raw output before applying its size cap, so truncation cannot hide a
 sensitive result from that check. Both loops guard each text part a tool wrote
 into a list result; the only list result today, `read_file` on an image, holds

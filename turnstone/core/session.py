@@ -230,7 +230,14 @@ from turnstone.core.nudge_queue import (
     Entry,
     NudgeQueue,
 )
-from turnstone.core.output_guard import ControllerJSON, ControllerText
+from turnstone.core.output_guard import (
+    CUT_MARGIN_CHARS,
+    ControllerJSON,
+    ControllerText,
+    CutText,
+    redact_at_cuts,
+    without_split_redactions,
+)
 from turnstone.core.pdf import PDF_TEXT_CHAR_CAP
 from turnstone.core.personas import (
     PERSONA_CONFIG_KEYS,
@@ -388,7 +395,7 @@ if TYPE_CHECKING:
         ModelCapabilities,
         StreamChunk,
     )
-    from turnstone.core.output_guard import OutputAssessment
+    from turnstone.core.output_guard import OutputAssessment, OutputGuardPatternDef
     from turnstone.core.output_guard_judge import OutputGuardJudge, OutputJudgeVerdict
     from turnstone.core.rerank import Reranker, RerankHit, RerankLane
     from turnstone.core.storage import ForkCloneSnapshot, LeaseFence
@@ -6816,14 +6823,15 @@ class ChatSession:
         return min(self.tool_truncation, int(remaining_chars * _TOOL_RESULT_SHARE))
 
     def _executor_capture_chars(self) -> int:
-        """Characters a streaming executor retains at each edge of its output.
+        """Characters a streaming executor retains at each edge of its output,
+        besides the margin where the rest of a credential at a cut is found
+        (``CUT_MARGIN_CHARS``).
 
         Half the session cap, rounded up, so the two edges together can render
         any cap the result fold applies on this session and the fold stays the
-        single cut at every size while a capture never holds more than a fold
-        here could show; and never less than a task agent's guard window, so
-        an agent's head clip is never narrower than the window it was guarded
-        over.
+        single cut at every size; and never less than a task agent's guard
+        window, so an agent's head clip is never narrower than the window it was
+        guarded over.
         """
 
         return max((self.tool_truncation + 1) // 2, _AGENT_GUARD_WINDOW_CHARS)
@@ -7005,7 +7013,8 @@ class ChatSession:
         """One result's admission into the batch: the exhaustion test, decided
         once for the floor and the cut alike, its floor and the grace pool left
         after funding it, a re-fit for a tool that can shrink its result whole,
-        then the cut."""
+        then the cut.  A credential that the cut runs through is redacted here,
+        since the output guard can't recognise what is left of it."""
 
         exhausted = self._allowance_is_exhausted(
             output, budget_tokens=budget_tokens, maximum_chars=maximum_chars
@@ -7031,6 +7040,15 @@ class ChatSession:
             exhausted=exhausted,
             marker_factory=_result_marker_factory(tool_name),
         )
+        jc = self._judge_cfg
+        if truncation.marker and jc and jc.output_guard and not isinstance(output, ControllerText):
+            redacted, findings = redact_at_cuts(truncation, output, self._output_guard_patterns())
+            if jc.redact_secrets:
+                truncation = redacted
+            if findings:
+                text = CutText(truncation.text)
+                text.findings = findings
+                truncation = dataclasses.replace(truncation, text=text)
         return truncation, verbatim_pool
 
     def _allowance_is_exhausted(
@@ -14197,16 +14215,13 @@ class ChatSession:
                         and text.count(rendered.marker) == 1
                     ):
                         head, _marker, tail = text.partition(rendered.marker)
-                        text = (
-                            TextProjectionSource(
-                                head, tail, len(head) + len(tail) + rendered.omitted_chars
-                            )
-                            .render(
-                                rendered.limit_chars,
-                                marker_factory=_result_marker_factory(_tc_names.get(tc_id, "")),
-                            )
-                            .text
+                        again = TextProjectionSource(
+                            head, tail, len(head) + len(tail) + rendered.omitted_chars
+                        ).render(
+                            rendered.limit_chars,
+                            marker_factory=_result_marker_factory(_tc_names.get(tc_id, "")),
                         )
+                        text = without_split_redactions(head, tail, again)
                         output = _replace_tool_result_text(output, text)
                     recut.append((_ri, tc_id, output, assessment))
                 guarded_results = recut
@@ -18280,6 +18295,11 @@ class ChatSession:
 
         return cancel_event
 
+    def _output_guard_patterns(self) -> Mapping[str, tuple[OutputGuardPatternDef, ...]] | None:
+        """The rule registry's output-guard patterns, or ``None`` for the built-in ones."""
+        registry = self._rule_registry
+        return registry.output_patterns if registry is not None else None
+
     def _evaluate_output(
         self,
         call_id: str,
@@ -18347,10 +18367,6 @@ class ChatSession:
                 if my_generation
                 else (self._mcp_effective_user_id or "").strip()
             )
-        og_patterns = None
-        rule_reg = self._rule_registry
-        if rule_reg is not None:
-            og_patterns = rule_reg.output_patterns
         jc = self._judge_cfg
         budget = jc.output_guard_budget_seconds if jc is not None else 30.0
         heuristic = evaluate_output(
@@ -18358,11 +18374,13 @@ class ChatSession:
             func_name=func_name,
             call_id=call_id,
             budget_seconds=budget,
-            patterns=og_patterns,
+            patterns=self._output_guard_patterns(),
             trusted_marker_nonce=self._envelope_nonce,
             trusted_sender_label_nonce=self._sender_label_nonce,
             json_document=json_document or isinstance(output, ControllerJSON),
         )
+        if isinstance(output, CutText):
+            heuristic, output = output.with_findings(heuristic), str(output)
         _check_owner()
         wants_redaction = heuristic.sanitized is not None and jc is not None and jc.redact_secrets
         if not wants_redaction:
@@ -26237,9 +26255,11 @@ class ChatSession:
         # stderr record could land inside an unfinished stdout line.  Each
         # capture retains bounded edges, and the two are joined as edges too,
         # so the fold still cuts once against the command's true output size.
+        # The margin at each edge holds the rest of a credential at that cut.
         retention = self._executor_capture_chars()
-        stdout_capture = BoundedTextBuffer(retention)
-        stderr_capture = BoundedTextBuffer(retention)
+        edge = retention + CUT_MARGIN_CHARS
+        stdout_capture = BoundedTextBuffer(edge)
+        stderr_capture = BoundedTextBuffer(edge)
         # One gate closes the capture.  Set in the ``finally`` below, it turns
         # late drain callbacks into discard-only drains (neither buffered nor
         # forwarded to the UI) once this execution closure ends, so an escaped
@@ -26256,9 +26276,7 @@ class ChatSession:
             elif out.original_chars == 0:
                 source = err
             else:
-                source = join_projection_sources(
-                    out, err, separator="\n", retention_chars=retention
-                )
+                source = join_projection_sources(out, err, separator="\n", retention_chars=edge)
             # Below the retention this is the complete output.  Above it, a
             # lossy rendering keeps its source edges attached so the fold
             # renders once against the true size; stripping would hand back a
@@ -27072,13 +27090,14 @@ class ChatSession:
         # a huge diff is never materialized whole.  The two retained edges
         # together cover any cap the result fold can apply, so the fold stays
         # the single truncation point and its marker reports the diff's real
-        # size.
-        diff_buffer = BoundedTextBuffer(self._executor_capture_chars())
+        # size.  The margin holds the rest of a credential at that cut.
+        retention = self._executor_capture_chars()
+        diff_buffer = BoundedTextBuffer(retention + CUT_MARGIN_CHARS)
         line_count = 0
         for line in difflib.unified_diff(lines_a, lines_b, fromfile=path_a, tofile=label_b, n=ctx):
             line_count += 1
             diff_buffer.append(line)
-        output = diff_buffer.projected() if line_count else "(no differences)"
+        output = diff_buffer.projected(retention) if line_count else "(no differences)"
         desc = f"{line_count} diff lines" if line_count else "identical"
         self._report_tool_result(call_id, "diff_file", desc)
         return call_id, output

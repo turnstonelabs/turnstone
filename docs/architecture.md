@@ -1761,12 +1761,12 @@ is a different evidence transformation, not replay of the TOOL row.
 Streaming producers do not allocate their complete output before applying this
 policy. Foreground `bash` and `diff_file` retain half the session cap at each
 edge, and never less than a task agent's guard window, in a bounded
-prefix/suffix buffer, so the fold still cuts once at every size while a capture
-never holds more than a fold on that session could show: below the retention
-the executor hands over the
-complete output, and above it the retained edges together with the true
-character count, from which the fold renders once, so its marker reports
-omission against the real output rather than against an earlier rendering. The
+prefix/suffix buffer, so the fold still cuts once at every size: below the
+retention the executor hands over the complete output, and above it the retained
+edges together with the true character count, from which the fold renders once,
+so its marker reports omission against the real output rather than against an
+earlier rendering. The buffer holds a margin more at each edge, where the fold
+finds the rest of a credential that its cut runs through. The
 shell drains read both pipes in 64K-character chunks. Foreground bash captures
 stdout and stderr separately and presents stdout followed by the stderr lines,
 each prefixed once with `[stderr]`, joining the two captures as edges rather
@@ -1778,11 +1778,20 @@ that follow it; the fold's marker then counts against that bounded record. The
 truncation marker is visible to the
 model, so omitted content cannot impersonate complete evidence.
 
+A cut can run through a credential, and no rule of the output guard matches the
+piece that is left. So the fold looks at each cut with the guard's own rules and
+puts the redaction marker in place of such a piece (`redact_at_cuts`). The guard
+and its judge then read exactly what the model gets, and the text carries the
+finding to them (`CutText`). Some rules take all text up to a quote, a space, an
+`@` or a key's END line, however far away that is. At a cut, narrower ones stand
+in for them (`_RULES_AT_A_CUT`), so that ordinary text stays.
+
 Two more rules keep the cap honest end to end. Secret redaction can lengthen a
 cut result past its cap, so such a result is cut again at the drain's limit
 before folding: the guarded rendering is split at the drain's marker and its
 two edges re-render as edges, so the second cut never runs into the first
-marker, and the omitted count still includes the middle the drain removed. A
+marker, no redaction marker is cut in two, and the omitted count still includes
+the middle the drain removed. A
 `wait_for_workstream` result the drain fitted and admitted whole is fitted again
 at the drain's limit, so its messages absorb what redaction added; one whose
 guarded JSON no longer parses is cut at that limit like any result. A result
