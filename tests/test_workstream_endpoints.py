@@ -2472,7 +2472,7 @@ class TestDetailInteractive:
         loaded_ws.user_id = "test-user"
         loaded_ws.kind = "interactive"
         # No pending approval — leave .ui's MagicMock attrs alone; the
-        # handler isinstance-checks ``_pending_approval`` against ``dict``
+        # handler isinstance-checks the question it finds against ``dict``
         # before treating it as live, so MagicMock attribute pollution
         # doesn't trigger the pending path.
         mock_mgr = MagicMock()
@@ -2609,10 +2609,10 @@ class TestDetailInteractive:
         loaded_ws.state = ws_state
         loaded_ws.user_id = "test-user"
         loaded_ws.kind = "coordinator"
-        # Realistic _pending_approval shape (mirrors what
-        # SessionUIBase.approve_tools assigns) + a serializer that
-        # returns the merged-with-verdicts payload.
-        loaded_ws.ui._pending_approval = {
+        # Realistic card shape (mirrors what SessionUIBase.approve_tools
+        # registers) + a serializer that returns the merged-with-verdicts
+        # payload.
+        loaded_ws.ui.find_approval_cycle.return_value = {
             "type": "approve_request",
             "items": [
                 {
@@ -2677,7 +2677,7 @@ class TestDetailInteractive:
         loaded_ws.state = ws_state
         loaded_ws.user_id = "test-user"
         loaded_ws.kind = "coordinator"
-        loaded_ws.ui._pending_approval = {"items": []}
+        loaded_ws.ui.find_approval_cycle.return_value = {"items": []}
         loaded_ws.ui.serialize_pending_approval_details = MagicMock(
             side_effect=RuntimeError("verdict object is malformed"),
         )

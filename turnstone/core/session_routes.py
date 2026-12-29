@@ -5586,15 +5586,16 @@ def make_detail_handler(cfg: SessionEndpointConfig) -> Handler:
         # (``pending_approval`` + ``pending_approval_details``) are
         # always present in the response: a UI that doesn't expose
         # ``serialize_pending_approval_details`` (CLI / channel
-        # adapters) reports ``False`` / ``[]`` for them.  The
-        # ``_pending_approval`` lookup is asserted as ``dict`` (its
-        # only real production shape — the oldest-cycle view kept by
-        # ``SessionUIBase``) so a MagicMock-based unit test or other
-        # non-dict sentinel doesn't trip the path.
+        # adapters) reports ``False`` / ``[]`` for them.  The oldest
+        # question, this workstream's or a sub-agent's below it, is
+        # asserted as ``dict`` (a card is its only real production
+        # shape) so a MagicMock-based unit test or other non-dict
+        # sentinel doesn't trip the path.
         pending_approval = False
         pending_approval_details: list[dict[str, Any]] = []
         ui = ws.ui
-        pending_raw = getattr(ui, "_pending_approval", None) if ui is not None else None
+        find_question = getattr(ui, "find_approval_cycle", None)
+        pending_raw = find_question() if callable(find_question) else None
         if isinstance(pending_raw, dict):
             pending_approval = True
             # Full per-cycle list — parallel task agents can have
