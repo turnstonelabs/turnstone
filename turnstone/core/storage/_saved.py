@@ -223,7 +223,11 @@ def query_saved_workstreams(
     child_count = (
         sa.select(sa.func.count())
         .select_from(child)
-        .where(child.c.parent_ws_id == workstreams.c.ws_id, child.c.state != "creating")
+        .where(
+            child.c.parent_ws_id == workstreams.c.ws_id,
+            child.c.state != "creating",
+            child.c.parent_call_id.is_(None),
+        )
         .scalar_subquery()
         .label("child_count")
     )
@@ -255,6 +259,7 @@ def query_saved_workstreams(
     conditions: list[sa.ColumnElement[bool]] = [
         sa.exists().where(conversations.c.ws_id == workstreams.c.ws_id),
         workstreams.c.state.not_in(("creating", "deleted")),
+        workstreams.c.parent_call_id.is_(None),
         workstreams.c.kind.in_([WorkstreamKind(kind).value for kind in kinds]),
         unleased_predicate(dialect_name),
     ]

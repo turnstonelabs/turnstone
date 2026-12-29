@@ -306,7 +306,12 @@ def test_postgresql_tail_truncation_locks_parent_and_releases_returned_refs() ->
         [
             ScriptedPostgresResult(row=lease_row("postgres-truncate")),
             ScriptedPostgresResult(row=(42,)),
-            ScriptedPostgresResult(rows=[(json.dumps([first, repeated, repeated]),), (None,)]),
+            ScriptedPostgresResult(
+                rows=[
+                    (json.dumps([first, repeated, repeated]), None, "2026-01-01T00:00:00"),
+                    (None, None, "2026-01-01T00:00:01"),
+                ]
+            ),
             ScriptedPostgresResult(),
             ScriptedPostgresResult(),
             ScriptedPostgresResult(),
@@ -345,7 +350,12 @@ def test_postgresql_atomic_tail_truncation_computes_floor_under_parent_lock() ->
             ScriptedPostgresResult(scalar_value=14),
             ScriptedPostgresResult(scalar_value=4),
             ScriptedPostgresResult(row=(15,)),
-            ScriptedPostgresResult(rows=[(json.dumps([first, repeated, repeated]),), (None,)]),
+            ScriptedPostgresResult(
+                rows=[
+                    (json.dumps([first, repeated, repeated]), None, "2026-01-01T00:00:00"),
+                    (None, None, "2026-01-01T00:00:01"),
+                ]
+            ),
             ScriptedPostgresResult(),
             ScriptedPostgresResult(),
             ScriptedPostgresResult(),

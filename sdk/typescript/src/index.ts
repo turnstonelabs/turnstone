@@ -107,6 +107,7 @@ export type {
   ListSavedWorkstreamsResponse,
   BackendStatus,
   McpStatus,
+  SubAgentLoad,
   WorkstreamCounts,
   HealthResponse,
   AuthLoginRequest,

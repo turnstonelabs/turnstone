@@ -523,6 +523,7 @@ def test_postgresql_conditional_delete_uses_returning_when_rowcount_is_unknown()
     backend, conn = _scripted_postgres_backend(
         _UnknownRowcountResult(row=_lease_row("idle", token)),
         _UnknownRowcountResult(row=(token,)),
+        _UnknownRowcountResult(rows=[]),  # its sub-agents
         _UnknownRowcountResult(rows=[]),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
@@ -546,6 +547,7 @@ def test_postgresql_stale_creating_reaper_locks_state_age_and_exact_incarnation(
         _UnknownRowcountResult(rows=[(ws_id,)]),
         _UnknownRowcountResult(row=(token,)),
         _UnknownRowcountResult(row=(ws_id,)),
+        _UnknownRowcountResult(rows=[]),  # its sub-agents
         _UnknownRowcountResult(rows=[]),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
@@ -588,6 +590,7 @@ def test_postgresql_stale_creating_reaper_recovers_tokenless_locked_row(
         _UnknownRowcountResult(rows=[(ws_id,)]),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(row=(ws_id,)),
+        _UnknownRowcountResult(rows=[]),  # its sub-agents
         _UnknownRowcountResult(rows=[]),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),

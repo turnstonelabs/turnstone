@@ -1135,9 +1135,14 @@ async def cluster_ws_detail(request: Request) -> JSONResponse:
 
     return JSONResponse(
         {
-            # ``lease_node_id`` is an internal routing hint, as in coordinator inspect.
+            # ``lease_node_id`` is an internal routing hint and ``parent_call_id`` a
+            # sub-agent's mark: both stay out, as in coordinator inspect.
             "persisted": (
-                {key: value for key, value in row.items() if key != "lease_node_id"}
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in ("lease_node_id", "parent_call_id")
+                }
                 if isinstance(row, dict)
                 else row
             ),

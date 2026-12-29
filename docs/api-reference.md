@@ -1874,7 +1874,8 @@ Permanently delete a saved workstream and all its messages from storage.
 
 Requires `write` scope and project access. Deleting a coordinator also requires `admin.coordinator`,
 including through the node endpoint or a console routing proxy. Authorization and deletion use the
-same persisted incarnation snapshot.
+same persisted incarnation snapshot. A sub-agent goes with its conversation, and can also be deleted
+by itself. If it still works, the call that started it returns an error.
 
 **Path parameters:**
 
@@ -1902,6 +1903,11 @@ Load a saved workstream into memory with its original `ws_id`. If the
 workstream is already loaded, returns immediately with `already_loaded: true`.
 An internal `creating` reservation is not openable and returns the ordinary
 not-found shape until publication completes.
+
+A sub-agent can be opened only while it works. Afterwards the answer is `409`
+with `code: "sub_agent_finished"`, here and from `GET .../{ws_id}`. Its history
+stays readable through `GET .../{ws_id}/history`, and a fork of it
+(`resume_ws`) is an ordinary workstream.
 
 A workstream whose saved model isn't loaded opens held: it keeps and saves its
 own model, and each message is recorded and then refused with an error naming
@@ -3151,6 +3157,10 @@ load-balancer health checks and Kubernetes liveness probes.
     "evaluation": 0,
     "error": 0
   },
+  "sub_agents": {
+    "running": 3,
+    "max": 50
+  },
   "backend": {
     "status": "up",
     "circuit_state": "closed"
@@ -3175,6 +3185,8 @@ load-balancer health checks and Kubernetes liveness probes.
 | `workstreams.running` | integer | Workstreams executing tools |
 | `workstreams.attention` | integer | Workstreams blocked on approval or plan review |
 | `workstreams.error` | integer | Workstreams in error state |
+| `sub_agents.running` | integer | Sub-agents running on this node. `workstreams` doesn't count them |
+| `sub_agents.max` | integer | Sub-agents this node runs at most (`server.max_workstreams`, counted apart from workstreams) |
 | `backend.status` | string | `"up"` or `"down"` — LLM backend reachability |
 | `backend.circuit_state` | string | `"closed"`, `"open"`, or `"half_open"` |
 | `default_model.alias` | string | The model alias a workstream that names none runs on (`""` when none is set) |
@@ -3208,6 +3220,8 @@ scrape_configs:
 | `turnstone_uptime_seconds` | gauge | — | Seconds since server start |
 | `turnstone_workstreams_active_total` | gauge | — | Number of active workstreams |
 | `turnstone_workstreams_by_state` | gauge | `state` | Workstream count per state (`idle`, `thinking`, `running`, `attention`, `evaluation`, `error`) |
+| `turnstone_sub_agents_running` | gauge | — | Sub-agents running on this node; the workstream metrics don't count them |
+| `turnstone_sub_agents_max` | gauge | — | Sub-agents this node runs at most |
 | `turnstone_http_requests_total` | counter | `method`, `endpoint`, `status_code` | Total HTTP requests handled |
 | `turnstone_http_request_duration_seconds` | histogram | `method`, `endpoint` | Request latency distribution (11 buckets: 5ms–10s) |
 | `turnstone_messages_sent_total` | counter | — | User messages dispatched to the AI |

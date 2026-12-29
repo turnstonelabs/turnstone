@@ -264,7 +264,7 @@ def test_sync_to_nodes_reaches_listeners_through_the_node_stream(backoffs, monke
 
     state = _state(_registry("a"), _Settings("b"))
     state.node_id = "node-1"
-    state.workstreams = SimpleNamespace(list_all=lambda: [], max_active=10)
+    state.workstreams = SimpleNamespace(list_all=lambda: [], sub_agent_count=0, max_active=10)
     degraded = server._build_health_dict(state)
 
     def sync(app_state: Any, **_kw: Any) -> JSONResponse:

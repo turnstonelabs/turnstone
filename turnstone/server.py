@@ -93,6 +93,7 @@ from turnstone.core.session_manager import (
     STALE_CREATE_GRACE_SECONDS,
     STALE_CREATE_SWEEP_INTERVAL_SECONDS,
     SessionManager,
+    SubAgentFinishedError,
 )
 from turnstone.core.session_replay import (
     request_replay_project_name,
@@ -731,6 +732,17 @@ def _interactive_tenant_check(
     return err
 
 
+def _resolve_open_target(ref: str) -> str | None:
+    """The workstream that *ref* opens: the one with this id, else the one with this name.
+
+    As on create. By name first, a chat called by the id of another got the visitors of that one.
+    """
+    from turnstone.core.memory import resolve_workstream
+    from turnstone.core.storage import get_storage
+
+    return ref if get_storage().get_workstream(ref) is not None else resolve_workstream(ref)
+
+
 def _audit_close_workstream(
     request: Request,
     ws_id: str,
@@ -999,7 +1011,8 @@ def make_watch_restore_fn(
     another process holds the workstream, a node requirement, capacity, a
     storage error or a history read that failed. A permanent failure raises
     :class:`WatchWorkstreamUnrestorable` so the runner ends the watch: a
-    corrupt persona stamp, an unowned or missing workstream, no stored turns.
+    corrupt persona stamp, an unowned or missing workstream, no stored turns,
+    a finished sub-agent.
 
     A workstream this restore loaded for the watch alone runs unattended: its
     tool batches are auto-approved until a client attaches or starts work
@@ -1032,6 +1045,9 @@ def make_watch_restore_fn(
             return None
         try:
             ws, loaded_now = manager.open_with_outcome(ws_id)
+        except SubAgentFinishedError as exc:
+            log.info("watch_restore: ws %s is a finished sub-agent", ws_id)
+            raise WatchWorkstreamUnrestorable(ws_id) from exc
         except Exception:
             # TRANSIENT: another process holds it, a node requirement, all
             # slots busy, a storage error or a history read that failed.
@@ -2235,6 +2251,15 @@ def _count_ws_states(wss: list[Workstream]) -> dict[str, int]:
     return counts
 
 
+def _sub_agent_load(mgr: SessionManager) -> dict[str, Any]:
+    """The sub-agents running here and the room for them, for ``/health`` and ``/metrics``.
+
+    They are in no list and no count of workstreams, so this is the one place that shows a node
+    at full load behind a few quiet chats.
+    """
+    return {"running": mgr.sub_agent_count, "max": mgr.max_active}
+
+
 def _health_summary(app_state: Any) -> dict[str, Any]:
     """The node's health verdict: degraded when its default model's backend is
     down, or when the default model isn't loaded, so every create relying on it
@@ -2278,6 +2303,7 @@ def _build_health_dict(app_state: Any) -> dict[str, Any]:
         "model": _metrics.model,
         "max_ws": mgr.max_active,
         "workstreams": {"total": len(wss), **states},
+        "sub_agents": _sub_agent_load(mgr),
         "backend": summary["backend"],
         "default_model": summary["default_model"],
     }
@@ -2336,6 +2362,7 @@ async def metrics_endpoint(request: Request) -> Response:
         total_workstreams=len(wss),
         workstream_metrics=ws_data,
         mcp_info=mcp_info,
+        sub_agents=_sub_agent_load(mgr),
     )
     return Response(content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -4778,7 +4805,7 @@ def _broadcast_agent_tool_schema_refresh(app_state: Any) -> None:
     if mgr is None:
         return
     try:
-        workstreams = mgr.list_all()
+        workstreams = mgr.list_all(include_sub_agents=True)
     except Exception:
         return
     for ws in workstreams:
@@ -4948,7 +4975,7 @@ def _reload_model_registry_locked(app_state: Any, *, from_timer: bool = False) -
     workstreams = getattr(app_state, "workstreams", None)
     if workstreams is not None:
         with contextlib.suppress(Exception):
-            for ws in workstreams.list_all():
+            for ws in workstreams.list_all(include_sub_agents=True):
                 session = getattr(ws, "session", None)
                 if session is not None:
                     session.set_model_mint_client(model_client)
@@ -5243,7 +5270,8 @@ def _aggregate_emitter_thread(
         total_tool_calls = 0
         active_count = 0
         try:
-            for ws in mgr.list_all():
+            wss = mgr.list_all()
+            for ws in wss:
                 ui = ws.ui
                 if hasattr(ui, "_ws_lock"):
                     with ui._ws_lock:  # type: ignore[union-attr]
@@ -5263,7 +5291,7 @@ def _aggregate_emitter_thread(
                         "total_tokens": total_tokens,
                         "total_tool_calls": total_tool_calls,
                         "active_count": active_count,
-                        "total_count": len(mgr.list_all()),
+                        "total_count": len(wss),
                     }
                 )
         except Exception:
@@ -5652,7 +5680,8 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None]:
     # the ordering before mcp_client.shutdown().
     mgr = WebUI._workstream_mgr
     if mgr is not None:
-        loaded = [(ws.id, ws.session) for ws in mgr.list_all() if ws.session is not None]
+        everything = mgr.list_all(include_sub_agents=True)
+        loaded = [(ws.id, ws.session) for ws in everything if ws.session is not None]
         for _ws_id, session in loaded:
             with contextlib.suppress(Exception):
                 session._background_shells.signal_all()
@@ -5820,7 +5849,6 @@ def create_app(
     from turnstone.core.memory import (
         get_workstream_display_names as _get_ws_display_names,
     )
-    from turnstone.core.memory import resolve_workstream as _resolve_workstream_alias
 
     interactive_endpoint_config = SessionEndpointConfig(
         permission_gate=None,  # interactive auth is enforced at the middleware layer
@@ -5834,7 +5862,7 @@ def create_app(
         spawn_metrics=_interactive_spawn_metrics,
         emit_message_queued=True,
         cancel_forensics=_capture_cancel_forensics,
-        open_resolve_alias=_resolve_workstream_alias,
+        open_resolve_alias=_resolve_open_target,
         open_post_load=_interactive_open_post_load,
         events_replay=_interactive_events_replay,
         # Pre-lift ``events_sse`` used the dedicated 200-thread

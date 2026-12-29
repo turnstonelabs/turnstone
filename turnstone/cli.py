@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import re
@@ -860,6 +861,26 @@ def _print_ws_status_line(manager: SessionManager) -> None:
         sys.stderr.flush()
 
 
+def _notify_background_attention(
+    manager: SessionManager, ws_id: str, state: WorkstreamState
+) -> None:
+    """Say on stderr, while the user types, that a workstream in the background waits for them.
+
+    A sub-agent has no tab to go to. It asks through the workstream above it.
+    """
+    if state != WorkstreamState.ATTENTION or ws_id == manager.active_id:
+        return
+    ws = manager.get(ws_id)
+    if ws is None or ws.is_sub_agent:
+        return
+    sys.stderr.write(
+        f"\a\r\033[s\033[1A\033[K"
+        f"  {YELLOW}\u25c6 {manager.index_of(ws_id)}:{ws.name} needs attention{RESET}"
+        f"\033[u"
+    )
+    sys.stderr.flush()
+
+
 def _default_model_not_loaded(alias: str, registry: Any = None) -> str:
     """CLI wording for a default model that isn't loaded (#1359).
 
@@ -1257,7 +1278,8 @@ def _close_all_sessions(manager: SessionManager) -> None:
     skipped, and the caller still runs MCP/registry shutdown.  Best-effort
     per workstream either way — one bad teardown must not stop the rest.
     """
-    loaded = [(ws, ws.session) for ws in manager.list_all() if ws.session is not None]
+    everything = manager.list_all(include_sub_agents=True)
+    loaded = [(ws, ws.session) for ws in everything if ws.session is not None]
     for _ws, session in loaded:
         with contextlib.suppress(Exception):
             session._background_shells.signal_all()
@@ -1441,6 +1463,11 @@ _NOT_OPENABLE = (
     "Cannot resume {}: it is not an interactive workstream, or it is being created or deleted."
 )
 
+_SUB_AGENT_AT_WORK = (
+    "That is a sub-agent that is still working. It closes by itself, and is deleted with the "
+    "workstream that started it."
+)
+
 
 def _tab_is_clean(ws: Workstream) -> bool:
     """Whether closing ``ws`` now loses nothing: every message saved, no turn half-done.
@@ -1540,6 +1567,9 @@ def _handle_tab_command(
             print("Already in that workstream.")
             return
         new_ws = manager.loaded(target_id)
+        if new_ws is not None and new_ws.is_sub_agent:
+            print(yellow(_SUB_AGENT_AT_WORK))
+            return
         if new_ws is None:
             try:
                 new_ws = manager.open(target_id)
@@ -1602,6 +1632,9 @@ def _refuse_deleting_an_open_tab(manager: SessionManager, line: str) -> bool:
     ws = manager.get(target_id) if target_id else None
     if ws is None:
         return False
+    if ws.is_sub_agent:
+        print(yellow(_SUB_AGENT_AT_WORK))
+        return True
     idx = manager.index_of(ws.id)
     print(yellow(f"Workstream {idx}:{ws.name} is open here; close it first with /ws close {idx}."))
     return True
@@ -2172,20 +2205,7 @@ def main() -> None:
         count = len(ws.session.messages) if ws.session is not None else 0
         print(f"Resumed workstream {bold(resume_target)} ({count} messages)")
 
-    # Background attention notification — write to stderr while user types
-    def _bg_attention_notify(ws_id: str, state: WorkstreamState) -> None:
-        if state == WorkstreamState.ATTENTION and ws_id != manager.active_id:
-            bg_ws = manager.get(ws_id)
-            if bg_ws:
-                idx = manager.index_of(ws_id)
-                sys.stderr.write(
-                    f"\a\r\033[s\033[1A\033[K"
-                    f"  {YELLOW}\u25c6 {idx}:{bg_ws.name} needs attention{RESET}"
-                    f"\033[u"
-                )
-                sys.stderr.flush()
-
-    manager.subscribe_to_state(_bg_attention_notify)
+    manager.subscribe_to_state(functools.partial(_notify_background_attention, manager))
 
     # Print banner
     print(f"\n{bold('Chat')} with {cyan(model)}")

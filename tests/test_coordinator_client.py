@@ -972,6 +972,8 @@ def test_inspect_returns_persisted_fields(populated_storage):
     assert "verdicts" not in result
     # The lease holder is a routing hint, not child state.
     assert "lease_node_id" not in result
+    # A coordinator's child is no sub-agent.
+    assert "parent_call_id" not in result
 
 
 def test_inspect_refuses_workstreams_outside_coordinator_subtree(populated_storage):

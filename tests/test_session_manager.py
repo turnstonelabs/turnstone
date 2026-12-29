@@ -226,6 +226,7 @@ class _Row:
     updated: str = ""
     node_id: str | None = None
     required_node_id: str | None = None
+    parent_call_id: str | None = None
     project_id: str | None = None
     persona: str | None = None
     # Owner lease (wall-clock expiry stands in for the database clock).
@@ -393,6 +394,7 @@ class FakeStorage:
         updated: str | None = None,
         fork_reservation_token: str = "",
         required_node_id: str | None = None,
+        parent_call_id: str | None = None,
     ) -> None:
         if self.register_raises:
             raise RuntimeError("register forced failure")
@@ -408,6 +410,7 @@ class FakeStorage:
                 updated=updated if updated is not None else self._now_iso(),
                 node_id=node_id,
                 required_node_id=required_node_id,
+                parent_call_id=parent_call_id,
                 project_id=project_id,
                 persona=persona if persona else None,
             )
@@ -502,6 +505,7 @@ class FakeStorage:
                 "parent_ws_id": row.parent_ws_id,
                 "persona": row.persona,
                 "required_node_id": row.required_node_id,
+                "parent_call_id": row.parent_call_id,
             }
 
     def ensure_workstream_incarnation_snapshot(self, ws_id: str) -> dict[str, Any] | None:
@@ -523,6 +527,7 @@ class FakeStorage:
                 "project_id": row.project_id,
                 "persona": row.persona,
                 "required_node_id": row.required_node_id,
+                "parent_call_id": row.parent_call_id,
                 "fork_reservation_token": token,
             }
 

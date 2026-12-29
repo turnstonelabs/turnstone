@@ -4190,7 +4190,7 @@ def test_hot_enable_model_auth_rebinds_sessions_and_preserves_runtime(
         model_alias="local",
         persona_snapshot=PersonaSnapshot("no-mcp", "Test", None, False, False),
     )
-    sessions = SimpleNamespace(list_all=lambda: [SimpleNamespace(session=session)])
+    sessions = SimpleNamespace(list_all=lambda **_options: [SimpleNamespace(session=session)])
     state.workstreams = state.coord_mgr = sessions
     posts: list[asyncio.AbstractEventLoop] = []
 

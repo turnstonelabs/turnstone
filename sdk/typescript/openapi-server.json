@@ -924,7 +924,7 @@
         "tags": [
           "Workstreams"
         ],
-        "description": "``409`` with code ``workstream_lease_held`` names the node that has the workstream open. ``429`` when every session slot on the node is busy (retry later). ``503`` when its history or saved settings could not be read (retry shortly) or the session factory is misconfigured.",
+        "description": "``409`` with code ``workstream_lease_held`` names the node that has the workstream open, and with code ``sub_agent_finished`` refuses a sub-agent whose work is over: read its history, or go on in a copy (``resume_ws``). ``429`` when every session slot on the node is busy (retry later). ``503`` when its history or saved settings could not be read (retry shortly) or the session factory is misconfigured.",
         "parameters": [
           {
             "name": "ws_id",
@@ -1079,6 +1079,16 @@
           },
           "404": {
             "description": "Error 404",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error 409",
             "content": {
               "application/json": {
                 "schema": {
@@ -5719,6 +5729,18 @@
               "error": 0
             }
           },
+          "sub_agents": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubAgentLoad"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The load of sub-agents, which workstreams doesn't count"
+          },
           "backend": {
             "anyOf": [
               {
@@ -5813,6 +5835,26 @@
           }
         },
         "title": "McpStatus",
+        "type": "object"
+      },
+      "SubAgentLoad": {
+        "properties": {
+          "running": {
+            "description": "Sub-agents running on this node",
+            "title": "Running",
+            "type": "integer"
+          },
+          "max": {
+            "description": "Sub-agents this node runs at most",
+            "title": "Max",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "running",
+          "max"
+        ],
+        "title": "SubAgentLoad",
         "type": "object"
       },
       "WorkstreamCounts": {

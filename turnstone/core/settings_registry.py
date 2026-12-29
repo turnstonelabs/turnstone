@@ -461,7 +461,9 @@ def _build_registry() -> dict[str, SettingDef]:
             restart_required=True,
             help="Maximum number of active conversation threads on this server node. "
             "When the limit is reached, the oldest idle workstream is evicted to make room. "
-            "Each workstream uses memory proportional to its conversation history.",
+            "Each workstream uses memory proportional to its conversation history. Sub-agents "
+            "count apart: as many again can run, and with no room left for one, the call that "
+            "asks for it fails.",
         ),
         SettingDef(
             "server.require_project",
