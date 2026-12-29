@@ -15,6 +15,5 @@
     },
     "required": ["url", "question"]
   },
-  "task_agent": true,
   "primary_key": "url"
 }

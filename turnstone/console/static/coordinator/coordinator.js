@@ -3435,9 +3435,8 @@ function createCoordinatorPane(root, wsId, opts) {
         break;
       }
       case "compaction":
-        // The standalone coordinator viewer does not project task-agent
-        // sub-trajectories into nested cards. Never mis-render their transient
-        // model-context work as a durable coordinator transcript compaction.
+        // A sub-agent's compaction is work in its own conversation. Never
+        // mis-render it as a durable coordinator transcript compaction.
         if ((ev.target || "workstream") === "task_agent") break;
         // Context-compaction lifecycle — the shared reducer
         // (conversation.applyCompactionEvent) is the one state machine for

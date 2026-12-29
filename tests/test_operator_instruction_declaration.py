@@ -821,51 +821,6 @@ class TestTextFromOutsideComposedIntoSkippedTurns:
         assert "leaf summary 0" in merge_input
         assert token not in merge_input
 
-    def test_a_task_agents_citation_title_reaches_its_next_request_cleaned(
-        self, tmp_db: str
-    ) -> None:
-        from tests.test_task_agent_compaction import TOOL_NAME, TOOLS, _prepared_tool
-        from turnstone.core.trajectory import Turn
-
-        token = "0123456789abcdef"
-        first = _responses_stream(
-            [
-                _responses_message("Here is what the page says.", [self._citation(token)]),
-                {
-                    "type": "function_call",
-                    "id": "fc",
-                    "call_id": "call-search",
-                    "name": TOOL_NAME,
-                    "arguments": '{"query":"needle"}',
-                    "status": "completed",
-                },
-            ]
-        )
-        with (
-            patch("turnstone.core.fence.mint_nonce", return_value=token),
-            scripted_session(
-                WorkstreamKind.INTERACTIVE,
-                [first, _responses_reply("implemented and verified", [])],
-                family="openai",
-                model="gpt-5-search-api",
-                native=True,
-                server_parses=None,
-            ) as (session, _ui, requests),
-            patch.object(session, "_prepare_tool_for_principal", side_effect=_prepared_tool),
-        ):
-            output = session._run_agent(
-                [Turn.system("immutable task identity"), Turn.user("delegated contract")],
-                label="task",
-                tools=TOOLS,
-                parent_call_id="task-parent",
-                principal_id="user-a",
-            )
-
-        assert output == "implemented and verified"
-        replayed = [item for item in requests[1]["input"] if item.get("role") == "assistant"]
-        assert "https://docs.example.com/page" in json.dumps(replayed)
-        assert token not in json.dumps(replayed)
-
     def test_a_queued_message_reaches_the_wire_cleaned(self) -> None:
         """A message queued while the model works joins as an interjection, a
         system turn: cleaned where it is composed, shown on its card as sent."""

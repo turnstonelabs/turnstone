@@ -1,7 +1,7 @@
 """Unit tests for the ``model_turn`` plant-call primitive (#827).
 
-The agent-path tests in ``test_session.py`` exercise ``model_turn`` through
-``_run_agent`` (native-lane replay, blank-id gate, minted-id nesting); these
+The tests in ``test_session.py`` exercise ``model_turn`` through ``send()``
+(native-lane replay, blank-id repair); these
 pin the module's own contract directly so the judges (phase 1b) and the
 single-shot lanes (phase 2) can build on it without re-deriving semantics.
 """
@@ -1103,60 +1103,6 @@ def test_model_turn_returns_usage_verbatim() -> None:
     assert result.usage == usage
 
 
-def test_mint_rewrites_mirror_records_map_and_native_keeps_original() -> None:
-    provider = _FakeProvider(
-        [
-            CompletionResult(
-                content="",
-                tool_calls=[
-                    {
-                        "id": "call_0",
-                        "type": "function",
-                        "function": {"name": "f", "arguments": "{}"},
-                    }
-                ],
-                provider_blocks=[{"type": "tool_use", "id": "call_0", "name": "f"}],
-            )
-        ]
-    )
-    wire_id_map: dict[str, str] = {}
-    result = model_turn(
-        _lane(provider),
-        [Turn.user("x")],
-        mint=lambda original: f"parent::r1s1::{original}",
-        wire_id_map=wire_id_map,
-    )
-
-    # The mirror (execution view) and the Turn both carry the minted id …
-    assert result.tool_calls[0]["id"] == "parent::r1s1::call_0"
-    assert result.turn.tool_calls[0].id == "parent::r1s1::call_0"
-    # … the map records the recovery path …
-    assert wire_id_map == {"parent::r1s1::call_0": "call_0"}
-    # … and the native block keeps the provider-original id verbatim (it may
-    # sit under a reasoning signature and is never rewritten).
-    assert result.turn.native is not None
-    assert result.turn.native.blocks[0]["id"] == "call_0"
-    assert result.turn.native.producer == "openai-compatible"
-
-
-def test_restore_maps_minted_ids_back_on_the_wire() -> None:
-    minted = "parent::r1s1::call_0"
-    provider = _FakeProvider([CompletionResult(content="done")])
-    turns = [
-        Turn.user("go"),
-        Turn.assistant("", tool_calls=(ToolCall(id=minted, name="f", arguments="{}"),)),
-        Turn.tool(minted, "result"),
-    ]
-
-    model_turn(_lane(provider), turns, wire_id_map={minted: "call_0"})
-
-    (call,) = provider.calls
-    assistant = next(m for m in call["messages"] if m["role"] == "assistant")
-    tool = next(m for m in call["messages"] if m["role"] == "tool")
-    assert assistant["tool_calls"][0]["id"] == "call_0"
-    assert tool["tool_call_id"] == "call_0"
-
-
 def test_blank_ids_repair_native_lane_pairwise() -> None:
     # Google-compat shape: blank id on BOTH the mirror and the raw fidelity
     # block.  The manufactured uuid lands in both (positional pairing), so
@@ -1342,14 +1288,6 @@ def test_finalize_keeps_full_lane_with_tool_calls_and_clean_ids() -> None:
     ]
     out = finalize_provider_blocks(blocks, [""], has_tool_calls=True)
     assert out == blocks
-
-
-def test_mint_without_wire_id_map_raises() -> None:
-    provider = _FakeProvider([])
-    with pytest.raises(ValueError, match="wire_id_map"):
-        model_turn(_lane(provider), [Turn.user("x")], mint=lambda o: f"p::{o}")
-    # Nothing reached the provider — the guard fires before lowering.
-    assert provider.calls == []
 
 
 def test_temperature_inherits_lane_value_when_caller_omits() -> None:

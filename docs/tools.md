@@ -23,7 +23,6 @@ schema plus turnstone-specific metadata keys:
     "properties": { ... },
     "required": ["param1"]
   },
-  "task_agent": true,
   "primary_key": "param1"
 }
 ```
@@ -33,7 +32,6 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 
 | Key              | Type | Meaning |
 |------------------|------|---------|
-| `task_agent`     | bool | Tool is in the set that the output-guard eval gives its agent. Sub-agents have their persona's tools instead. |
 | `coordinator`    | bool | Tool is available to coordinator sessions. Without `interactive: true` alongside it, this reads as coord-only and the tool is stripped from interactive sessions. |
 | `interactive`    | bool | Opt a `coordinator: true` tool back into interactive sessions (dual-kind tools like `memory`). |
 | `primary_key`    | str  | When the model sends a bare string instead of JSON args, map it to this parameter name. |
@@ -51,7 +49,6 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 | Name                | Description |
 |---------------------|-------------|
 | `TOOLS`             | The complete loaded built-in union. Sessions send a kind-specific subset (`INTERACTIVE_TOOLS` or `COORDINATOR_TOOLS`). |
-| `TASK_AGENT_TOOLS`  | Tools with `task_agent: true` -- what the output-guard eval gives its agent. Includes write operations. |
 | `BUILTIN_TOOL_NAMES`| Frozenset of the built-in union. Used by tool search to distinguish built-ins from deferrable MCP tools. |
 | `PRIMARY_KEY_MAP`   | Dict mapping tool name to its `primary_key` parameter name. |
 
@@ -174,19 +171,15 @@ completed results to the remaining shared budget and then runs the heuristic
 and optional LLM output guard. What a cut leaves of a credential is redacted
 first. A sub-agent's results take the same path in its own session.
 
-The agent loop of the output-guard eval, on which no sub-agent runs, guards the
-observed raw output before applying its size cap, so truncation cannot hide a
-sensitive result from that check. Both loops guard each text part a tool wrote
-into a list result; the only list result today, `read_file` on an image, holds
-just the framework's header, which is not guarded. Both follow a flagged result
-with the same `output_guard` advisory, appended after the step's complete
-tool-result block. The advisory is checked against the result as the model
-receives it: a result cut after the guard read it (the eval agent's cap, which
-the guard reads past, or the main loop's re-cut of a result redaction made
-longer than its share) says the finding may concern the part that was cut, and
-keeps only the cited lines the cut left in place.
+Each text part a tool wrote into a list result is guarded; the only list result
+today, `read_file` on an image, holds just the framework's header, which is not
+guarded. An `output_guard` advisory follows a flagged result, appended after the
+step's complete tool-result block. The advisory is checked against the result as
+the model receives it: a result cut after the guard read it (the re-cut of a
+result redaction made longer than its share) says the finding may concern the
+part that was cut, and keeps only the cited lines the cut left in place.
 
-After guard work, the owning loop rechecks generation ownership. On the main
+After guard work, the loop rechecks generation ownership. On the main
 conversation path, one generation-fenced commit appends the complete
 tool-result block, advisories, feedback, and queued user turns; its durable
 records run in FIFO order outside the lifecycle lock. A force-cancelled
@@ -438,9 +431,8 @@ Fetch a web page or PDF and extract specific information from it.
   refused because a proxy could resolve the destination independently. Hosts
   excluded by `NO_PROXY` can connect directly.
 - **Which model reads the page**: The alias set in `tools.web_fetch_alias`
-  (console **Models → Roles → Web fetch**), in conversations and task agents
-  alike. When it's empty, the model that called web_fetch reads: the session's
-  model, or the task agent's model at the effort its own turns use. A set alias
+  (console **Models → Roles → Web fetch**), in conversations and sub-agents
+  alike. When it's empty, the model that called web_fetch reads. A set alias
   reads with its own settings, even when it is the session's alias. While it
   can't be used (it isn't loaded, or its client can't be built), web_fetch
   refuses the call before asking for approval, and it never reads with another
@@ -451,7 +443,7 @@ Fetch a web page or PDF and extract specific information from it.
   `judge.output_guard_llm` is on (off by default). The page and the question go
   to the reading model whatever model the conversation runs on: with the setting
   pointing at a hosted model, a conversation on a local model sends its fetches
-  there, and with the setting empty, so does a task agent running on a hosted
+  there, and with the setting empty, so does a sub-agent running on a hosted
   model.
 - **Request headers**: Every request, redirects included, identifies as
   `User-Agent: turnstone/1.0` and prefers HTML and English (`Accept`,
@@ -495,7 +487,7 @@ Search the web using a text query.
   - **Anthropic**: Replaced at the API boundary with Anthropic's `web_search_20250305` server-side tool. Claude decides when to search; the API executes it and returns results with citations inline. No backend needed.
   - **OpenAI search models** (`gpt-5-search-api`): Replaced with `web_search_options` parameter. The model always searches and returns `url_citation` annotations.
   - **Local/vLLM models**: Falls back to a self-hosted [SearxNG](https://searxng.org) instance. Set `searxng_url` in `config.toml` `[tools]` or `$TURNSTONE_SEARXNG_URL` (the docker-compose stack bundles a `searxng` service and points at it by default). Operators with a custom MCP search server can instead set `web_search_backend = "mcp:server:tool"`.
-- **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, for the session and for task agents alike, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
+- **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
 - **Auto-approve**: No -- requires user confirmation (makes network requests). A search that the model's provider runs itself is not a call to turnstone, so nobody is asked and no tool policy applies to it, in a conversation or in a sub-agent.
 
 ---
@@ -1292,8 +1284,8 @@ comes back current.
 
 When tools change, `MCPClientManager` rebuilds its merged tool list using copy-on-write
 (new list/dict objects assigned atomically) and notifies all active `ChatSession`
-instances via registered listener callbacks. Each session rebuilds its `_tools`,
-`_task_tools`, and reconstructs its `ToolSearchManager` (if active),
+instances via registered listener callbacks. Each session rebuilds its `_tools`
+and reconstructs its `ToolSearchManager` (if active),
 preserving the set of previously expanded (discovered) tools.
 
 ```

@@ -719,26 +719,6 @@ def dicts_from_turns(turns: list[Turn]) -> list[dict[str, Any]]:
     return [turn_to_dict(t) for t in turns]
 
 
-def last_assistant_text(turns: Sequence[Turn]) -> str | None:
-    """Text of the most recent assistant turn with non-blank text.
-
-    The SALVAGE walk (partial-work recovery): assistant turns that said
-    nothing quotable — tool-call-only, all-reasoning, or whitespace-only
-    — are skipped, so the caller recovers the last SUBSTANTIVE assistant
-    text, or ``None`` when the trajectory has none.  Skipping means an
-    empty final turn falls back to an EARLIER turn's text, which is
-    exactly what salvage wants and exactly what a final-answer read must
-    NOT do — callers reporting "the final say" (an analyst diagnosis, an
-    eval's final_content) should read the last assistant turn directly
-    instead of using this walk, and what a child workstream answered is
-    in its report (:mod:`turnstone.core.child_report`).
-    """
-    for t in reversed(turns):
-        if t.role is Role.ASSISTANT and t.text.strip():
-            return t.text
-    return None
-
-
 def final_assistant_text(turns: Sequence[Turn]) -> str:
     """The LAST assistant turn's text, stripped — ``""`` when the
     trajectory has no assistant turn or its final say was empty
@@ -747,7 +727,6 @@ def final_assistant_text(turns: Sequence[Turn]) -> str:
     The FINAL-SAY read (optimizer analyst diagnosis, eval final_content):
     NO walk-back — an empty final say reports empty, never replaced by an
     earlier turn's mid-loop narration presented as the conclusion.
-    Salvage wants the opposite walk: :func:`last_assistant_text`.
     """
     return next((t.text for t in reversed(turns) if t.role is Role.ASSISTANT), "").strip()
 

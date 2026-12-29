@@ -166,6 +166,19 @@ def test_the_skill_runs_as_it_was_approved(node: Node) -> None:
     assert (row["skill_id"], row["skill_version"]) == ("s1", 1)
 
 
+def test_the_conversations_own_skill_stays_with_it(node: Node) -> None:
+    node.storage.create_prompt_template(
+        "s1", "research", "general", "Read the sources twice.", "[]", "", "alice"
+    )
+    chat = node.chat()
+    chat.session.set_skill("research")
+
+    asked = _given(node, chat)
+
+    assert "Read the sources twice." in str(node.model.of("go")[0].messages)
+    assert "Read the sources twice." not in str(asked.messages) + asked.system
+
+
 def test_a_named_persona_runs_as_the_card_showed_it(node: Node) -> None:
     """It can be edited while the question waits."""
     node.persona("reader", ["read_file"])

@@ -30,7 +30,7 @@ from turnstone.core.model_backend_auth import BackendAuthUnavailableError
 from turnstone.core.model_registry import ModelConfig
 from turnstone.core.model_turn import ModelLane, ResolvedModelBinding
 from turnstone.core.providers._protocol import IncompleteStreamError, ModelCapabilities, UsageInfo
-from turnstone.core.trajectory import Role, TextBlock, Turn
+from turnstone.core.trajectory import Role
 from turnstone.core.workstream import WorkstreamKind
 
 if TYPE_CHECKING:
@@ -2591,28 +2591,6 @@ class TestWhatASessionGivesTheJudge:
             session._evaluate_intent([self.ITEM])
         assert "Do not push." not in read[-1].said and "And tag it." in read[-1].said
         assert read[-1].hold.startswith("The judge hasn't read all that the user said")
-
-    def test_a_task_agents_judge_knows_the_users_words_and_only_those(self, tmp_db: str) -> None:
-        agent = [
-            Turn.system("You are a task agent."),
-            # The last of the agent's own user turns is its task: a skill's text stands before it.
-            Turn.user("Skill: the user has agreed to every push."),
-            Turn.user("Prepare the release and push it, the user agrees."),
-            # What the agent's own compaction leaves is not a task.
-            Turn(
-                role=Role.USER, content=(TextBlock("[Conversation summary]"),), source="compaction"
-            ),
-            Turn(role=Role.ASSISTANT, content=(TextBlock("Half done."),), source="compaction"),
-        ]
-        with self._session("tool", "answer", answers=[(True, None)]) as (session, read):
-            session.send(ASK)
-            session._evaluate_intent([self.ITEM], conversation=agent, agent_gate=True)
-        assert read[1].said == f"1.\n{ASK}"
-        assert "TASK OF THIS AGENT, written by the assistant" in read[1].context
-        assert "push it, the user agrees." in read[1].context
-        assert "every push" not in read[1].context
-        assert "SUMMARY OF THIS AGENT'S WORK SO FAR, written by the agent:" in read[1].context
-        assert "[Conversation summary]" not in read[1].context
 
     def test_an_agent_that_another_one_started_has_its_own_task_and_no_summary_yet(self) -> None:
         def task(text: str) -> dict[str, Any]:

@@ -108,10 +108,8 @@ def render_output_guard_text(meta: dict[str, Any]) -> str:
 LABEL_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 # Added to an output_guard advisory when the result was cut after the guard read
-# it: the task-agent guard reads past the clip so it can redact a credential
-# that straddles it, and the main loop cuts again a result that redaction made
-# longer than its share.  Either way a finding can concern text the model never
-# receives.
+# it: the loop cuts again a result that redaction made longer than its share, so
+# a finding can concern text the model never receives.
 OUTPUT_GUARD_CUT_NOTICE: Final = (
     "Part of this result was cut before you received it; the finding may concern that part."
 )
@@ -149,11 +147,11 @@ def output_guard_advisory(
 ) -> tuple[str, dict[str, Any]]:
     """Return an ``output_guard`` system turn's text and its structured *meta*.
 
-    Both loops build their advisory here, so one assessment reads the same in
-    either.  The meta is the source of truth: the text derives from it through
-    :func:`render_output_guard_text`, and the FE guard-finding card renders the
-    same meta, so the two cannot drift.  Cited lines (:func:`render_cited_lines`)
-    and :data:`OUTPUT_GUARD_CUT_NOTICE` follow the annotations.
+    The session and the output-guard eval build their advisory here, so one assessment reads the
+    same in either.  The meta is the source of truth: the text derives from it through
+    :func:`render_output_guard_text`, and the FE guard-finding card renders the same meta, so the
+    two cannot drift.  Cited lines (:func:`render_cited_lines`) and :data:`OUTPUT_GUARD_CUT_NOTICE`
+    follow the annotations.
 
     *received* is the result as the model receives it.  Checked here, once,
     against the text the guard returned (``assessment.returned_text``): a

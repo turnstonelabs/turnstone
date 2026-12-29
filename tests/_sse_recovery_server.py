@@ -563,8 +563,8 @@ class RecoveryServer:
         """Publish a live ``tool_pending`` phase without persisting a turn.
 
         This puts a live tool phase on the stream in isolation (the queue detector of the
-        coord-heal-midturn scenario delivers it while a refetch is in flight).  ``on_agent_step``
-        is the production hook that emits this exact envelope; the synthetic item is
+        coord-heal-midturn scenario delivers it while a refetch is in flight), as
+        ``SessionUIBase`` sends one for a batch that a judge reads.  The synthetic item is
         intentionally not added to history, so a later authoritative repaint must remove its DOM
         shell.
         """
@@ -573,16 +573,14 @@ class RecoveryServer:
         if not isinstance(ui, SessionUIBase):
             raise AssertionError(f"emit_tool_pending: ws {ws_id} has no session UI")
         before = ui._event_id
-        ui.on_agent_step(
-            "",
-            {
-                "call_id": call_id,
-                "func_name": "recovery_probe",
-                "approval_label": "recovery probe",
-                "header": "recovery queue probe",
-                "needs_approval": False,
-            },
-        )
+        item = {
+            "call_id": call_id,
+            "func_name": "recovery_probe",
+            "approval_label": "recovery probe",
+            "header": "recovery queue probe",
+            "needs_approval": False,
+        }
+        ui._enqueue({"type": "tool_pending", "items": ui._serialize_approval_items([item])})
         if ui._event_id != before + 1:
             raise AssertionError(
                 f"emit_tool_pending: expected one event after {before}, got {ui._event_id}"

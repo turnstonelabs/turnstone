@@ -289,7 +289,7 @@ def test_tool_continuation_preserves_reasoning_and_inline_instructions(sdk_bound
 
 
 @pytest.mark.parametrize("replay_reasoning", [False, True])
-def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reasoning):
+def test_phased_replay_through_sdk(sdk_boundary, replay_reasoning):
     client, requests, outputs = sdk_boundary
     provider = create_provider("openai")
     registry = MagicMock()
@@ -350,16 +350,13 @@ def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reas
         ]
     )
     turns = [Turn.system("Base"), Turn.user("Find it")]
-    wire_id_map = {}
     first = model_turn(
         lane,
         turns,
-        mint=lambda original: f"agent::{original}",
-        wire_id_map=wire_id_map,
         prepare_wire=_prepare,
     )
     assert first.turn.text == "Checking. The answer.\n\nSources:\n- [Source](https://example.com)"
-    assert first.turn.tool_calls[0].id == "agent::call_test"
+    assert first.turn.tool_calls[0].id == "call_test"
     assert [b["phase"] for b in first.turn.native.blocks if b["type"] == "message"] == [
         "commentary",
         "final_answer",
@@ -367,12 +364,12 @@ def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reas
     turns.extend(
         [
             first.turn,
-            Turn.tool("agent::call_test", "Found"),
+            Turn.tool("call_test", "Found"),
             Turn.system("Use the result carefully", source="tool_advisory"),
         ]
     )
     before = copy.deepcopy(turns)
-    model_turn(lane, turns, wire_id_map=wire_id_map, prepare_wire=_prepare)
+    model_turn(lane, turns, prepare_wire=_prepare)
     assert turns == before
     items = requests[1]["input"]
     expected = [

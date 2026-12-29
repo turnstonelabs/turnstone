@@ -25,7 +25,6 @@ from turnstone.core.personas import PersonaSnapshot, snapshot_from_persona
 from turnstone.core.session import ChatSession
 from turnstone.core.storage import get_storage
 from turnstone.core.storage._utils import PERSONA_MUTABLE
-from turnstone.core.tools import TASK_AGENT_TOOLS
 from turnstone.core.trajectory import Turn, turn_from_dict
 from turnstone.core.workstream import WorkstreamKind
 
@@ -486,7 +485,7 @@ class TestMemoryOff:
 
 
 # ---------------------------------------------------------------------------
-# Guard 5 — MCP-off is session-wide: no merge into _tools OR _task_tools,
+# Guard 5 — MCP-off is session-wide: no merge into _tools,
 # no listeners, refresh callback inert.
 # ---------------------------------------------------------------------------
 
@@ -505,9 +504,6 @@ class TestMcpOff:
         assert session._mcp_client is None
         names = {t["function"]["name"] for t in session._tools if "function" in t}
         assert "mcp_widget" not in names
-        task_names = {t["function"]["name"] for t in session._task_tools if "function" in t}
-        assert "mcp_widget" not in task_names
-        assert "memory" not in task_names
         mcp.add_listener.assert_not_called()
         mcp.add_resource_listener.assert_not_called()
         mcp.add_prompt_listener.assert_not_called()
@@ -515,16 +511,6 @@ class TestMcpOff:
         session._on_mcp_tools_changed()
         names_after = {t["function"]["name"] for t in session._tools if "function" in t}
         assert "mcp_widget" not in names_after
-        task_names_after = {t["function"]["name"] for t in session._task_tools if "function" in t}
-        assert "memory" not in task_names_after
-
-    def test_memory_off_does_not_touch_task_tools(self, tmp_db, mock_openai_client) -> None:
-        # The deliberate asymmetry with guard 5: memory-off shapes the
-        # persona's OWN hands; task agents keep their identity/envelope.
-        session = _session(mock_openai_client, persona_snapshot=_snap(memory=False))
-        assert [t["function"]["name"] for t in session._task_tools] == [
-            t["function"]["name"] for t in TASK_AGENT_TOOLS
-        ]
 
 
 # ---------------------------------------------------------------------------

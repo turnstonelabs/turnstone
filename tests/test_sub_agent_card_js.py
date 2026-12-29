@@ -1157,27 +1157,22 @@ equal(opened[0][2], SUB, 'and leads to its tab');
     )
 
 
-def test_a_call_of_the_old_loop_has_no_tab_to_open() -> None:
-    """No event and no row names a sub-agent: no button, no load, and no empty card.  Only the old
-    loop fills ``agent_steps``, and what the page does with them goes with it."""
+def test_a_stored_call_that_names_no_sub_agent_has_no_card() -> None:
+    """Conversations keep the calls from before a sub-agent was a workstream: no row names one."""
     _run(
         r"""
-const steps = [{id: 's1', name: 'bash', arguments: '{"command":"echo one"}', output: 'one'}];
+const old = id => ({id, name: 'task_agent', arguments: JSON.stringify({prompt: PROMPT})});
 await load([
   {role: 'user', content: 'go'},
-  {role: 'assistant', content: '', tool_calls: [
-    {id: 'old', name: 'task_agent', arguments: '{"prompt":"x"}', agent_steps: steps}]},
-  {role: 'tool', tool_call_id: 'old', content: 'done'},
+  {role: 'assistant', content: '', tool_calls: [old('a'), old('b')]},
+  {role: 'tool', tool_call_id: 'a', content: 'The disk was full.'},
+  {role: 'tool', tool_call_id: 'b', content: 'Task error: no answer', is_error: true},
 ]);
-equal(lines(), ['bash $ echo one', 'one'], 'its steps come with the conversation');
-equal([label(), card().dataset.state], ['1 step', 'done'], 'the label');
-equal(openButton().hidden, true, 'there is no tab to open');
-await show();
-begin(task());
-const {agent_ws_id: _none, ...reading} = context(1000);
-send(reading, {type: 'tool_result', call_id: 'call_0', name: 'task_agent', output: 'x'});
-equal(cards()[1].hidden, true, 'a live one without steps still leaves no empty card');
-equal(network.seen(/history/).length, 1, 'nothing was loaded');
+equal(cards().length, 0, 'there is nothing to open');
+equal(network.seen(/history/).length, 1, 'only the conversation was loaded');
+for (const shown of ['The disk was full.', 'Task error: no answer']) {
+  if (!textOf(root).includes(shown)) throw Error('missing result: ' + shown);
+}
 """
     )
 

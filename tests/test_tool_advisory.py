@@ -105,7 +105,7 @@ class TestRenderOutputGuardText:
 
 
 class TestOutputGuardAdvisory:
-    """output_guard_advisory() is the one builder both loops use."""
+    """output_guard_advisory() is the one builder of an advisory."""
 
     TEXT = "\n".join(f"line {n}" for n in range(1, 50))
 

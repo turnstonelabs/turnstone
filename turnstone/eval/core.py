@@ -466,7 +466,7 @@ class HeadlessSession(ChatSession):
         self.tool_call_log = []
 
         # Pin one immutable semantic primary-lane snapshot for the whole eval
-        # run, like the sub-agent seam.  A concurrent session rebind must not
+        # run.  A concurrent session rebind must not
         # splice a different provider/model/config into one measured tool loop;
         # retirement of the old registry client may abort the run instead.  The
         # same lane's capabilities drive every full-history wire fold below.

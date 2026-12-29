@@ -17,12 +17,10 @@ from tests.test_output_guard import cut_inside
 from turnstone.core.judge import JudgeConfig
 from turnstone.core.output_guard import ControllerText, OutputGuardPatternDef
 from turnstone.core.session import (
-    _AGENT_TOOL_OUTPUT_CAP,
     _BASH_OUTPUT_CONSUMED_NOTICE,
     _MIN_COUNTED_RESULT_CHARS,
     _TRUNCATION_FLOOR_CHARS,
     ChatSession,
-    _active_task_agent_cancel_scope,
     _bash_output_truncation_marker,
     _refit_wait_result,
 )
@@ -1137,30 +1135,6 @@ class TestAutomaticBashDrain:
         assert len(text) <= _TRUNCATION_FLOOR_CHARS
         assert text.count("chars truncated") == 1
         assert _BASH_OUTPUT_CONSUMED_NOTICE in text
-
-    def test_bash_output_read_inside_a_task_agent_is_sized_to_the_agent_cap(self, session):
-        """A task agent's results are clipped to its own cap rather than folded,
-        so a read issued from one is bounded to that cap and leaves the rest
-        unread instead of consuming lines the agent can never see."""
-        session._chars_per_token = 4.0
-        shell = session._background_shells.spawn(
-            "for i in $(seq 1 400); do printf 'line-%03d-%s\\n' $i " + "y" * 50 + "; done"
-        )
-        deadline = time.monotonic() + 15
-        while shell.status == "running" and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert shell.status == "completed"
-
-        token = _active_task_agent_cancel_scope.set(object())  # type: ignore[arg-type]
-        try:
-            with patch.object(session, "_remaining_token_budget", return_value=100_000):
-                _, text = session._exec_bash_output({"call_id": "c1", "shell_id": shell.shell_id})
-        finally:
-            _active_task_agent_cancel_scope.reset(token)
-
-        assert len(text) <= _AGENT_TOOL_OUTPUT_CAP
-        assert "remain unread" in text
-        assert "line-001-" in text and "line-400-" not in text
 
     def test_recut_never_splices_out_the_middle_the_drain_removed(self, session):
         """When redaction grows a cut rendering's edges past the producer's own

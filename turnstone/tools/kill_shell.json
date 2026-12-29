@@ -11,6 +11,5 @@
     },
     "required": ["id"]
   },
-  "task_agent": true,
   "primary_key": "id"
 }

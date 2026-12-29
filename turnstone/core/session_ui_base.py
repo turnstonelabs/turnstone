@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import contextvars
 import copy
 import functools
 import itertools
@@ -183,31 +182,6 @@ class _ListenerQueue(queue.Queue[dict[str, Any]]):
             self.closing = True
 
 
-# Recall: how many finished task agents' projected sub-trajectories to retain
-# in memory for /history card rebuilds.  LRU-bounded so a marathon workstream
-# can't grow it without limit; eviction (and a cold reopen, which starts empty)
-# recalls honestly as "not retained" rather than a fabricated 0-step card.
-_AGENT_TRAJECTORY_CAP = 256
-
-# ... and by size.  A step keeps its call's arguments whole, so a rebuilt card
-# can show the full call, which leaves only the store's total to bound: the
-# UTF-8 text of every retained step, which is also what /history sends.  Past
-# the budget the oldest agents go first; one larger than the whole budget is
-# not retained.
-_AGENT_TRAJECTORY_BUDGET_BYTES = 16 * 1024 * 1024
-
-
-def _trajectory_bytes(steps: list[dict[str, Any]]) -> int:
-    """The UTF-8 size of a projected sub-trajectory's text."""
-    return sum(
-        len(value.encode("utf-8", "surrogatepass"))
-        for step in steps
-        if isinstance(step, dict)
-        for value in step.values()
-        if isinstance(value, str)
-    )
-
-
 # How many resolved-cycle decisions to remember (call_id → decision) so a
 # late LLM verdict — the run-to-completion judge can deliver seconds after
 # its gate resolved — still lands with the decision the operator actually
@@ -252,9 +226,7 @@ def publish_gate_state(items: list[dict[str, Any]], state: str) -> None:
     (``_publish_gate_state``; it raises ``GenerationCancelled`` when the
     batch's generation moved on).  Every gate calls this where it actually
     waits: ``evaluation`` before a Smart Approvals wait, ``attention`` before
-    a person decides.  A task-agent gate's stamp counts its wait with its
-    parallel siblings' (``ChatSession._agent_gate_hold``).  Items with no
-    stamp (direct callers) publish nothing.
+    a person decides.  Items with no stamp (direct callers) publish nothing.
     """
     publish = next(
         (it["_publish_gate_state"] for it in items if callable(it.get("_publish_gate_state"))),
@@ -273,9 +245,8 @@ class ApprovalCycle:
     """One in-flight human-approval round on a workstream.
 
     The approval gate used to be a per-UI singleton — one pending card,
-    one ``threading.Event``, one result slot.  Parallel task agents
-    broke that: each sub-agent thread runs its own gate, so several
-    rounds are now live at once and each needs its own wait/result/
+    one ``threading.Event``, one result slot.  Several rounds can be
+    live at once and each needs its own wait/result/
     verdict bookkeeping.  ``approve_tools`` registers one of these per
     human-gated batch in ``_approval_cycles`` (insertion-ordered =
     oldest-first); HTTP resolvers route a decision to exactly one cycle
@@ -393,20 +364,6 @@ class StandingGrants(NamedTuple):
             self.blanket or other.blanket,
             self.unattended or other.unattended,
         )
-
-
-# Sub-agent scope, PER-THREAD.  A task agent's progress chatter reaches the UI as
-# ``on_info`` lines ("[task done] N chars", a tool's "fetched N chars") that
-# carry no call_id — they can't nest under the task card and would escape to the
-# top level, so the web pane drops them while a sub-agent runs.  A contextvar,
-# not a session-global counter, so the suppression follows the sub-agent's OWN
-# thread: a parallel sibling tool running in another pool thread keeps its info
-# lines.  Incremented/decremented by begin_/end_agent_scope around each
-# ``_run_agent``; the CLI overrides ``on_info`` and is unaffected (no card → the
-# lines are its only signal).
-_agent_scope_var: contextvars.ContextVar[int] = contextvars.ContextVar(
-    "turnstone_agent_scope_depth", default=0
-)
 
 
 def _resolve_event_buffer_max() -> int:
@@ -582,7 +539,7 @@ class SessionUIBase:
 
     Three ``on_*`` methods are additionally safe to call from a
     *concurrent* auxiliary thread (e.g. background title generation in
-    ``ChatSession._generate_title``, or ``task_agent`` sub-agents), even
+    ``ChatSession._generate_title``, or a running sub-agent), even
     while the worker thread is mid-stream: :meth:`on_aux_usage` (a
     storage ``usage_event`` write + thread-safe metric counters — it
     touches none of the ``_ws_lock``-guarded inflight state
@@ -650,52 +607,21 @@ class SessionUIBase:
         # in :meth:`_enqueue`); the snapshot helper for the in-progress
         # replay path captures it under ``_listeners_lock`` too.
         self._event_id: int = 0
-        # Sub-agent step tagging: child tool call_id -> parent task_agent
-        # call_id.  ``_enqueue`` reads it to stamp ``parent_call_id`` on every
-        # child event (tool_pending / approve_request / tool_result /
-        # tool_output_chunk / output_warning) so the UI can nest a task agent's
-        # steps under its card.  Written by ``note_agent_child`` /
-        # ``clear_agent_children`` (the session brackets each ``_run_agent``);
-        # keyed on the immutable call_id so it stays correct under the parent's
-        # 4-wide parallel tool pool (several task agents in flight at once).  Its
-        # own lock so the hot fan-out path never serializes on ``_listeners_lock``.
-        self._agent_children: dict[str, str] = {}
-        self._agent_children_lock = threading.Lock()
-        # Latest normalized prompt usage for each RUNNING task-agent parent.
+        # Latest normalized prompt usage for each RUNNING ``task_agent`` call.
         # This is an in-memory reconnect snapshot only: the parent result clears
-        # it, and completed readings are deliberately not durable history.  A
-        # separate lock avoids inverting ``_agent_children_lock`` against the
-        # listener fan-out path. Values retain their owner generation so a
+        # it, and completed readings are deliberately not durable history.
+        # Values retain their owner generation so a
         # force-abandoned predecessor cannot overwrite or clear its successor
         # when a provider reuses the public parent call id, and so force-abandon
         # can purge every reading owned by the retired generation at once.
         self._agent_contexts: dict[str, tuple[int, dict[str, Any]]] = {}
-        # Latest in-flight compaction lifecycle event for each running task
-        # agent. Stored beside context usage because both are transient,
+        # Latest in-flight compaction lifecycle event for each running
+        # sub-agent. Stored beside context usage because both are transient,
         # parent-keyed reconnect state and share the same generation cleanup.
         # Value: (owner generation, compaction id, event payload).
         self._agent_compactions: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._agent_contexts_lock = threading.Lock()
-        # Recall store: a finished task agent's projected sub-trajectory (step
-        # items: id/name/arguments/output/is_error), keyed by its (parent)
-        # call_id, so /history can rebuild the collapsible card after a fresh
-        # connect / reopen while the workstream is still in memory.  LRU-bounded
-        # (oldest evicted past the cap); IN-MEMORY ONLY — durable persistence is
-        # deferred, so a cold reopen (new session) finds it empty and renders the
-        # flat parent record.  Guarded by ``_agent_children_lock`` (same low-rate
-        # agent-state path).  [[HYPOTHESIS]] the sub-trajectory is the ledger;
-        # an absent one is unknown ("not retained"), never none ("0 steps").
-        self._agent_trajectories: collections.OrderedDict[str, list[dict[str, Any]]] = (
-            collections.OrderedDict()
-        )
-        # Each retained entry's size and their total, against
-        # ``_AGENT_TRAJECTORY_BUDGET_BYTES``.  Same lock.
-        self._agent_trajectory_sizes: dict[str, int] = {}
-        self._agent_trajectory_bytes = 0
-        # (Sub-agent ``on_info`` suppression is per-thread via the module-level
-        # ``_agent_scope_var`` contextvar — no instance field.)
-        # Approval blocking — each gate thread (main loop, or a parallel
-        # task-agent thread) registers an :class:`ApprovalCycle` here and
+        # Approval blocking — each gate registers an :class:`ApprovalCycle` here and
         # waits on the CYCLE's own event; the /approve endpoint routes a
         # decision to exactly one cycle via resolve_approval.  Insertion-
         # ordered (dict) = oldest-first, which is the resolution order for
@@ -1044,11 +970,6 @@ class SessionUIBase:
         """
         if "ws_id" not in data:
             data = {**data, "ws_id": self.ws_id}
-        # Only events that can carry a child step — a top-level ``call_id`` or an
-        # ``items`` list — need the parent-tag lookup; skip the lock+scan for the
-        # high-frequency rest (content / reasoning / status / info / …).
-        if self._agent_children and ("call_id" in data or "items" in data):
-            data = self._stamp_agent_parent(data)
         with self._listeners_lock:
             self._event_id += 1
             event_id = self._event_id
@@ -1239,9 +1160,7 @@ class SessionUIBase:
         call's terminal (:meth:`_finish_chunk_call_locked`) or turn
         teardown.  Emits via :meth:`_enqueue_direct` — the same
         lock-order (``_ws_lock`` outer → ``_listeners_lock`` inner) as
-        the token flush; ``_stamp_agent_parent`` runs at the chokepoint,
-        so a sub-agent's batch stamps by its (still-registered) call_id
-        at flush time.  Deliberately does NOT flush the token batch:
+        the token flush.  Deliberately does NOT flush the token batch:
         chunk-vs-content interleaving is cosmetic (independent DOM
         subtrees) — wiring chunks into the token flush is the per-line
         amplifier this batching removes.
@@ -1295,81 +1214,6 @@ class SessionUIBase:
         """
         self._flush_chunk_batch_locked(call_id)
         self._pending_chunks.pop(call_id, None)
-
-    def _stamp_agent_parent(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Stamp ``parent_call_id`` on a sub-agent's child event.
-
-        A task agent's sub-tool events flow through the same emit path as
-        top-level tool events; the only thing marking them as a *child* is the
-        ``call_id`` registered in ``_agent_children`` by the session running
-        ``_run_agent``.  Stamping at this one fan-out choke point (rather than at
-        each call site) also catches events emitted from a tool's own background
-        thread — a streaming bash's ``tool_output_chunk`` — which an ambient
-        context var set on the worker thread would miss.  Returns a shallow copy
-        when it stamps; the input dict is never mutated."""
-        with self._agent_children_lock:
-            if not self._agent_children:
-                return data
-            cid = data.get("call_id")
-            if isinstance(cid, str) and cid in self._agent_children:
-                data = {**data, "parent_call_id": self._agent_children[cid]}
-            items = data.get("items")
-            if isinstance(items, list) and any(
-                isinstance(it, dict) and it.get("call_id") in self._agent_children for it in items
-            ):
-                data = {
-                    **data,
-                    "items": [
-                        {**it, "parent_call_id": self._agent_children[it["call_id"]]}
-                        if isinstance(it, dict) and it.get("call_id") in self._agent_children
-                        else it
-                        for it in items
-                    ],
-                }
-        return data
-
-    def note_agent_child(self, child_call_id: str, parent_call_id: str) -> None:
-        """Register a sub-agent's child tool call so ``_enqueue`` tags its events
-        with ``parent_call_id``.  Called by the session for each sub-tool a
-        ``_run_agent`` issues, before the tool emits anything.
-
-        The session mints each sub-agent child id session-unique
-        (``f"{parent_call_id}::r{run}s{step}::{tc_id}"``) before registering
-        it here: the run tag de-collides agent runs (concurrent in the
-        parent's 4-wide pool, or sequential runs whose PARENT id a local
-        server reused), and the step tag de-collides that server's
-        per-response sequential sub-tool ids (``call_0``) across the SAME
-        agent's turns — one key names one call, so steps can't mis-nest or
-        collapse."""
-        if not child_call_id or not parent_call_id:
-            return
-        with self._agent_children_lock:
-            self._agent_children[child_call_id] = parent_call_id
-
-    def clear_agent_children(
-        self,
-        parent_call_id: str,
-        *,
-        child_ids: set[str] | None = None,
-    ) -> None:
-        """Drop one task invocation's child registrations.
-
-        ``child_ids=None`` retains the historical broad cleanup.  A concrete
-        set is used by live task runs because a provider can reuse the parent
-        call id across force-successor generations; exact cleanup must not
-        delete the successor's independently minted children.
-        """
-        with self._agent_children_lock:
-            if child_ids is None:
-                candidates = [c for c, p in self._agent_children.items() if p == parent_call_id]
-            else:
-                candidates = [
-                    child_id
-                    for child_id in child_ids
-                    if self._agent_children.get(child_id) == parent_call_id
-                ]
-            for c in candidates:
-                del self._agent_children[c]
 
     def on_agent_context(
         self,
@@ -1472,65 +1316,6 @@ class SessionUIBase:
 
         _contexts, compactions = self._snapshot_agent_transients()
         return compactions
-
-    def on_agent_step(self, parent_call_id: str, item: dict[str, Any]) -> None:
-        """Paint a sub-agent's auto-executed tool step as pending under its
-        parent card so it shows live before it completes.  (Approval-gated
-        sub-tools paint via :meth:`approve_tools`.)  The child is already
-        registered via ``note_agent_child``, so ``_enqueue`` stamps
-        ``parent_call_id`` onto this ``tool_pending``."""
-        self._enqueue({"type": "tool_pending", "items": self._serialize_approval_items([item])})
-
-    def begin_agent_scope(self) -> None:
-        """Enter a task agent's execution.  Until the matching
-        :meth:`end_agent_scope`, the web pane drops ``on_info`` lines from THIS
-        thread (the task card carries the sub-agent's visible output, so the info
-        chatter would only escape to the top level).  Per-thread via
-        :data:`_agent_scope_var` so a parallel SIBLING tool in another pool
-        thread isn't suppressed; depth-counted for safety though task agents
-        don't nest.  The session brackets each ``_run_agent`` with this pair."""
-        _agent_scope_var.set(_agent_scope_var.get() + 1)
-
-    def end_agent_scope(self) -> None:
-        """Leave a task agent's execution (see :meth:`begin_agent_scope`)."""
-        _agent_scope_var.set(max(0, _agent_scope_var.get() - 1))
-
-    def stash_agent_trajectory(self, call_id: str, steps: list[dict[str, Any]]) -> None:
-        """Retain a finished task agent's projected sub-trajectory (step items)
-        keyed by its call_id so ``/history`` can rebuild the card on a fresh
-        connect / reopen while the workstream is in memory.  LRU-bounded by
-        count and by size; the newest write is most-recently-used, oldest
-        evicted past either cap, and one larger than the whole size budget
-        replaces nothing and is not retained.  See :data:`_AGENT_TRAJECTORY_CAP`,
-        :data:`_AGENT_TRAJECTORY_BUDGET_BYTES` and the field comment in
-        ``__init__``."""
-        if not call_id:
-            return
-        size = _trajectory_bytes(steps)
-        with self._agent_children_lock:
-            if call_id in self._agent_trajectories:
-                del self._agent_trajectories[call_id]
-                self._agent_trajectory_bytes -= self._agent_trajectory_sizes.pop(call_id, 0)
-            if size > _AGENT_TRAJECTORY_BUDGET_BYTES:
-                return
-            self._agent_trajectories[call_id] = steps
-            self._agent_trajectory_sizes[call_id] = size
-            self._agent_trajectory_bytes += size
-            while (
-                len(self._agent_trajectories) > _AGENT_TRAJECTORY_CAP
-                or self._agent_trajectory_bytes > _AGENT_TRAJECTORY_BUDGET_BYTES
-            ):
-                evicted, _ = self._agent_trajectories.popitem(last=False)
-                self._agent_trajectory_bytes -= self._agent_trajectory_sizes.pop(evicted, 0)
-
-    def get_agent_trajectory(self, call_id: str) -> list[dict[str, Any]] | None:
-        """Read a stashed sub-trajectory, or ``None`` if not retained (evicted,
-        or a cold reopen with an empty store).  ``None`` is the honest "unknown"
-        signal — the caller renders the flat parent record, never a 0-step card."""
-        if not call_id:
-            return None
-        with self._agent_children_lock:
-            return self._agent_trajectories.get(call_id)
 
     def _register_listener(
         self, maxsize: int = _DEFAULT_LISTENER_QUEUE_MAX
@@ -2555,8 +2340,8 @@ class SessionUIBase:
         to ``attention`` just before a card.  A batch those steps settle stays
         ``running``.
 
-        Reentrant by design: several gate threads (main loop + parallel
-        task agents) run this body concurrently, each against its own
+        Reentrant by design: several gate threads may run this body
+        concurrently, each against its own
         :class:`ApprovalCycle`.  Shared state is touched only under
         ``_ws_lock`` and scoped to this batch's call_ids.
         """
@@ -2586,7 +2371,7 @@ class SessionUIBase:
                 self._end_approval_admission()
 
         # Production ChatSession gates carry the coherent judge-config
-        # snapshot captured for THIS batch. Parallel task-agent gates may be
+        # snapshot captured for THIS batch. A gate may be
         # queued while another batch observes a hot reload; reading mutable UI
         # attributes here would let one gate combine the other's enabled flag,
         # threshold, and timeout. Direct/legacy UI callers do not stamp the
@@ -4755,14 +4540,6 @@ class SessionUIBase:
             log.warning("Failed to record usage event", exc_info=True)
 
     def on_info(self, message: str) -> None:
-        # Inside a task agent (on THIS thread), progress chatter ("[task done] N
-        # chars", a tool's "fetched N chars") carries no call_id, so it can't
-        # nest under the task card — drop it on the web pane rather than let it
-        # escape to the top level.  Per-thread, so a parallel sibling tool's info
-        # still shows.  The card shows the steps + result; the CLI overrides this
-        # method and keeps the lines (no card there).
-        if _agent_scope_var.get() > 0:
-            return
         self._enqueue({"type": "info", "message": message})
 
     def on_error(self, message: str) -> None:
@@ -4887,8 +4664,6 @@ class SessionUIBase:
                 generation=generation,
                 superseded=superseded,
             )
-        if _agent_scope_var.get() > 0:
-            return None
         cid = int(payload.get("compaction_id") or 0)
         phase = payload.get("phase")
         if phase == "end":

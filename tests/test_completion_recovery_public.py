@@ -1,12 +1,10 @@
-"""Recovery failures preserve public task history and settle overflow owners."""
+"""A failure inside the overflow recovery settles its owner."""
 
 from __future__ import annotations
 
 import copy
-import json
 from collections import deque
 from typing import Any
-from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -26,9 +24,6 @@ from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
 from turnstone.core.storage import get_storage
 from turnstone.core.trajectory import Turn
 
-_TASK_ID = "task-public"
-_PRIOR = "I completed the file write; analysis remains unfinished."
-_FILE_CONTENT = "one completed child write\n"
 _SUMMARY = "private summary that must never be committed"
 _SUMMARY_TOKENS = 73
 
@@ -117,11 +112,6 @@ def session(tmp_db, monkeypatch):
     result._title_generated = True
     result._RETRY_BASE_DELAY = 0
     result.auto_approve = True
-    result._agent_prompt_components = ()
-    result._task_tools = [
-        tool for tool in result._task_tools if tool["function"]["name"] == "write_file"
-    ]
-    assert len(result._task_tools) == 1
     return result
 
 
@@ -129,47 +119,6 @@ def _install_sdk(session, *scripts: dict[str, Any] | Exception) -> _StrictSDK:
     sdk = _StrictSDK(*scripts)
     session._primary_lane().client.chat.completions.create = sdk
     return sdk
-
-
-def _child_write(path) -> dict[str, Any]:
-    return {
-        "content": _PRIOR,
-        "tool_calls": [
-            {
-                "id": "child-write",
-                "name": "write_file",
-                "arguments": json.dumps(
-                    {"path": str(path), "content": _FILE_CONTENT, "mode": "append"}
-                ),
-            }
-        ],
-        "finish_reason": "tool_calls",
-        "prompt_tokens": 40,
-    }
-
-
-def _parent_results(ui) -> list[dict[str, Any]]:
-    return [
-        event
-        for event in ui.events
-        if event.get("type") == "tool_result"
-        and event.get("call_id") == _TASK_ID
-        and not event.get("accepted")
-    ]
-
-
-def _assert_written_once(path, ui) -> list[dict[str, Any]]:
-    assert path.read_text() == _FILE_CONTENT
-    steps = ui.get_agent_trajectory(_TASK_ID)
-    assert steps is not None and len(steps) == 1
-    assert steps[0]["name"] == "write_file"
-    assert steps[0]["is_error"] is False
-    assert "Appended" in steps[0]["output"]
-    # Ordinary successful child receipts omit the optional effect annotation.
-    assert steps[0].get("effect_status") in (None, "committed")
-    assert ui._snapshot_agent_contexts() == []
-    assert ui._snapshot_agent_compactions() == []
-    return steps
 
 
 @pytest.fixture(params=["ordinary", "transport", "overflow"])
@@ -185,17 +134,14 @@ def _summary_response() -> dict[str, Any]:
     return {"content": _SUMMARY, "completion_tokens": _SUMMARY_TOKENS}
 
 
-def _assert_failed_compaction(ui, target: str) -> None:
+def _assert_failed_compaction(ui) -> None:
     events = [event for event in ui.events if event.get("type") == "compaction"]
     starts = [event for event in events if event["phase"] == "start"]
     ends = [event for event in events if event["phase"] == "end"]
     assert len(starts) == len(ends) == 1
     assert starts[0]["compaction_id"] == ends[0]["compaction_id"]
-    assert all(event.get("target", "workstream") == target for event in events)
     assert ends[0]["ok"] is False
     assert ends[0]["reason"] == "error"
-    if target == "task_agent":
-        assert all(event["parent_call_id"] == _TASK_ID for event in events)
     assert sum(usage["completion_tokens"] == _SUMMARY_TOKENS for usage in ui.aux_usage) == 1
     assert _SUMMARY not in str(ui.events)
 
@@ -219,7 +165,7 @@ def test_main_overflow_summary_observer_fault_stops_the_owner(session, observer_
 
     assert failure.value.__cause__ is observer_fault
     sdk.assert_finished(2)
-    _assert_failed_compaction(session.ui, "workstream")
+    _assert_failed_compaction(session.ui)
     assert _SUMMARY not in str(session.messages)
     assert _SUMMARY not in str(storage.load_messages(session.ws_id))
     errors = [event for event in session.ui.events if event.get("type") == "error"]
@@ -228,43 +174,3 @@ def test_main_overflow_summary_observer_fault_stops_the_owner(session, observer_
     assert last_error == str(failure.value)
     assert "Local model-call completion accounting failed" in last_error
     assert "Context window exceeded" not in last_error
-
-
-def test_task_overflow_summary_observer_fault_fails_without_salvage(
-    session, tmp_path, observer_fault
-):
-    path = tmp_path / "effect-before-overflow.txt"
-    session.ui.summary_fault = observer_fault
-    sdk = _install_sdk(
-        session,
-        _child_write(path),
-        ContextWindowExceededError("maximum context length exceeded"),
-        _summary_response(),
-    )
-
-    with (
-        patch.object(
-            session, "_guard_subagent_synthesis", wraps=session._guard_subagent_synthesis
-        ) as synthesis,
-        patch.object(session.ui, "begin_agent_scope", wraps=session.ui.begin_agent_scope) as begin,
-        patch.object(session.ui, "end_agent_scope", wraps=session.ui.end_agent_scope) as end,
-    ):
-        call_id, output = session._exec_task(
-            {"call_id": _TASK_ID, "prompt": "Write the file and finish the analysis."}
-        )
-
-    assert call_id == _TASK_ID
-    assert output.startswith("Task error: Local model-call completion accounting failed")
-    assert _PRIOR not in output
-    assert _SUMMARY not in output
-    synthesis.assert_not_called()
-    begin.assert_called_once()
-    end.assert_called_once()
-    sdk.assert_finished(3)
-    _assert_failed_compaction(session.ui, "task_agent")
-    _assert_written_once(path, session.ui)
-    terminal = _parent_results(session.ui)
-    assert len(terminal) == 1
-    assert terminal[0]["is_error"] is True
-    assert terminal[0]["output"] == output
-    assert _SUMMARY not in str(get_storage().load_messages(session.ws_id))

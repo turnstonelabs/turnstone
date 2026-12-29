@@ -7,7 +7,6 @@ compaction reads that summary whole.
 
 from __future__ import annotations
 
-import re
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -19,14 +18,11 @@ from tests._session_helpers import (
     arm_session,
     as_stream,
     make_registered_session,
-    make_result,
     make_session,
     mock_completion_result,
 )
-from tests.test_task_agent_compaction import _run_script, _tool_result, _usage
 from turnstone.core.compaction import CompactionEngine
 from turnstone.core.fence import TOKEN_PLACEHOLDER
-from turnstone.core.metacognition import NUDGE_TASK_COMPACTION_RESUME
 from turnstone.core.storage._utils import COMPACTION_SOURCE, COMPACTION_SUMMARY_LABEL
 from turnstone.core.trajectory import Turn, TurnTime, dicts_from_turns, turns_from_dicts
 
@@ -297,34 +293,6 @@ def test_the_next_compaction_reads_an_earlier_summary_whole(tmp_db: str) -> None
         assert label == f"USER: {COMPACTION_SUMMARY_LABEL}"
         assert summary == "ASSISTANT: " + long.replace("\n", "\n    ")
         assert f"truncated — {len(long):,} chars total" in message
-
-
-def test_a_task_agents_summarizer_reads_the_same() -> None:
-    """Its results with their times, then its own earlier summary, whole."""
-    session = make_session(auto_compact_pct=0.8)
-    long = "\n".join(f"- {AT} thing {n} happened" for n in range(200))
-    bodies: list[str] = []
-    with patch.object(
-        session, "_utility_completion", side_effect=_summarizer([long, "dense"], bodies)
-    ):
-        _run_script(
-            session,
-            # 19,000 tokens of four characters each.
-            [Turn.system("immutable task identity"), Turn.user("contract" * 9_500)],
-            [
-                _tool_result(prompt_tokens=19_000),
-                _tool_result(prompt_tokens=19_000),
-                make_result("done", usage=_usage(30)),
-            ],
-            window=20_000,
-        )
-    first, second = (body.split("\n\n") for body in bodies)
-    timed = re.compile(r"TOOL\[search\] \[received 2\S+, ran \S+\]: x")
-    assert timed.fullmatch(first[-1]) and timed.fullmatch(second[-1])
-    label, summary, note = second[:3]
-    assert label == f"USER: {COMPACTION_SUMMARY_LABEL}"
-    assert summary == "ASSISTANT: " + long.replace("\n", "\n    ")
-    assert note.startswith("USER [received 2") and note.endswith(NUDGE_TASK_COMPACTION_RESUME)
 
 
 @pytest.mark.parametrize("most", [1_000_000, 9_000], ids=["too long to ask", "refused as too long"])

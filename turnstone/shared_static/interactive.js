@@ -2604,10 +2604,6 @@ class Pane {
     // each sequential TOOL row with the matching sequential call occurrence.
     const pendingToolRows = new Map();
     const pendingAssessments = new Map();
-    // Task-agent recall: call_id -> card .conv-agent wrap, so the tool-result
-    // branch can flip the card's done/error state from the task's own result
-    // (mirroring the live appendToolOutput), not from sub-step errors.
-    const agentCardWraps = {};
     let lastToolBlock = null;
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
@@ -2720,13 +2716,6 @@ class Pane {
                   tc.id,
                   row,
                 );
-              }
-              // Task-agent recall: rebuild the collapsible card under this row
-              // from its stashed sub-trajectory (the /history `agent_steps`
-              // overlay).  Absent ⇒ flat parent row (cold / not-retained).
-              if (tc.agent_steps && tc.agent_steps.length) {
-                const wrap = this._replayAgentCard(row, tc.agent_steps);
-                if (tc.id) agentCardWraps[tc.id] = wrap;
               }
               // Output-guard finding — deferred until the tool result lands so
               // it anchors under the output (mirrors live showOutputWarning).
@@ -2849,16 +2838,6 @@ class Pane {
               msg.agent_ws_id,
               isToolError,
             );
-          }
-          // Task-agent recall: flip its card done/error from the task's OWN
-          // result (matching the live appendToolOutput) — NOT from sub-step
-          // errors, since a sub-tool can fail and the agent still synthesize.
-          const resultAgentWrap =
-            (resultTarget && resultTarget.querySelector(".conv-agent")) ||
-            (msg.tool_call_id && agentCardWraps[msg.tool_call_id]);
-          if (resultAgentWrap) {
-            resultAgentWrap.dataset.state = msg.is_error ? "error" : "done";
-            this._syncAgentToggleLabel(resultAgentWrap);
           }
           if (resultTarget) {
             // Replay is already historical: stage a fold even while Default is
@@ -3980,7 +3959,6 @@ class Pane {
     if (
       !details.isError &&
       !details.denied &&
-      !details.exceptional &&
       (!effectStatus || effectStatus === "committed")
     ) {
       return false;
@@ -4216,40 +4194,6 @@ class Pane {
       open -= 1;
     }
     return open > 0 && !this.readOnly;
-  }
-
-  _replayAgentCard(row, steps) {
-    // Rebuild a finished task agent's card from its recalled step items
-    // (/history `agent_steps`), mirroring the live _routeAgentItems nesting so a
-    // reload looks identical: a collapsed body of step rows, each with its
-    // result.  Recall is terminal — no live approval affordances.  Card state
-    // defaults to "done"; the caller flips it to "error" from the task's OWN
-    // result (the role==="tool" branch), matching the live path — sub-step
-    // errors don't decide it (an agent can recover and synthesize fine).
-    const card = buildAgentCardBody();
-    steps.forEach((step) => {
-      const stepRow = buildToolDiv(synthToolItem(step), "");
-      card.body.appendChild(stepRow);
-      this._markAgentStepExceptional(stepRow, {
-        isError: !!step.is_error,
-        denied: !!step.denied,
-        exceptional: !!step.contains_exceptional,
-        effectStatus: step.effect_status,
-      });
-      const out = stripAnsi(String(step.output || "")).trim();
-      if (out) {
-        card.body.appendChild(renderCollapsibleOutput(out, !!step.is_error));
-        const denied = step.denied || /^(Denied by user|Blocked)/.test(out);
-        const fileChip = this._fileResultChip(
-          stepRow, step.is_error, denied, step.effect_status,
-        );
-        if (fileChip) card.body.appendChild(fileChip);
-      }
-    });
-    card.wrap.dataset.state = "done";
-    this._updateAgentLabel(card);
-    row.appendChild(card.wrap);
-    return card.wrap;
   }
 
   // Whether a result is the conversation's own.  What comes of a sub-agent's,
@@ -5180,7 +5124,7 @@ function buildToolDiv(item, indexLabel) {
 
 // Synthesize the live `item` shape ({func_name, call_id, arguments}, and `line`
 // for the server's header) from a stored tool_call ({name, id, arguments}) so
-// /history replay AND task-agent card recall render the SAME .conv-row as the
+// /history replay AND a sub-agent's stored steps render the SAME .conv-row as the
 // live path.  The line mirrors the live serialize: bash shows the command;
 // other tools show `key: value` lines, values clipped at 80 chars; unparseable
 // args fall back to a raw clip.  The whole text rides along as `arguments` for
@@ -5382,7 +5326,7 @@ function renderToolOutput(stripped, isError) {
 // Shared recipe: render tool output and fold it past 10 lines (a long line
 // counting as several) behind "show all".  The one source for the live
 // appendToolOutput's plain-output path, the /history tool-result replay, and
-// the task-agent card recall — so the threshold can't drift between them.
+// a sub-agent's stored steps — so the threshold can't drift between them.
 function renderCollapsibleOutput(stripped, isError) {
   return withResultExpand(renderToolOutput(stripped, isError), 10);
 }

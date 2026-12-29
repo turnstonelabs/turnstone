@@ -206,7 +206,6 @@ class "ChatSession" as ChatSession {
     - _durability_next_ticket: int
     + model_alias: str | None {property}
     - _tools: list[dict]
-    - _task_tools: list[dict]
     - _read_files: set[str]
     - system_messages: list[dict]
     --
@@ -231,7 +230,6 @@ class "ChatSession" as ChatSession {
     - _on_mcp_tools_changed()
     - _rebuild_tool_search()
     + close()
-    - _run_agent(messages, tools, ...) → str
     - _compact_messages(auto: bool, my_generation: int)
     - _commit_for_generation(generation, commit)
     - _publish_for_generation(generation, publish)
@@ -534,7 +532,7 @@ RateLimiter --> "*" TokenBucket : per user or address
 
 note bottom of ChatSession
   Central engine: multi-turn LLM loop
-  with tool dispatch, agent sub-sessions,
+  with tool dispatch, sub-agents,
   context compaction, and memory persistence.
   Provider-agnostic — delegates all LLM
   communication to LLMProvider adapters.

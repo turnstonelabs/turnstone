@@ -16,9 +16,6 @@ Lifetime rules (the #816 rule, extended):
   with the owning session: :meth:`BackgroundShellRegistry.close` runs from
   ``ChatSession.close()``, which every workstream-teardown path funnels
   through.
-* Shells spawned inside a task_agent carry that agent's ``owner`` tag; the
-  agent's ``finally`` reaps them, and owner-scoped lookup keeps parallel
-  agents (and the parent) from touching each other's handles.
 
 Output is buffered per shell as a rolling deque of lines (stderr tagged
 ``[stderr] `` inline, arrival order) capped by total characters with
@@ -68,7 +65,7 @@ _DEFAULT_MAX_BUFFER_CHARS = 200_000
 # hold a pipe open past this — the drain is a daemon thread and leaks
 # (logged) until that process dies, same acceptance as the foreground tool.
 _DRAIN_JOIN_TIMEOUT_S = 5
-# TOTAL join budget for ``kill``/``reap`` across all of a shell's threads
+# TOTAL join budget for ``kill`` across all of a shell's threads
 # (not per-thread — a wedged drain must not stack timeouts).
 _WAITER_JOIN_TIMEOUT_S = 10
 # TOTAL join budget for ``close()`` across ALL shells.  close() runs on the
@@ -117,7 +114,7 @@ _FILTER_HELPER_SRC = (
 
 
 class UnknownShellError(LookupError):
-    """No shell with that id is visible in the caller's owner scope."""
+    """The session has no shell with that id."""
 
 
 class TooManyShellsError(RuntimeError):
@@ -435,7 +432,6 @@ class BackgroundShell:
         command: str,
         proc: subprocess.Popen[str],
         pgid: int,
-        owner: str | None,
         script_path: str,
         max_buffer_chars: int,
         stdin_master: io.FileIO | None,
@@ -445,7 +441,6 @@ class BackgroundShell:
         self.proc = proc
         self.pid = proc.pid
         self.pgid = pgid
-        self.owner = owner
         self.status: ShellStatus = "running"
         self.exit_code: int | None = None
         self.lock = threading.Lock()
@@ -557,7 +552,6 @@ class BackgroundShellRegistry:
         command: str,
         *,
         env: dict[str, str] | None = None,
-        owner: str | None = None,
         stop_on_error: bool = False,
     ) -> BackgroundShell:
         """Start ``command`` as a detached shell; return its record.
@@ -571,11 +565,11 @@ class BackgroundShellRegistry:
             env = scrubbed_env()
         # Fast-fail before paying disk + fork; re-checked authoritatively
         # under the lock after the fork (spawn stays lock-free through the
-        # slow syscalls so close()/reap() — which serialize on the registry
+        # slow syscalls so close() — which serializes on the registry
         # lock with a total time budget — can never be blocked behind a
         # stalled filesystem write or fork).
         with self._lock:
-            self._check_capacity_locked(owner)
+            self._check_capacity_locked()
         # Shared prologue with the foreground bash tool — the waiter unlinks
         # the script after exit and releases the shell's stdin.
         stdin_fd, stdin_master = _background_stdin()
@@ -595,23 +589,22 @@ class BackgroundShellRegistry:
                 # won the race while we were forking.  Refusal lands in the
                 # outer handler, which reaps the freshly-forked group —
                 # nothing may outlive a failed call (#816 rule).
-                self._check_capacity_locked(owner)
+                self._check_capacity_locked()
                 self._counter += 1
                 shell = BackgroundShell(
                     shell_id=f"bash_{self._counter}",
                     command=command,
                     proc=proc,
                     pgid=pgid,
-                    owner=owner,
                     script_path=script_path,
                     max_buffer_chars=self._max_buffer_chars,
                     stdin_master=stdin_master,
                 )
                 # Publish, wire and START the threads under the registry
-                # lock: close()/reap() take the same lock, so they can never
+                # lock: close() takes the same lock, so it can never
                 # observe a registered shell whose threads aren't started
-                # (they would "join" nothing and return while the drains /
-                # waiter start up behind them).  Registration is popped on a
+                # (it would "join" nothing and return while the drains /
+                # waiter start up behind it).  Registration is popped on a
                 # start failure IN the same hold, so a thread-exhausted node
                 # (RLIMIT_NPROC) can't strand an orphan record whose
                 # never-started Thread objects would make every later
@@ -663,34 +656,19 @@ class BackgroundShellRegistry:
             "bg_shell.spawned",
             shell_id=shell.shell_id,
             pid=shell.pid,
-            owner=owner or "",
         )
         return shell
 
-    def _check_capacity_locked(self, owner: str | None) -> None:
+    def _check_capacity_locked(self) -> None:
         """Raise if closed or at the live-shell cap.  Caller holds the lock."""
         if self._closed:
             raise RuntimeError("background shells unavailable: session is closing")
-        live = [s for s in self._shells.values() if s.status == "running"]
+        live = [s.shell_id for s in self._shells.values() if s.status == "running"]
         if len(live) < self._max_shells:
             return
-        # The cap is registry-wide (it protects the node), but the advice
-        # must be scope-honest: kill_shell is owner-scoped, so naming
-        # another scope's ids would send the caller in circles.
-        mine = [s.shell_id for s in live if s.owner == owner]
-        others = len(live) - len(mine)
-        if mine:
-            detail = f"In your scope: {', '.join(mine)} — stop one with kill_shell"
-            if others:
-                detail += f"; {others} more belong to other agents"
-            detail += "."
-        else:
-            detail = (
-                f"All {others} belong to other agents' scopes and end when "
-                "those agents finish; wait and retry."
-            )
         raise TooManyShellsError(
-            f"Background shell limit reached ({self._max_shells} running). {detail}"
+            f"Background shell limit reached ({self._max_shells} running): "
+            f"{', '.join(live)}. Stop one with kill_shell."
         )
 
     @staticmethod
@@ -771,14 +749,12 @@ class BackgroundShellRegistry:
 
     # -- Lookup / reads ------------------------------------------------------
 
-    def _get(self, shell_id: str, owner: str | None) -> BackgroundShell:
+    def _get(self, shell_id: str) -> BackgroundShell:
         with self._lock:
             shell = self._shells.get(shell_id)
-            if shell is not None and shell.owner == owner:
+            if shell is not None:
                 return shell
-            visible = [
-                f"{s.shell_id} ({s.status})" for s in self._shells.values() if s.owner == owner
-            ]
+            visible = [f"{s.shell_id} ({s.status})" for s in self._shells.values()]
         known = (
             f" Known shells: {', '.join(visible)}." if visible else " No background shells exist."
         )
@@ -788,13 +764,13 @@ class BackgroundShellRegistry:
         with self._lock:
             return shell_id in self._shells
 
-    def shells(self, owner: str | None = None) -> list[BackgroundShell]:
-        """Snapshot of the given scope's shells, in spawn order."""
+    def shells(self) -> list[BackgroundShell]:
+        """Snapshot of the shells, in spawn order."""
         with self._lock:
-            return [s for s in self._shells.values() if s.owner == owner]
+            return list(self._shells.values())
 
     def has_running(self) -> bool:
-        """Whether any shell, whatever its owner, is still running."""
+        """Whether any shell is still running."""
         with self._lock:
             return any(shell.status == "running" for shell in self._shells.values())
 
@@ -802,7 +778,6 @@ class BackgroundShellRegistry:
         self,
         shell_id: str,
         *,
-        owner: str | None = None,
         filter_pattern: str | None = None,
         max_chars: int | None = None,
     ) -> ShellRead:
@@ -813,7 +788,7 @@ class BackgroundShellRegistry:
         consumed: on a successful read the cursor advances past the whole
         delta.  A failed or timed-out filter consumes NOTHING — the model
         can retry without the filter and still get its output.  Raises
-        :class:`UnknownShellError` outside the caller's scope, ``re.error``
+        :class:`UnknownShellError` for an unknown id, ``re.error``
         for a bad pattern, and :class:`FilterTimeoutError` for a pattern
         that blows the time bound (catastrophic backtracking).
 
@@ -825,7 +800,7 @@ class BackgroundShellRegistry:
         :data:`_FILTER_SCAN_MULTIPLE` times the bound, so each call is bounded
         and still advances the cursor.
         """
-        shell = self._get(shell_id, owner)
+        shell = self._get(shell_id)
         pattern: re.Pattern[str] | None = None
         if filter_pattern:
             if len(filter_pattern) > _MAX_FILTER_PATTERN_CHARS:
@@ -930,7 +905,7 @@ class BackgroundShellRegistry:
                 done = done and not t.is_alive()
         return done
 
-    def kill(self, shell_id: str, *, owner: str | None = None) -> BackgroundShell:
+    def kill(self, shell_id: str) -> BackgroundShell:
         """SIGKILL ``shell_id``'s whole group; return its (updated) record.
 
         Suppresses the exit callback — the caller asked for this exit, so
@@ -940,31 +915,11 @@ class BackgroundShellRegistry:
         uninterruptible sleep can still read ``running`` after the join
         budget — callers report that honestly rather than assuming.
         """
-        shell = self._get(shell_id, owner)
+        shell = self._get(shell_id)
         self._signal_group(shell)
         if not self._join_threads([shell], _WAITER_JOIN_TIMEOUT_S):
             log.warning("bg_shell.kill_join_timeout", shell_id=shell.shell_id, pid=shell.pid)
         return shell
-
-    def reap(self, *, owner: str | None) -> None:
-        """Kill every shell belonging to ``owner`` and drop their records.
-
-        Used by the task_agent teardown: a sub-agent's shells are bound to
-        the sub-agent's lifetime (never handed to the parent), and dropping
-        the records keeps dead ``bash_N`` handles from cluttering scope
-        listings.  Suppresses the exit callback for the shells it kills,
-        same as :meth:`kill` — teardown is the caller's own act, there is
-        nothing to announce.
-        """
-        with self._lock:
-            mine = [s for s in self._shells.values() if s.owner == owner]
-        for shell in mine:
-            self._signal_group(shell)
-        if not self._join_threads(mine, _WAITER_JOIN_TIMEOUT_S):
-            log.warning("bg_shell.reap_join_timeout", owner=owner or "")
-        with self._lock:
-            for shell in mine:
-                self._shells.pop(shell.shell_id, None)
 
     def signal_all(self) -> None:
         """SIGKILL every live shell's group WITHOUT joining or unregistering.
