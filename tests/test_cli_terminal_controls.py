@@ -665,6 +665,7 @@ _COVERED = {
     "on_content_token": "reply",
     "on_stream_end": "reply",
     "approve_tools": "(the card tests)",
+    "_ask": "(the card tests)",
     "on_tool_result": "tool_error",
     "on_agent_step": "agent_step",
     "on_error": "error",

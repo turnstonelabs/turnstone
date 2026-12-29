@@ -5,9 +5,8 @@ from __future__ import annotations
 import copy
 import json
 from collections import deque
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -19,7 +18,6 @@ from tests._session_helpers import (
     make_registered_session,
     replace_session_lane,
 )
-from tests.test_workstream_endpoints import _build_history_app
 from turnstone.core.completion_recovery import ModelTurnLocalError
 from turnstone.core.judge import JudgeConfig
 from turnstone.core.memory import load_last_error
@@ -30,7 +28,6 @@ from turnstone.core.trajectory import Turn
 
 _TASK_ID = "task-public"
 _PRIOR = "I completed the file write; analysis remains unfinished."
-_GUARDED = "The file was written; this is guarded partial work."
 _FILE_CONTENT = "one completed child write\n"
 _SUMMARY = "private summary that must never be committed"
 _SUMMARY_TOKENS = 73
@@ -173,99 +170,6 @@ def _assert_written_once(path, ui) -> list[dict[str, Any]]:
     assert ui._snapshot_agent_contexts() == []
     assert ui._snapshot_agent_compactions() == []
     return steps
-
-
-def test_failed_task_partial_survives_parent_fold_and_warm_cold_history(session, tmp_path):
-    path = tmp_path / "completed-effect.txt"
-    sdk = _install_sdk(
-        session,
-        {
-            "tool_calls": [
-                {
-                    "id": _TASK_ID,
-                    "name": "task_agent",
-                    "arguments": json.dumps({"prompt": "Write the file and finish the analysis."}),
-                }
-            ],
-            "finish_reason": "tool_calls",
-        },
-        _child_write(path),
-        {"content": ""},
-        {"content": "  "},
-        {"content": ""},
-        {"content": "The task failed after writing the file."},
-    )
-
-    def guard(_call_id, output, func_name, **_kwargs):
-        if func_name == "task_agent_synthesis":
-            assert output == _PRIOR
-            return _GUARDED, None
-        return output, None
-
-    with patch.object(session, "_evaluate_output", side_effect=guard) as evaluate:
-        session.send("Delegate the file write and analysis.")
-
-    sdk.assert_finished(6)
-    guarded = [call for call in evaluate.call_args_list if call.args[2] == "task_agent_synthesis"]
-    assert len(guarded) == 1
-    terminal = _parent_results(session.ui)
-    assert len(terminal) == 1
-    assert terminal[0]["is_error"] is True
-    output = terminal[0]["output"]
-    assert output.startswith("Task error:")
-    assert "Incomplete task" in output
-    assert _GUARDED in output
-    assert _PRIOR not in output
-    accepted = [
-        event
-        for event in session.ui.events
-        if event.get("type") == "tool_result"
-        and event.get("call_id") == _TASK_ID
-        and event.get("accepted")
-    ]
-    assert len(accepted) == 1
-    assert accepted[0]["is_error"] is True
-    assert accepted[0]["output"] == output
-    steps = _assert_written_once(path, session.ui)
-
-    tool_turns = [
-        turn for turn in session.messages if turn.role == "tool" and turn.tool_call_id == _TASK_ID
-    ]
-    assert len(tool_turns) == 1
-    assert tool_turns[0].is_error is True
-    assert tool_turns[0].text == output
-    storage = get_storage()
-    durable = [
-        row
-        for row in storage.load_messages(session.ws_id, repair=False)
-        if row.get("tool_call_id") == _TASK_ID
-    ]
-    assert len(durable) == 1
-    assert durable[0]["is_error"] is True
-    assert durable[0]["content"] == output
-
-    manager = MagicMock()
-    manager.get.return_value = SimpleNamespace(id=session.ws_id, session=session, ui=session.ui)
-    with _build_history_app(manager, storage) as client:
-        warm = client.get(f"/v1/api/workstreams/{session.ws_id}/history")
-        assert warm.status_code == 200
-        # A genuinely cold workstream, not a live session with an empty stash.
-        manager.get.return_value = None
-        cold = client.get(f"/v1/api/workstreams/{session.ws_id}/history")
-        assert cold.status_code == 200
-
-    for response, retained in ((warm, True), (cold, False)):
-        messages = response.json()["messages"]
-        tool = next(row for row in messages if row.get("tool_call_id") == _TASK_ID)
-        assert tool["is_error"] is True
-        assert tool["content"] == output
-        parent_call = next(
-            call for row in messages for call in row.get("tool_calls", []) if call["id"] == _TASK_ID
-        )
-        if retained:
-            assert parent_call["agent_steps"] == steps
-        else:
-            assert "agent_steps" not in parent_call
 
 
 @pytest.fixture(params=["ordinary", "transport", "overflow"])

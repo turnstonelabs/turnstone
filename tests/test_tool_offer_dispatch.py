@@ -1180,19 +1180,35 @@ class TestEvalHarness:
         assert session.system_messages == other_run.system_messages
         other_run.close()
         try:
-            provider = arm_session(
-                session, _reply(_call("task_agent", {"prompt": "look"})), _answer(), _answer()
-            )
-            with patch.object(session, "_evaluate_intent", return_value=None):
-                session.send_headless("go", max_turns=2)
+            provider = arm_session(session, _answer())
+            session.send_headless("go", max_turns=1)
         finally:
             session.close()
-        requests = [c.kwargs["messages"][:2] for c in provider.create_streaming.call_args_list]
-        assert [user["content"].split("\n")[0] for _, user in requests] == ["go", "look", "go"]
-        assert requests[0][0]["content"].startswith(prompt)
-        for system, user in requests:  # the task agent's prompt too, which the session composed
-            (declared,) = re.findall(r"`\[start system-reminder_(\w+)\]`", system["content"])
-            assert re.findall(r"\[start system-reminder_(\w+)\]", user["content"]) == [declared]
+        [request] = provider.create_streaming.call_args_list
+        system, user = request.kwargs["messages"][:2]
+        assert user["content"].split("\n")[0] == "go"
+        assert system["content"].startswith(prompt)
+        (declared,) = re.findall(r"`\[start system-reminder_(\w+)\]`", system["content"])
+        assert re.findall(r"\[start system-reminder_(\w+)\]", user["content"]) == [declared]
+
+    def test_a_task_agent_call_is_logged_and_starts_nothing(self, tmp_db) -> None:
+        """A case scores that the model delegates.  What a sub-agent would make of it isn't
+        scored, and the eval has nothing to run one on."""
+        from turnstone.eval.core import HeadlessSession
+
+        session = HeadlessSession(client=MagicMock(), model="eval-model")
+        try:
+            provider = arm_session(
+                session, _reply(_call("task_agent", {"prompt": "look"})), _answer()
+            )
+            with patch.object(session, "_evaluate_intent", return_value=None):
+                [entry] = session.send_headless("go", max_turns=2)
+        finally:
+            session.close()
+        assert "task_agent" in _sent(provider, 0)
+        assert (entry["tool"], entry["args"]) == ("task_agent", {"prompt": "look"})
+        assert entry["result"] == ("No sub-agents run in this evaluation. Do this part yourself.")
+        assert provider.create_streaming.call_count == 2
 
     @pytest.mark.parametrize(
         "backend", [None, "http://searxng.example.com"], ids=["no-backend", "backend"]

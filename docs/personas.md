@@ -13,8 +13,8 @@ A persona is exactly four levers — no more:
 |---|---|
 | **Base prompt** | Replaces the BASE module of the composed system message. *Only* BASE: ENV, CONTEXT, TOOLS, and POLICIES keep composing, so mandatory [prompt policies](governance.md) ride on top of every persona. Built-in personas source their prose from a repo file; operator personas store it inline — see [Where persona prompts live](#where-persona-prompts-live). |
 | **Tool visibility** | Which tools the session advertises. Tri-state: *unrestricted* (tracks tool growth and MCP catalogs), *no tools* (the TOOLS prompt block self-suppresses and zero definitions go on the wire), or an *exact set* of names. Including `tool_search` in a set makes it **soft** — tools the model discovers through search join the visible set; omitting it makes the set **hard** (the search pathway is disabled entirely). On commercial providers a soft set costs one prompt-cache re-prime per `tool_search` expansion, since each expansion rewrites the wire tool set and recomposes the prompt. A set that names `bash` also holds `bash_output` and `kill_shell`, which read and stop a background command: `bash` is never offered without them, so the two are not chosen or listed separately. |
-| **MCP** | Whether the workstream talks to MCP at all. **Session-wide**: off means no MCP tools for the persona's own hands *or* for in-process task agents, no resource/prompt catalogs, and no listener registrations. This lever expresses infrastructure intent, not behavior shaping. |
-| **Memory** | Whether the persona's **own hands** get memory: the immutable metadata index, live metadata pointers, memory-directed metacognitive nudges, and the `memory` tool. Production task agents are memory-disabled in 1.8 regardless of a child persona's memory flag; a persona may narrow the final task-agent capability envelope but cannot add memory to that lane ([follow-up #1017](https://github.com/turnstonelabs/turnstone/issues/1017)). Compaction spill/markers are session mechanics and are never memory-gated. An exact tool set that hides `memory` also suppresses the index, pointers, and memory nudges, while the compaction-resume pointer follows `recall`'s visibility. |
+| **MCP** | Whether the workstream talks to MCP at all. **Session-wide**: off means no MCP tools, no resource/prompt catalogs, and no listener registrations, and the same for a sub-agent that gets this persona. A sub-agent whose call names another persona follows that one. This lever expresses infrastructure intent, not behavior shaping. |
+| **Memory** | Whether the persona gets memory: the immutable metadata index, live metadata pointers, memory-directed metacognitive nudges, and the `memory` tool. Compaction spill/markers are session mechanics and are never memory-gated. An exact tool set that hides `memory` also suppresses the index, pointers, and memory nudges, while the compaction-resume pointer follows `recall`'s visibility. |
 
 Visibility is enforced where tool calls are dispatched: a call must name a
 tool that was in the request the model was answering, so a tool the persona
@@ -104,7 +104,7 @@ Notes:
   call to one is refused.
 - Coordinator sessions merge the live MCP catalog into their main, directly
   advertised wire-tool surface when the persona MCP lever permits it.
-  Coordinators have no task-agent tool lane. Turning MCP off removes the
+  Coordinators start no sub-agents. Turning MCP off removes the
   catalog from both interactive and coordinator sessions.
 
 ## Where persona prompts live
@@ -150,12 +150,20 @@ seeded):
   and re-checked by the node that creates the child (children are always
   interactive-kind). Omitted means the interactive **default** — a child
   never inherits its parent coordinator's persona.
-- **Sub-agents**: `task_agent` takes a `persona` argument setting the
-  sub-agent's identity and capability envelope (resolved against
-  interactive-kind personas, frozen into the task at prep). Omitted keeps
-  the default autonomous task-agent identity — never the parent's persona.
-  The selected persona can only narrow the production task-agent lane; in
-  1.8 that lane remains memory-disabled even when the persona enables memory.
+- **Sub-agents**: `task_agent` takes a `persona` argument (resolved against
+  interactive-kind personas, frozen when the call is prepared). The sub-agent
+  gets that persona whole: its prompt and its own tools, MCP and memory
+  settings, which can be more or fewer than those of the workstream that calls.
+  The approval card of the call lists the tools that it adds. Omitted, the
+  sub-agent gets the caller's persona as the caller holds it.
+
+  An approval of everything (skip-permissions, a schedule's `auto_approve`, a
+  gateway's `--auto-approve`, a conversation that a watch reopened with nobody in
+  it) covers the call and all that the sub-agent does. So a narrow persona alone
+  doesn't keep such a run harmless while it has `task_agent`: a call can name
+  another persona and reach that one's tools, and nobody is asked. Leave
+  `task_agent` out of the persona, or deny it with a [tool
+  policy](governance.md#tool-policies), which holds for every conversation.
 
 ## How agents discover personas
 

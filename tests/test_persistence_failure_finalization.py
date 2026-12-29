@@ -1728,7 +1728,7 @@ def test_force_handler_stale_target_cannot_clear_replacement() -> None:
         ws.worker_thread = predecessor
         ws._worker_principal_id = "alice"
 
-    def _cancel_and_replace() -> None:
+    def _cancel_and_replace(_principal_id: str) -> None:
         with ws._lock:
             ws.worker_thread = successor
             ws._worker_running = True

@@ -40,6 +40,8 @@ turnstone/
     session_ui_base.py Shared SSE state, concurrent approval cycles, verdict bookkeeping
     trajectory.py     Canonical provider-neutral Turn trajectory and effect metadata
     child_report.py   What a child workstream answered or did, read from its stored rows
+    sub_agents.py     Runs a task_agent call as a workstream of its own, and waits for it
+    sub_agent_ui.py   Shows a sub-agent's steps and questions in the workstream above it
     model_turn.py     ModelLane binding + the single lower/sample/re-ingest boundary
     model_backend_auth.py Per-call static/dynamic model-backend credential policy
     model_oauth.py    Model token mints, alias cache keys, memoization, and refusal causes
@@ -246,7 +248,8 @@ Phase 4: GUARD + ATOMIC FOLD
     generation commit; durable tool rows retain typed effect metadata
 ```
 
-Parallel task agents can reach independent approval gates at the same time.
+Several sub-agents can wait for an approval at the same time, each at the gate of
+its own session, and a workstream shows what the ones below it ask.
 `SessionUIBase` therefore stores an insertion-ordered registry of
 `ApprovalCycle` objects rather than one global pending event. A targeted click
 can resolve only its cycle. Each prepared batch also carries one frozen Smart
@@ -259,13 +262,13 @@ cycles alone. Late judge verdicts are matched by both call ID and
 judge-generation identity; stale verdicts remain audit-only and cannot
 smart-approve a reused call ID.
 
-Task-agent gates move the workstream state through `publish_gate_state` as
-the main loop's gate does, but as counted holds: each gate holds `evaluation`
-or `attention` while it waits, the workstream shows the strongest open hold
-(`attention` over `evaluation`), and it returns to `running` when the last one
-closes, so one card resolving never clears a sibling's. Holds belong to the
-tool batch running the task agents and exist only while it executes, and every
-change commits under the generation lock, fenced to the batch's generation.
+A sub-agent that waits shows in the state of the workstreams above it, as a
+counted hold: each holds `evaluation` or `attention` there while it waits, the
+workstream shows the strongest open hold (`attention` over `evaluation`), and it
+returns to `running` when the last one closes, so one answer never clears a
+sibling's. Holds belong to the tool batch running the sub-agents and exist only
+while it executes, and every change commits under the generation lock, fenced to
+the batch's generation.
 
 ### State Transitions
 
@@ -886,7 +889,7 @@ turnstone metadata keys:
 |-------------|------|---------|
 | `interactive` | `bool` | Explicitly include a shared tool on the interactive surface |
 | `coordinator` | `bool` | Include the tool on the coordinator surface; without `interactive`, exclude it from interactive sessions |
-| `task_agent` | `bool` | Include this tool when running as a task sub-agent |
+| `task_agent` | `bool` | Include this tool in the set that the output-guard eval gives its agent. A sub-agent has its persona's tools |
 | `primary_key` | `str` | Fallback argument name for bare-string JSON recovery |
 | `kind_variants` | `object` | Override descriptions or parameter schemas for a workstream kind |
 | `cwd_note` / `workspace_note` | `str` | Append a session-specific path note without mutating the shared schema constants |
@@ -933,15 +936,15 @@ immutable bases:
 - `COORDINATOR_TOOLS` focuses on spawning, inspecting, messaging, waiting for,
   cancelling, and closing workstreams, plus cluster visibility and the shared
   memory/skills surfaces.
-- `TASK_AGENT_TOOLS` is the explicit metadata-selected subset suitable inside
-  a delegated loop. It cannot recursively expose `task_agent`.
+- `TASK_AGENT_TOOLS` is the metadata-selected subset that the output-guard eval
+  gives its agent. Sub-agents have their persona's tools.
 
 Kind variants narrow descriptions and enums before a session sees them. MCP
 tools are then appended to the applicable session/task-agent base, and dynamic
 tool search may expose only the relevant subset to the model. Approval is
 decided from the prepared action, not merely its verb: for example, `skills`
-has read, activation, and write actions with different policy gates. A task
-agent's calls are decided the same way. The JSON schemas in `turnstone/tools/`
+has read, activation, and write actions with different policy gates. A
+sub-agent's calls are decided the same way. The JSON schemas in `turnstone/tools/`
 are the authoritative catalog.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
@@ -962,13 +965,49 @@ The prepare method validates inputs and builds the preview. The item dict
 carries the validated data and a reference to the execute function. This
 separation allows the UI to show previews before any side effects occur.
 
-### Agent Tools
+### Sub-agents
 
-`task_agent` invokes `_run_agent()`, which runs a multi-turn loop with a
-subset of tools and its own system prompt. The sub-agent runs independently,
-then returns the final content as the tool result.
+A `task_agent` call starts an interactive workstream on the parent's own
+`SessionManager` and waits for it (`core/sub_agents.py`). The steps, on the
+thread of the call:
 
-- **task_agent**: uses `self._task_tools` (`TASK_AGENT_TOOLS` + MCP tools)
+1. `_prepare_task` freezes what is approved: the persona's snapshot, and the
+   skill's id, version and text.
+2. `_exec_sub_agent` registers for Stop, so a Stop, a close and a Ctrl-C reach
+   the call from here on.
+3. `SubAgentRunner.start` creates the workstream, hands over what
+   `_sub_agent_task` collected (`become_sub_agent`), links its UI to the parent's
+   (`core/sub_agent_ui.py`), and starts its one turn on a worker of its own.
+4. The call waits (`SubAgentRun.wait`) for one event, which the end of the run
+   and Stop both set.
+5. It reads what the sub-agent did from its stored rows
+   (`core/child_report.py`), however it ended.
+
+The sub-agent's worker closes its workstream before it gives up its slot, so a
+command left running can't wake it for a turn that nobody reads. By then
+everything is saved, and it has answered what somebody wrote to it. A message
+after that is refused like one to a closed workstream
+(`ChatSession.close_queue`). A forced Stop is the exception: it gives up the
+slot first and saves the last rows afterwards. The waiting side then closes the
+sub-agent, which waits for those rows, and reads them after that. It waits until
+that close is over or somebody presses Stop, and for what a stopped sub-agent
+saves last at most 0.3 seconds, less on deeper levels. A row that is missing
+then counts as UNKNOWN. Somebody can also close a sub-agent by itself while its
+thread hangs. The waiting side looks for that once a second.
+
+Each level starts, stops and closes only its own sub-agents, and they do the
+same. A conversation gets its runner from the host's `InteractiveAdapter`, and a
+sub-agent from the one that starts it. There are two levels: a session on the
+last one has no runner, and so isn't offered `task_agent`. The general eval hands
+in a stub that starts none.
+
+### The Output-Guard Eval's Agent Loop
+
+`turnstone-eval --output-guard subagent` measures `_run_agent()`, which runs a
+multi-turn loop with a subset of tools and its own system prompt inside one
+session, then returns the final content.
+
+- **Tools**: `self._task_tools` (`TASK_AGENT_TOOLS` + MCP tools)
 - **Turn limit**: controlled by `agent_max_turns` (default: `-1`, unlimited).
   When a limit is set and reached, the agent is forced to synthesize a final
   response without tools. When unlimited, the loop only exits when the model
@@ -1667,9 +1706,9 @@ rows are never modified).
 6. `_primary_model_turn()` runs each turn on the session's own lane; a model
    that fails is never retried on another (`[model].fallback` was removed in
    #1359)
-7. `_run_agent()` resolves the task model (the `model.task_alias` setting,
-   else `[model].task_model`, else `[model].agent_model`) for task sub-agents,
-   allowing a cheaper model for autonomous loops
+7. A sub-agent runs on the model that its call names, else on the task model
+   (the `model.task_alias` setting, else `[model].task_model`, else
+   `[model].agent_model`), which can be a cheaper one, else on its caller's
 
 **Per-workstream selection:** `POST /v1/api/workstreams/new` accepts an optional
 `"model"` field; without one the workstream runs on the default alias. A
@@ -1813,18 +1852,21 @@ guard produced is what the model sees, and the pre-send hard-compaction guard
 remains the backstop for a batch that grew past its allowance. The drain keeps
 only its renderings across the guard, so an executor's complete result is
 released once rendered rather than held across the guard's judge round trips.
-The output guard scans a bounded window of a task-agent child result that
-reaches past the child's clip, so a credential straddling the clip boundary is
-seen whole and redacted while a tool server never controls how much text the
-guard scans; a capture's window is rendered from its source in the head mode
-the clip uses, so the text the agent receives is a prefix of the text the guard
-scanned. The window is itself clipped with the result's true size before the
-guard runs, so a redaction that shrinks it below the clip still leaves the
-result marked as cut, and the recall projection of the step carries that same
-size. Because the guard reads past the clip, a finding on a result the clip
-then cuts may concern text the agent never receives, and the agent's advisory
-says so. Provider tool names are normalized before any of these policies are
-looked up.
+
+A sub-agent's results pass here like any conversation's. The agent loop of the
+output-guard eval, on which no sub-agent runs, cuts them its own way: the guard
+scans a bounded window of a result that reaches past that loop's clip, so a
+credential straddling the clip boundary is seen whole and redacted while a tool
+server never controls how much text the guard scans; a capture's window is
+rendered from its source in the head mode the clip uses, so the text the agent
+receives is a prefix of the text the guard scanned. The window is itself clipped
+with the result's true size before the guard runs, so a redaction that shrinks
+it below the clip still leaves the result marked as cut, and the recall
+projection of the step carries that same size. Because the guard reads past the
+clip, a finding on a result the clip then cuts may concern text the agent never
+receives, and the agent's advisory says so.
+
+Provider tool names are normalized before any of these policies are looked up.
 
 #### Surface-specific policies
 
@@ -1834,7 +1876,7 @@ is not forced into one shape where doing so would discard semantics:
 | Surface | Policy | Why |
 |---|---|---|
 | tool results, including `bash`, `bash_output`, and `diff_file` | shared exact-cap head + tail; 20% of the batch's remaining input allowance in automatic mode | preserves setup and terminal disposition without letting one result crowd out its siblings or the model's turn; a result also rides the event stream as one bounded server-sent event |
-| task-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; a task agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
+| eval-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; the eval agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
 | judge conversation | shared exact-cap head + tail: the user's messages share their room, one tool result or notice has a fixed share of the judge's budget, a call of the assistant's is cut only without room | the judge rules on what the user said, so a cut there holds its approval, while a large result must not push out the turn |
 | compaction blocks | shared exact-cap 2/3 head + 1/3 tail; an earlier compaction's summary is read whole, with what was added to it, up to half of what one request of the summarizer holds | preserves more opening context while retaining the conclusion; an earlier summary is all there is left of what came before it |
@@ -2273,9 +2315,8 @@ Every model call streams (#831). Product callers opt into one completion recover
   to this finish reason. An empty nullable Chat refusal field alone does not;
   explicit filter finishes and Responses refusal events retain their meaning.
 
-Agent sub-sessions (`_run_agent()`) check `finish_reason` on each
-drained turn and stop the agent early on `"length"` or
-`"content_filter"`.
+A sub-agent whose last reply ended in one of these two ways hasn't finished: the
+`task_agent` call reports an error and quotes the text.
 
 `CompactionEngine.summarize_once()` also checks the summary call's
 `finish_reason`; on `"length"` it emits a `summary_truncated` warning through
@@ -2646,25 +2687,26 @@ Main thread                     Other threads, background workstream
              (replays the buffer)
 ```
 
-The REPL runs each turn inline on the main thread, so the workstream in front
-is the one running a turn; the CLI starts none in a background workstream (it
-wires no wake or watch runner). Other threads can still reach a background
-workstream's `WorkstreamTerminalUI`: the judge's daemon finishes its batch
-after the approval resolves, so a verdict can land after the user has switched
-away, and it waits in `_output_buffer` until the user switches back.
+The REPL runs each turn inline on the main thread, so the workstream in front is
+the one running a turn, beside its sub-agents, which have threads of their own;
+the CLI starts none in a background workstream (it wires no wake or watch
+runner). Other threads can still reach a background workstream's
+`WorkstreamTerminalUI`: the judge's daemon finishes its batch after the approval
+resolves, so a verdict can land after the user has switched away, and it waits
+in `_output_buffer` until the user switches back.
 
 A parallel batch's calls run on a thread pool, and Ctrl-C reaches only the main
 thread, which waits on that pool. Leaving the pool waits for every call still
 running, so on the first Ctrl-C `_execute_tools` stops the batch as Stop does
-(`cancel()`): commands are killed, task agents stop, a web fetch's model step
+(`cancel()`): commands are killed, sub-agents stop, a web fetch's model step
 aborts, every intent judge still running in the workstream stops, and the calls
 the pool never started are recorded as not run. A call that cannot stop
 part-way (an MCP call, a web search, a page still downloading) runs until it
 returns or times out, which is why a second Ctrl-C can end the pool's wait
 early; a call of the stopped batch that starts or registers after that is
-refused, since the batch's approval witness reads aborted for good. An approval
-prompt already open on a task agent's thread still takes the next line typed,
-and the gate does not use it.
+refused, since the batch's approval witness reads aborted for good. A sub-agent
+asks on its own thread. A prompt that is open there when the Ctrl-C comes ends,
+and leaves the next line to the prompt that follows.
 
 No CLI flow makes a gate wait in the background today. A gate reached there
 still runs tool policies and auto-approve first: a call they settle runs at
@@ -2743,11 +2785,13 @@ the send generation that triggered it. Both use the same cancellation,
 publication, and FIFO durability fences as a model turn.
 
 Foreground and task-agent compaction share the lifecycle-agnostic policy,
-provider-calibrated estimator, input packing, retry, and recursive summarizer
-in `turnstone/core/compaction.py`; their lifecycle owners remain separate.
-Foreground owns a durable conversation swap and checkpoint. A task agent owns
-only its private replaceable model context beside the bounded execution journal
-described above.
+provider-calibrated estimator, input packing, retry, and recursive summarizer in
+`turnstone/core/compaction.py`; their lifecycle owners remain separate.
+Foreground owns a durable conversation swap and checkpoint. So does a sub-agent
+in its own conversation, and each compaction of its run quotes its task, as what
+another agent wrote, and what a person has said to it. The agent of the
+output-guard eval owns only its private replaceable model context beside the
+bounded execution journal described above.
 
 Each compaction pins one `ModelLane` for the complete operation. Blocks are
 packed to an estimated window budget; a real provider overflow recursively
@@ -2986,16 +3030,16 @@ implemented in `turnstone/core/judge.py`:
    `intent_verdict` SSE event.
 
 The main judge is session-scoped (`IntentJudge`) and lazy-initialized on first
-approval; each evaluation carries its own cancellation/generation identity.
-Task-agent tool calls use the same intent pipeline in independent
-`agent_gate` generations, so parallel siblings do not supersede each other's
-judge work. Each human-gated batch is joined to its own `ApprovalCycle`, and a
-late verdict must match that cycle's call ID and judge identity before it can
-reach Smart Approvals. Superseded verdicts remain durable audit facts but are
-withheld from live decision caches. Server and console behavior comes from the
-database-backed `judge.*` settings; the interactive CLI reads its flags and
-`config.toml` `[judge]` values. Self-consistency, cross-model, and
-cross-provider bindings all use the same `ModelLane` / backend-auth seam.
+approval; each evaluation carries its own cancellation/generation identity. A
+sub-agent's calls are judged in its own session, so parallel siblings do not
+supersede each other's judge work. Each human-gated batch is joined to its own
+`ApprovalCycle`, and a late verdict must match that cycle's call ID and judge
+identity before it can reach Smart Approvals. Superseded verdicts remain durable
+audit facts but are withheld from live decision caches. Server and console
+behavior comes from the database-backed `judge.*` settings; the interactive CLI
+reads its flags and `config.toml` `[judge]` values. Self-consistency,
+cross-model, and cross-provider bindings all use the same `ModelLane` /
+backend-auth seam.
 Verdicts persist in `intent_verdicts` with the exact user or automatic
 decision, enabling calibration.
 The console exposes `GET /v1/api/admin/verdicts` for audit queries

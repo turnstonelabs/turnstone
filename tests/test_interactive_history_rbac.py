@@ -62,6 +62,7 @@ async def history_apps(tmp_path, sqlite_migrated_template):
         session_factory=lambda ui, _model, ws_id, **kw: _FakeSession(ws_id, ui._user_id),
     )
     manager = SessionManager(adapter, storage=storage, max_active=10, event_emitter=adapter)
+    adapter.attach(manager)
     node = create_node(
         workstreams=manager,
         global_queue=events,

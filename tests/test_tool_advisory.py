@@ -258,6 +258,12 @@ class TestRenderUserInterjection:
         assert "You MUST address this before continuing." in out
         assert out.endswith("\n\nUser message: stop and fix the build")
 
+    def test_a_comment_on_an_approval_is_to_be_kept_to(self) -> None:
+        assert render_user_interjection("yes, but do not push", "approval") == (
+            "The user approved this task with a comment. Keep to it while you work."
+            "\n\nUser message: yes, but do not push"
+        )
+
     def test_body_marker_separates_framing_from_verbatim_body(self) -> None:
         # The body rides verbatim after the marker so the model sees exactly
         # what the user typed.

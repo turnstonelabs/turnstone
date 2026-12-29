@@ -83,12 +83,14 @@ class FakeSession:
         self.ws_id = ws_id
         self.model_alias = model_alias
         self.cancelled = False
+        self.cancelled_by = ""
         self.closed = False
         self.rehydrated = False
         self.rehydrate_hook: Callable[[], None] | None = None
 
-    def cancel(self) -> None:
+    def cancel(self, principal_id: str = "") -> None:
         self.cancelled = True
+        self.cancelled_by = principal_id
 
     def close(self) -> None:
         self.closed = True
@@ -1675,10 +1677,12 @@ def test_cancel_resolves_all_parallel_approval_cycles() -> None:
     ui = MagicMock()
     ws.ui = ui
 
-    assert mgr.cancel(ws.id) is True
+    assert mgr.cancel(ws.id, principal_id="u2") is True
 
-    assert ws.session.cancelled is True  # type: ignore[attr-defined]
-    ui.resolve_all_approvals.assert_called_once_with(False, "cancelled")
+    assert ws.session.cancelled_by == "u2"  # type: ignore[attr-defined]
+    ui.resolve_all_approvals.assert_called_once_with(
+        False, "Cancelled by user", resolver_principal_id="u2"
+    )
     ui.resolve_approval.assert_not_called()
 
 
@@ -1698,7 +1702,7 @@ def test_cancel_falls_back_to_legacy_single_approval_api() -> None:
     assert mgr.cancel(ws.id) is True
 
     assert ws.session.cancelled is True  # type: ignore[attr-defined]
-    assert ui.resolutions == [(False, "cancelled")]
+    assert ui.resolutions == [(False, "Cancelled by user")]
 
 
 # ---------------------------------------------------------------------------

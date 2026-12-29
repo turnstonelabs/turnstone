@@ -60,7 +60,7 @@ from turnstone.core.session_ui_base import SessionUIBase
 from turnstone.core.storage import get_storage
 from turnstone.core.workstream import WorkstreamKind
 from turnstone.prompts import ClientType
-from turnstone.server import WebUI, create_app
+from turnstone.server import WebUI, create_app, workstream_ui
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, MutableMapping
@@ -117,9 +117,11 @@ class RecoveryServer:
             parent_ws_id: str | None = None,
             project_id: str = "",
             workstream_lease: Any = None,
+            sub_agents: Any = None,
             **_extra: Any,
         ) -> ChatSession:
-            client = self._pending_client
+            # A sub-agent goes on with the script of the workstream above it.
+            client = self._clients.get(parent_ws_id or "", self._pending_client)
             if ws_id is not None:
                 self._clients[ws_id] = client
             return ChatSession(
@@ -137,6 +139,7 @@ class RecoveryServer:
                 # The manager's owner lease: without it every session write
                 # is unfenced and refused while the manager holds the row.
                 workstream_lease=workstream_lease,
+                sub_agents=sub_agents,
                 # Don't truncate large tool outputs: the harness tests
                 # recovery, not the tool-result truncation budget, and a
                 # truncated /history would diverge from the full live event
@@ -146,9 +149,7 @@ class RecoveryServer:
 
         self._adapter = InteractiveAdapter(
             global_queue=self._global_queue,
-            ui_factory=lambda ws: WebUI(
-                ws_id=ws.id, user_id=ws.user_id, kind=ws.kind, parent_ws_id=ws.parent_ws_id
-            ),
+            ui_factory=workstream_ui,
             session_factory=session_factory,
         )
         self._manager = SessionManager(

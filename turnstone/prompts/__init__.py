@@ -338,6 +338,7 @@ def compose_system_message(
     db_policies: list[dict[str, Any]] | None = None,
     kind: WorkstreamKind = WorkstreamKind.INTERACTIVE,
     base_override: str | None = None,
+    sub_agent: bool = False,
 ) -> str:
     """Compose a system message from modular components.
 
@@ -367,6 +368,9 @@ def compose_system_message(
         Persona base prompt.  When set it replaces the BASE module and
         NOTHING else — ENV / CONTEXT / TOOLS / POLICIES keep composing,
         so mandatory prompt policies ride on top of every persona.
+    sub_agent:
+        Whether another agent started this workstream and reads only its last
+        message.  The ENV module then says that instead of what a client renders.
 
     Returns
     -------
@@ -406,7 +410,9 @@ def compose_system_message(
     #    a malformed call fails loud.
     if client_type not in _ENV_MAP:
         raise ValueError(f"Unknown client_type: {client_type!r}")
-    if kind != WorkstreamKind.COORDINATOR:
+    if sub_agent:
+        parts.append(_load("env/sub_agent.md"))
+    elif kind != WorkstreamKind.COORDINATOR:
         parts.append(_load(_ENV_MAP[client_type]))
 
     # 3. CONTEXT — built programmatically (no template engine)

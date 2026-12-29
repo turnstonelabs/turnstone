@@ -534,9 +534,8 @@ def assert_chunk_result_ordering(frames: list[SSEFrame]) -> None:
 
 
 def assert_children_stamped(frames: list[SSEFrame], parent_call_id: str) -> None:
-    """Every sub-agent child tool event carries ``parent_call_id`` (stamped
-    at the flush chokepoint). Sub-tool call_ids are minted
-    ``{parent}::r{run}s{step}::{provider_id}`` — the ``::`` segment is the
+    """Every tool event of a sub-agent carries ``parent_call_id``. Its calls
+    have names of their own on the stream above — the ``::`` in them is the
     identifying mark — and NONE may escape unstamped to the top level."""
     unstamped: list[tuple[str | None, str, Any]] = []
     stamped = 0

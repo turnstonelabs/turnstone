@@ -58,9 +58,9 @@ def save_call(backend: Any, ws_id: str, *call_ids: str) -> None:
     backend.save_message(ws_id, "assistant", "handing on", tool_calls=json.dumps(calls))
 
 
-def save_result(backend: Any, ws_id: str, call_id: str, content: str = "done") -> None:
+def save_result(backend: Any, ws_id: str, call_id: str) -> None:
     """Store the tool result of *call_id*."""
-    backend.save_message(ws_id, "tool", content, tool_name="task_agent", tool_call_id=call_id)
+    backend.save_message(ws_id, "tool", "done", tool_name="task_agent", tool_call_id=call_id)
 
 
 def add_sub_agent(

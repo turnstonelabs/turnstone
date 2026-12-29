@@ -65,12 +65,13 @@ class _Node:
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
         adapter = InteractiveAdapter(
             global_queue=self.events,
-            ui_factory=lambda ws: server.WebUI(ws_id=ws.id, user_id=ws.user_id),
+            ui_factory=server.workstream_ui,
             session_factory=self._session,
         )
         self.manager = SessionManager(
             adapter, storage=storage, max_active=5, node_id="node-a", event_emitter=adapter
         )
+        adapter.attach(self.manager)
         self.app = server.create_app(
             workstreams=self.manager,
             global_queue=self.events,
@@ -184,12 +185,20 @@ def test_a_running_sub_agent_shows_on_no_surface(
     assert read(node) != before
 
 
-def test_nothing_about_a_sub_agent_goes_on_the_nodes_stream(node: _Node) -> None:
+def test_nothing_about_a_sub_agent_goes_on_the_nodes_stream(
+    node: _Node, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server.WebUI, "_global_queue", node.events)
     chat = node.chat()
     sub = node.sub_agent(chat)
+    for ws in (chat, sub):
+        ws.ui.on_state_change("running")
     assert node.manager.close(sub.id)
     told = [node.events.get_nowait() for _ in range(node.events.qsize())]
-    assert [(event["type"], event["ws_id"]) for event in told] == [("ws_created", chat.id)]
+    assert [(event["type"], event["ws_id"]) for event in told] == [
+        ("ws_created", chat.id),
+        ("ws_state", chat.id),
+    ]
 
 
 def test_health_and_metrics_say_how_many_sub_agents_run(node: _Node) -> None:

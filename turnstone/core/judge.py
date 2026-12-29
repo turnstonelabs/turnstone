@@ -1402,7 +1402,9 @@ def _context(messages: list[dict[str, Any]], room: int, most: int) -> str:
                 # A task agent's conversation follows the session's, and its task comes first.
                 always[_AGENT_SUMMARY if _TASK in always else _SUMMARY] = _text(msg)
         elif source == TASK_SOURCE:
-            # The last one is the task: a skill's text stands before it.
+            # The last one is the task: a skill's text stands before it, and so does the task of an
+            # agent that started this one, whose summary isn't this one's.
+            always.pop(_AGENT_SUMMARY, None)
             always[_TASK] = _text(msg)
         elif role in _HEADS or (source and source != "user_interjection" and _text(msg)):
             turn.append((_HEADS.get(role, "SYSTEM"), msg))

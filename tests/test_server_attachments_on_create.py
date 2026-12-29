@@ -472,6 +472,7 @@ def app_client(tmp_path, monkeypatch):
     mgr = SessionManager(
         adapter, storage=get_storage(), max_active=10, node_id="node-test", event_emitter=adapter
     )
+    adapter.attach(mgr)
     # Route _FakeUI.on_state_change through this manager's set_state (mirrors
     # WebUI._workstream_mgr) so a test can read the coordinator-visible state.
     monkeypatch.setattr(_FakeUI, "_workstream_mgr", mgr, raising=False)

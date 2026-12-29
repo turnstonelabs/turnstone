@@ -759,7 +759,7 @@ carry `UTC`, the zone they were always evaluated in.
 
 Nobody is there to answer a scheduled run's questions. A call that needs
 approval waits until somebody answers it in the console, by default without end.
-Its task agents ask as well: a run whose agent fetches a page or searches the
+Its sub-agents ask as well: a run whose sub-agent fetches a page or searches the
 web stops there, even if `task_agent` itself was approved beforehand.
 
 A waiting run keeps its place on the node until somebody answers or closes it,
@@ -774,12 +774,14 @@ conversation.
 Approve what the run needs before it starts:
 
 - `auto_approve_tools` on the schedule (API and SDK) names the tools that run
-  without a question, for this schedule only. A run whose agents read the web
+  without a question, for this schedule only. A run whose sub-agents read the web
   needs `["task_agent", "web_fetch", "web_search"]`.
 - An `allow` [tool policy](governance.md#tool-policies) does the same for every
   conversation of every user.
 - **Auto-approve tool calls** in the schedule form (`auto_approve`) approves
-  every call, shell commands included.
+  every call, shell commands included, and those of its sub-agents. A narrow
+  persona that has `task_agent` doesn't limit such a run (see
+  [Sub-agents](personas.md#choosing-a-persona)).
 
 With `tools.allow_private_network` on, approving `web_fetch` beforehand also
 covers addresses inside your network. A `deny` policy refuses a call that the

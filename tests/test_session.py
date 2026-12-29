@@ -40,6 +40,7 @@ from turnstone.core.model_turn import (
     provider_extra_params,
     serialized_tool_chars,
 )
+from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.session import (
     _IMAGE_EXTENSIONS,
     _IMAGE_SIZE_CAP,
@@ -526,34 +527,19 @@ class TestChatSessionConstruction:
 
 
 # ---------------------------------------------------------------------------
-# Tests — _exec_task (identity from persona/default; skill = capability turn)
+# Tests — preparing a task_agent call, and the judge's view of it
 # ---------------------------------------------------------------------------
 
 
 class TestTaskExec:
-    """Tests for _exec_task: identity comes from ``persona=`` (or the default
-    task-agent identity), NEVER the skill; a ``skill=`` rides a distinct
-    capability turn.  Operating guidance (one-shot, tool-use over narration,
-    no follow-ups) always layers on top."""
+    """What ``_prepare_task`` checks and freezes, and what the judge sees of the call.  What the
+    sub-agent is then given is in ``test_sub_agents.py``."""
 
     def test_skill_clip_discloses_omitted_guidance_inside_cap(self) -> None:
         clipped = _clip_skill_content("x" * (_MAX_SKILL_CONTENT + 1000))
 
         assert len(clipped) <= _MAX_SKILL_CONTENT
         assert "skill guidance truncated from" in clipped
-
-    @staticmethod
-    def _capture_exec_turns(session, item):
-        """Run _exec_task with _run_agent patched; return the turns list."""
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured["messages"] = list(messages)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        return captured["messages"]
 
     def test_exec_uses_the_prepared_turn_principal_after_handoff(self, tmp_db) -> None:
         session = _make_session()
@@ -603,7 +589,6 @@ class TestTaskExec:
             "needs_approval": True,
             "execute": execute,
             "_needs_origin_context": True,
-            "_requires_fresh_system_prefix": True,
         }
 
         def prepare(_tool_call, **_kwargs):
@@ -615,7 +600,6 @@ class TestTaskExec:
             patch.object(session, "_safe_prepare_tool", side_effect=prepare),
             patch.object(session, "_evaluate_intent", judge),
             patch.object(session.ui, "approve_tools", side_effect=approve_tools),
-            patch.object(session, "_ensure_system_prefix_fresh") as ensure_system_prefix,
         ):
             session._execute_tools(
                 [{"id": "c1", "function": {"name": "task_agent", "arguments": "{}"}}],
@@ -628,10 +612,6 @@ class TestTaskExec:
         assert seen["worker"] == "user-a"
         assert seen["generation"] == generation
         assert seen["event"] is generation_event
-        ensure_system_prefix.assert_called_once_with(
-            principal_id="user-a",
-            origin_generation=generation,
-        )
         assert judge.call_args.kwargs["principal_id"] == "user-a"
         assert seen["execution_item"] is not item
         approval_witness = seen["approval_item"]["_approval_cancel_witness"]
@@ -646,66 +626,38 @@ class TestTaskExec:
             assert "_origin_cancel_event" not in boundary_item
             assert "_origin_generation" not in boundary_item
 
-    def test_skill_delivered_as_capability_turn_not_identity(self, tmp_db) -> None:
-        """A skill= is CAPABILITY, not identity: its body (template vars
-        resolved) rides a distinct turn AFTER the system message, while the
-        default '# Task Agent' identity + operating guidance stay in the
-        system message.  Covers the full prepare→exec round-trip."""
+    def test_the_call_holds_the_skill_as_it_is_approved(self, tmp_db) -> None:
+        """What the sub-agent runs under is what the approval showed, so the text goes along
+        with its id and version, and the rest of the row stays out of the approval."""
         session = _make_session()
         skill = {
+            "template_id": "s1",
             "name": "research",
-            "content": "# Research Skill\nws={{ws_id}} model={{model}} node={{node_id}}",
+            "content": "# Research Skill",
+            "scan_report": "not for the approval",
         }
-        with patch.object(session, "_get_skill_by_name", return_value=skill):
+        with (
+            patch.object(session, "_get_skill_by_name", return_value=skill),
+            patch.object(get_storage(), "count_skill_versions", return_value=2),
+        ):
             item = session._prepare_task("c1", {"prompt": "investigate X", "skill": "research"})
 
-        # Item carries the minimized projection — name/content/risk_level only.
         assert item["skill"] == {
+            "id": "s1",
+            "version": 3,
             "name": "research",
-            "content": skill["content"],
+            "content": "# Research Skill",
             "risk_level": "",
         }
         assert item.get("needs_approval") is True
         assert "skill: research" in item["header"]
 
-        turns = self._capture_exec_turns(session, item)
-        sys_msg = turns[0].text
-        # Identity stays the DEFAULT — the skill does NOT become identity.
-        assert ChatSession._TASK_DEFAULT_IDENTITY in sys_msg
-        assert "# Task Agent" in sys_msg
-        assert ChatSession._TASK_OPERATING_GUIDANCE in sys_msg
-        # Skill body is NOT fused into the identity system message.
-        assert "# Research Skill" not in sys_msg
-        # It rides a distinct capability turn, template vars resolved.
-        capability = turns[1].text
-        assert ChatSession._TASK_SKILL_CAPABILITY_PREAMBLE in capability
-        assert "# Research Skill" in capability
-        assert f"ws={session._ws_id}" in capability
-        assert f"model={session.model}" in capability
-        # Task prompt is the final turn.
-        assert turns[-1].text == "investigate X"
+    def test_a_call_without_skill_and_persona_names_neither(self, tmp_db) -> None:
+        item = _make_session()._prepare_task("c1", {"prompt": "do x"})
 
-    def test_omitted_skill_uses_default_identity(self, tmp_db) -> None:
-        """Without skill= or persona=, the default '# Task Agent' identity +
-        operating guidance appear in the system message, and there is NO
-        capability turn — just system + prompt."""
-        session = _make_session()
-        item = session._prepare_task("c1", {"prompt": "do x"})
-
-        assert item["skill"] is None
-        assert item["persona"] == ""
+        assert (item["skill"], item["persona"], item["persona_snapshot"]) == (None, "", None)
         assert "skill:" not in item["header"]
         assert "persona:" not in item["header"]
-
-        turns = self._capture_exec_turns(session, item)
-        sys_msg = turns[0].text
-        assert ChatSession._TASK_DEFAULT_IDENTITY in sys_msg
-        assert ChatSession._TASK_OPERATING_GUIDANCE in sys_msg
-        assert "# Task Agent" in sys_msg
-        assert "You are an autonomous task agent." in sys_msg
-        # No skill → no capability turn: just system + prompt.
-        assert len(turns) == 2
-        assert turns[-1].text == "do x"
 
     @staticmethod
     def _routing_registry(**routing: Any) -> Any:
@@ -792,77 +744,33 @@ class TestTaskExec:
         assert "error" not in item
         assert item["model_override"] == "spare"
 
-    def test_default_production_task_lane_suppresses_parent_memory_index(self, tmp_db) -> None:
-        from turnstone.core.memory import save_structured_memory_strict
-
-        session = _make_registered_session(ws_id="task-no-memory", user_id="owner")
-        save_structured_memory_strict(
-            "parent_only_fact",
-            "body",
-            description="Parent-only metadata",
-        )
-        generation = session._claim_generation(principal_id="owner")
-        session._memory_index_admission_generation = generation
-        session._admit_memory_index_request(
-            session._primary_lane(),
-            my_generation=generation,
-            principal_id="owner",
-        )
-        assert "parent_only_fact" in session.system_messages[0]["content"]
-
-        item = session._prepare_task("c1", {"prompt": "do x"})
-        captured: dict[str, Any] = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured["messages"] = list(messages)
-            captured["tools"] = kwargs["tools"]
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-
-        assert "memory" not in {tool["function"]["name"] for tool in captured["tools"]}
-        assert "parent_only_fact" not in str(captured["messages"])
-        assert "<memory-index" not in str(captured["messages"])
-
-    def test_persona_sets_identity_skill_stays_capability(self, tmp_db) -> None:
-        """persona= sets the sub-agent identity (base prompt) in place of the
-        default; a skill passed alongside stays a capability turn."""
+    def test_the_call_holds_the_persona_as_it_is_approved(self, tmp_db) -> None:
+        """All four levers, under the persona's real name, however the call spelled it."""
         session = _make_session()
         persona_row = {
             "name": "engineer",
             "base_prompt": "# Engineer\nYou are an engineer.",
             "base_prompt_file": None,
-            "tool_allowlist": None,
-            "mcp_enabled": True,
+            "tool_allowlist": ["read_file", "bash"],
+            "mcp_enabled": False,
             "memory_enabled": True,
             "enabled": True,
             "applies_to_kinds": ["interactive"],
         }
-        skill = {"name": "research", "content": "# Research Skill"}
-        with (
-            patch.object(session, "_get_skill_by_name", return_value=skill),
-            patch.object(get_storage(), "get_persona_by_name", return_value=persona_row),
-        ):
-            item = session._prepare_task(
-                "c1", {"prompt": "do x", "skill": "research", "persona": "engineer"}
-            )
+        with patch.object(get_storage(), "get_persona_by_name", return_value=persona_row):
+            item = session._prepare_task("c1", {"prompt": "do x", "persona": "Engineer"})
 
         assert item.get("needs_approval") is True
         assert item["persona"] == "engineer"
         assert "persona: engineer" in item["header"]
-        assert "skill: research" in item["header"]
-
-        turns = self._capture_exec_turns(session, item)
-        sys_msg = turns[0].text
-        # Identity = persona, not the default and not the skill.
-        assert "# Engineer" in sys_msg
-        assert ChatSession._TASK_DEFAULT_IDENTITY not in sys_msg
-        assert "# Research Skill" not in sys_msg
-        # Operating guidance still layers on the persona identity.
-        assert ChatSession._TASK_OPERATING_GUIDANCE in sys_msg
-        # Skill remains a capability turn.
-        assert "# Research Skill" in turns[1].text
+        assert item["persona_snapshot"] == PersonaSnapshot(
+            name="engineer",
+            prompt="# Engineer\nYou are an engineer.",
+            # ``bash`` brings the two tools that read and stop what it leaves running.
+            tools=frozenset({"read_file", "bash", "bash_output", "kill_shell"}),
+            mcp=False,
+            memory=True,
+        )
 
     def test_unknown_persona_returns_error(self, tmp_db) -> None:
         """Unknown persona name → clean error item, no approval."""
@@ -890,228 +798,6 @@ class TestTaskExec:
             item = session._prepare_task("c1", {"prompt": "do x", "persona": "orchestrator"})
         assert item.get("needs_approval") is False
         assert "interactive" in item["error"]
-
-    def test_persona_tool_allowlist_restricts_sub_agent_tools(self, tmp_db) -> None:
-        """A restrictive persona caps the sub-agent's TOOLS (Principle 7 /
-        review fix), not just its identity text — stated identity must match
-        granted authority."""
-        session = _make_session()
-        session._task_tools = [
-            {"function": {"name": "read_file"}},
-            {"function": {"name": "write_file"}},
-            {"function": {"name": "bash"}},
-        ]
-        persona_row = {
-            "name": "readonly",
-            "base_prompt": "# Readonly reviewer",
-            "base_prompt_file": None,
-            "tool_allowlist": ["read_file", "search"],  # excludes write_file/bash
-            "mcp_enabled": True,
-            "memory_enabled": True,
-            "enabled": True,
-            "applies_to_kinds": ["interactive"],
-        }
-        with patch.object(get_storage(), "get_persona_by_name", return_value=persona_row):
-            item = session._prepare_task("c1", {"prompt": "edit auth", "persona": "readonly"})
-        assert item["persona_tools"] == frozenset({"read_file", "search"})
-
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured.update(kwargs)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        tool_names = {t["function"]["name"] for t in captured["tools"]}
-        # write_file + bash dropped by the persona; read_file kept (search was
-        # never in the task tool set to begin with).
-        assert tool_names == {"read_file"}
-
-    def test_a_sub_agent_persona_with_bash_holds_the_tools_that_come_with_it(self, tmp_db) -> None:
-        """A persona's set that names ``bash`` holds ``bash_output`` and ``kill_shell`` with
-        it, so a sub-agent that can start a background command can read and stop it."""
-        session = _make_session()
-        session._task_tools = [
-            {"function": {"name": name}}
-            for name in ("read_file", "write_file", "bash", "bash_output", "kill_shell")
-        ]
-        persona_row = {
-            "name": "runner",
-            "base_prompt": "# Runner",
-            "base_prompt_file": None,
-            "tool_allowlist": ["read_file", "bash"],
-            "mcp_enabled": True,
-            "memory_enabled": True,
-            "enabled": True,
-            "applies_to_kinds": ["interactive"],
-        }
-        with patch.object(get_storage(), "get_persona_by_name", return_value=persona_row):
-            item = session._prepare_task("c1", {"prompt": "run it", "persona": "runner"})
-        held = frozenset({"read_file", "bash", "bash_output", "kill_shell"})
-        assert item["persona_tools"] == held
-
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured.update(kwargs)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        assert {t["function"]["name"] for t in captured["tools"]} == held
-
-    def test_no_persona_keeps_full_task_tools(self, tmp_db) -> None:
-        session = _make_session()
-        session._task_tools = [
-            {"function": {"name": "read_file"}},
-            {"function": {"name": "bash"}},
-        ]
-        item = session._prepare_task("c1", {"prompt": "do x"})
-        assert item["persona_tools"] is None
-
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured.update(kwargs)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        assert {t["function"]["name"] for t in captured["tools"]} == {"read_file", "bash"}
-
-    def test_parent_persona_caps_sub_agent_tools(self, tmp_db) -> None:
-        """A restricted PARENT session must not escalate authority by spawning:
-        the sub-agent's tools are capped by the parent's own persona grant even
-        with NO child persona (Principle 7 — delegation narrows, never widens;
-        whole-PR review fix)."""
-        session = _make_session()
-        session._tool_search = None
-        session._task_tools = [
-            {"function": {"name": "read_file"}},
-            {"function": {"name": "write_file"}},
-            {"function": {"name": "bash"}},
-        ]
-        # Parent runs under a read-only persona.
-        session._persona_tools = frozenset({"read_file", "search"})
-
-        item = session._prepare_task("c1", {"prompt": "edit auth"})
-        assert item["persona_tools"] is None  # no CHILD persona
-
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured.update(kwargs)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        # Parent's read-only grant caps the sub-agent: write_file + bash dropped.
-        assert {t["function"]["name"] for t in captured["tools"]} == {"read_file"}
-
-    def test_child_persona_mcp_off_drops_mcp_tools(self, tmp_db) -> None:
-        """A child persona with mcp_enabled=False hides MCP tools (``mcp__*`` and
-        the MCP-access read_resource / use_prompt) from the sub-agent, even when
-        tool_allowlist is null (unrestricted native tools) — the mcp lever must
-        not silently no-op on the task_agent path (whole-PR review fix)."""
-        session = _make_session()
-        session._tool_search = None
-        session._task_tools = [
-            {"function": {"name": "read_file"}},
-            {"function": {"name": "read_resource"}},
-            {"function": {"name": "use_prompt"}},
-            {"function": {"name": "mcp__github__search"}},
-        ]
-        persona_row = {
-            "name": "sandboxed",
-            "base_prompt": "# Sandboxed",
-            "base_prompt_file": None,
-            "tool_allowlist": None,  # null = unrestricted native tools
-            "mcp_enabled": False,  # but MCP is OFF
-            "memory_enabled": True,
-            "enabled": True,
-            "applies_to_kinds": ["interactive"],
-        }
-        with patch.object(get_storage(), "get_persona_by_name", return_value=persona_row):
-            item = session._prepare_task("c1", {"prompt": "do x", "persona": "sandboxed"})
-        assert item["persona_mcp"] is False
-        assert item["persona_tools"] is None
-
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured.update(kwargs)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        # MCP tools shed; native read_file kept.
-        assert {t["function"]["name"] for t in captured["tools"]} == {"read_file"}
-
-    @pytest.mark.parametrize("persona_memory", [False, True])
-    def test_task_agent_never_receives_parent_memory_capability(
-        self, tmp_db, persona_memory
-    ) -> None:
-        """The production task lane has no memory in 1.8. A child persona
-        cannot add it by enabling memory or naming it in an exact allowlist,
-        and prompt rendering follows that final envelope."""
-        from turnstone.core.memory import save_structured_memory_strict
-        from turnstone.core.storage import get_storage
-
-        get_storage().create_project("child-project", "Child Project", "owner")
-        session = _make_registered_session(
-            user_id="owner",
-            project_id="child-project",
-        )
-        session._tool_search = None
-        assert "memory" not in {tool["function"]["name"] for tool in session._task_tools}
-        save_structured_memory_strict(
-            "private_parent_hook",
-            "body",
-            description="Parent memory metadata",
-            scope="global",
-        )
-        generation = session._claim_generation(principal_id="owner")
-        session._memory_index_admission_generation = generation
-        session._admit_memory_index_request(
-            session._primary_lane(),
-            my_generation=generation,
-            principal_id="owner",
-        )
-        assert "private_parent_hook" in str(
-            session._agent_system_messages_for_capabilities(frozenset({"memory"}))
-        )
-        persona_row = {
-            "name": "nomem",
-            "base_prompt": "# No memory",
-            "base_prompt_file": None,
-            "tool_allowlist": ["read_file", "memory"],
-            "mcp_enabled": True,
-            "memory_enabled": persona_memory,
-            "enabled": True,
-            "applies_to_kinds": ["interactive"],
-        }
-        with patch.object(get_storage(), "get_persona_by_name", return_value=persona_row):
-            item = session._prepare_task("c1", {"prompt": "do x", "persona": "nomem"})
-        assert item["persona_memory"] is persona_memory
-
-        captured: dict = {}
-
-        def fake_run_agent(messages, **kwargs):
-            captured["messages"] = messages
-            captured.update(kwargs)
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            session._exec_task(item)
-        tool_names = {t["function"]["name"] for t in captured["tools"]}
-        assert tool_names <= {"read_file"}
-        assert "memory" not in tool_names
-        assert "private_parent_hook" not in str(captured["messages"])
-        assert "<memory-index" not in str(captured["messages"])
-        assert "Live memory pointers" not in str(captured["messages"])
-        assert "memory(action='get')" not in str(captured["messages"])
-        assert "Child Project (id: child-project)" in str(captured["messages"])
 
     def test_evaluate_intent_projects_persona_for_task_agent(self, tmp_db, monkeypatch) -> None:
         """Judge/audit projection includes the persona name (review fix): a
@@ -1228,6 +914,7 @@ class TestTaskExec:
         pollute the approval line."""
         session = _make_session()
         ok_skill = {
+            "template_id": "s1",
             "name": "research",
             "content": "# Research",
             "enabled": True,
@@ -1253,7 +940,12 @@ class TestTaskExec:
         fake_judge.arg_budget_chars.return_value = 200_000
         monkeypatch.setattr(session, "_ensure_judge", lambda: fake_judge)
 
-        skill = {"name": "research", "content": "# Research", "enabled": True}
+        skill = {
+            "template_id": "s1",
+            "name": "research",
+            "content": "# Research",
+            "enabled": True,
+        }
         with patch.object(session, "_get_skill_by_name", return_value=skill):
             item = session._prepare_task("c1", {"prompt": "investigate X", "skill": "research"})
         session._evaluate_intent([item])
@@ -2679,7 +2371,8 @@ class TestTaskAgentGateStates:
     """A task agent's approval gate moves the workstream like the main loop's
     (#1338).  Parallel task agents run their gates at once, so each gate holds
     its wait and the workstream shows the strongest open hold (``attention``
-    over ``evaluation``) until the last one closes."""
+    over ``evaluation``) until the last one closes.  Real sub-agents that ask are in
+    ``test_sub_agents.py`` and ``test_cli_sub_agent_runs.py``."""
 
     @staticmethod
     def _record(session: ChatSession, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -2716,157 +2409,6 @@ class TestTaskAgentGateStates:
                 offer=tool_offer("task_agent"),
                 my_generation=session._claim_generation(),
             )
-
-    def _drive(
-        self,
-        session: ChatSession,
-        monkeypatch: pytest.MonkeyPatch,
-        *,
-        needs_approval: bool = True,
-        smart_approvals: bool = False,
-        ui: Any = None,
-        emitted: list[str] | None = None,
-    ) -> list[str]:
-        """Run the real task_agent call in a claimed generation's tool batch, as send() does.
-
-        The agent's one ``write_file`` call goes through its own gate, and a
-        person approves if a card appears.  Returns the states ``_emit_state``
-        saw (also appended to *emitted*).  *ui* defaults to a shared-gate UI;
-        a CLI UI runs its own gate (patch ``input`` for its prompt)."""
-        from unittest.mock import PropertyMock
-
-        from tests.conftest import resolve_when_pending
-        from tests.test_session_ui_base import _ConcreteUI
-        from turnstone.core.judge import JudgeConfig
-        from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
-
-        if ui is None:
-            ui = _ConcreteUI(ws_id="ws-1", user_id="u1")
-        session.ui = ui  # type: ignore[assignment]
-        if emitted is None:
-            emitted = []
-        monkeypatch.setattr(session, "_emit_state", lambda state, **_kw: emitted.append(state))
-        client = replace_session_lane(session, provider=OpenAIChatCompletionsProvider()).client
-        client.chat.completions.create = scripted_chat_client(
-            {
-                "tool_calls": [{"id": "call_w", "name": "write_file", "arguments": "{}"}],
-                "finish_reason": "tool_calls",
-            },
-            {"content": "Done"},
-        )
-
-        def _heuristic(item: dict[str, Any]) -> MagicMock:
-            verdict = MagicMock()
-            verdict.to_dict.return_value = {
-                "verdict_id": f"h-{item['call_id']}",
-                "call_id": item["call_id"],
-                "tier": "heuristic",
-                "recommendation": "review",
-            }
-            return verdict
-
-        fake_judge = MagicMock()
-        fake_judge.evaluate.side_effect = lambda items, *_a, **_kw: [_heuristic(i) for i in items]
-        fake_judge.arg_budget_chars.return_value = 200_000
-        monkeypatch.setattr(session, "_ensure_judge", lambda: fake_judge)
-        # A short Smart Approvals wait: no LLM verdict arrives, so a card follows.
-        cfg = JudgeConfig(enabled=True, smart_approvals=smart_approvals, timeout=0.05)
-        agent_call = {
-            "call_id": "call_w",
-            "func_name": "write_file",
-            "approval_label": "write_file",
-            "needs_approval": needs_approval,
-            "execute": lambda prepared: (prepared["call_id"], "written"),
-        }
-
-        # The real task_agent call: ``_exec_task`` reaches the agent's gate with the generation
-        # ``_execute_tools`` stamps on it.  The main gate settles the call itself, as an allow
-        # policy would, so the only card is the agent's.
-        task_call = session._prepare_task("t1", {"prompt": "Write the file."})
-        task_call["needs_approval"] = False
-        timer = resolve_when_pending(ui, True, "ok", deadline=3.0)
-        timer.start()
-        try:
-            with (
-                patch.object(
-                    type(session), "_judge_cfg", new_callable=PropertyMock, return_value=cfg
-                ),
-                patch.object(
-                    session, "_prepare_tool", side_effect=lambda _tc, **_kwargs: dict(agent_call)
-                ),
-                patch("turnstone.core.policy.evaluate_loaded_tool_policies", return_value={}),
-            ):
-                self._run_batch(session, {"t1": task_call})
-        finally:
-            timer.cancel()
-        return emitted
-
-    def test_a_task_agent_call_waiting_for_a_person_enters_attention(
-        self, tmp_db, monkeypatch
-    ) -> None:
-        """The task agent runs in the batch the main loop moved to ``running``;
-        its card moves the workstream to ``attention`` and back, and the batch
-        leaves no hold behind."""
-        session = _make_session()
-        assert self._drive(session, monkeypatch) == ["running", "attention", "running"]
-        assert session._tool_batch_gate_holds == {}
-
-    def test_a_task_agent_smart_wait_enters_evaluation_first(self, tmp_db, monkeypatch) -> None:
-        emitted = self._drive(_make_session(), monkeypatch, smart_approvals=True)
-        assert emitted == ["running", "evaluation", "attention", "running"]
-
-    def test_a_task_agent_call_settled_without_anyone_stays_running(
-        self, tmp_db, monkeypatch
-    ) -> None:
-        emitted = self._drive(_make_session(), monkeypatch, needs_approval=False)
-        assert emitted == ["running"]
-
-    def test_the_cli_prompts_for_a_task_agent_call_in_attention(self, tmp_db, monkeypatch) -> None:
-        from turnstone.cli import TerminalUI
-
-        emitted: list[str] = []
-
-        def _answer(_prompt: str) -> str:
-            emitted.append("prompt")
-            return "y"
-
-        with patch("builtins.input", side_effect=_answer):
-            self._drive(_make_session(), monkeypatch, ui=TerminalUI(), emitted=emitted)
-        assert emitted == ["running", "attention", "prompt", "running"]
-
-    def test_a_background_cli_workstream_holds_a_task_agent_call_in_attention(
-        self, tmp_db, monkeypatch, capsys
-    ) -> None:
-        """A background CLI workstream holds the task agent's call until a person
-        brings it forward, in ``attention``, so the bell rings for it as for the
-        main loop's batch.  The ``task_agent`` call itself needs no one, so it
-        runs without waiting (#1342).
-
-        Only the foreground event moves here, while the manager's active
-        workstream stays elsewhere (as while ``/ws <N>`` moves the front): the
-        call's card still goes where its prompt does."""
-        cli_ui = _background_cli_ui()
-
-        class _ForwardOnAttention(list[str]):
-            """A person brings the workstream forward when it asks, and leaves again."""
-
-            def append(self, state: str) -> None:
-                super().append(state)
-                cli_ui.set_foreground(state == "attention")
-
-        emitted = _ForwardOnAttention()
-        # Fallback, so a missing publish fails the assertion instead of hanging.
-        fallback = threading.Timer(2.0, cli_ui.set_foreground, args=(True,))
-        fallback.start()
-        try:
-            with patch("builtins.input", return_value="y") as prompt:
-                self._drive(_make_session(), monkeypatch, ui=cli_ui, emitted=emitted)
-        finally:
-            fallback.cancel()
-            fallback.join()
-        assert list(emitted) == ["running", "attention", "running"]
-        prompt.assert_called_once()
-        assert "write_file" in capsys.readouterr().out  # the card, beside its prompt
 
     def test_one_card_resolving_keeps_a_siblings_attention(self, tmp_db, monkeypatch) -> None:
         session = _make_session()
@@ -2950,6 +2492,24 @@ class TestTaskAgentGateStates:
         asked_hold.__exit__(None, None, None)
         judged_hold.__exit__(None, None, None)
         assert emitted == ["evaluation", "attention", "evaluation", "running"]
+
+    def test_a_sub_agents_hold_bears_repeats_and_the_end_of_its_batch(
+        self, tmp_db, monkeypatch
+    ) -> None:
+        """A sub-agent tells each change of its state, most of which aren't waits.  Once the batch
+        is over, or stopped, its hold says so and moves nothing."""
+        session = _make_session()
+        emitted = self._record(session, monkeypatch)
+        generation = session._claim_generation()
+        session._tool_batch_gate_holds[generation] = {}
+        with session._agent_gate_hold({}, generation) as hold:
+            for state in (None, "evaluation", "attention", "attention", None, None):
+                assert hold(state) is True
+            assert emitted == ["evaluation", "attention", "running"]
+            session.cancel()
+            assert hold("attention") is False
+        assert hold("attention") is False
+        assert emitted == ["evaluation", "attention", "running"]
 
     def test_a_gate_outside_its_tool_batch_moves_no_state(self, tmp_db, monkeypatch) -> None:
         """Task agents run inside their parent's tool batch, which is ``running``

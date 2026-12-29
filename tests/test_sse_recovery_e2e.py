@@ -7,8 +7,8 @@
    restart reports ``replay_truncated`` with a real ``lost_count`` instead
    of a silent ``replay_ok``; the client adopts the ``/history`` resume
    cursor to rebuild the in-flight turn.
-3. **Sub-agent attribution.** Every child tool event a task_agent's
-   sub-tools produce is stamped ``parent_call_id`` at the batch flush.
+3. **Sub-agent attribution.** Every tool event of a sub-agent on the stream
+   above it names the ``task_agent`` call that it runs for.
 
 Each scenario drives a REAL interactive server (real ``SessionManager`` +
 real ``ChatSession`` engine executing REAL bash) through a scripted
@@ -486,15 +486,14 @@ def test_failed_resync_retries_via_truncation_record(
 
 
 # ---------------------------------------------------------------------------
-# Scenario 6 — sub-agent storm attribution (fix-3 parent stamping)
+# Scenario 6 — sub-agent storm attribution
 # ---------------------------------------------------------------------------
 
 
 def test_subagent_storm_attribution(make_server: Callable[..., RecoveryServer]) -> None:
-    """A task_agent whose sub-tools are chatty bashes. Every chunk / tool
-    event for a child call carries ``parent_call_id`` (stamped at the batch
-    flush by its still-registered call_id); none escape unstamped to the top
-    level; the child chunk streams reconstruct losslessly."""
+    """A sub-agent that runs chatty bashes. Every chunk / tool event of its
+    calls carries ``parent_call_id`` on the stream above; none escape unstamped
+    to the top level; the child chunk streams reconstruct losslessly."""
     import json
 
     srv = make_server()
@@ -533,7 +532,7 @@ def test_subagent_storm_attribution(make_server: Callable[..., RecoveryServer]) 
         # Every child tool event carries parent_call_id="task1"; none escape.
         assert_children_stamped(client.all_frames(), "task1")
 
-        # The two sub-tools' minted call_ids appear and reconstruct losslessly.
+        # The two calls have names of their own here, and reconstruct losslessly.
         child_output = {
             cid: text for cid, text in client.tool_output_by_call().items() if "::" in cid
         }
