@@ -354,8 +354,8 @@ OLD_RESUME = {"role": "user", "content": "Keep going.", "_source": "compaction_r
         ([_typed("Fix it."), WORKING, _sent_during("a"), _typed("Now test."), WORKING],
          "The user's last message was: Now test.\n"),
         # Nobody typed a wake's turn, nor the one that older releases went on from.
-        ([WAKE, WORKING, _sent_during("a"), WORKING], "The user's last message was: a\n"),
-        ([OLD_RESUME, WORKING, _sent_during("a"), WORKING], "The user's last message was: a\n"),
+        ([WAKE, WORKING, _sent_during("a")], "The user's last message was: a\n"),
+        ([OLD_RESUME, WORKING, _sent_during("a")], "The user's last message was: a\n"),
     ],
 )  # fmt: skip
 def test_the_quote_is_what_the_user_said_last(
@@ -375,28 +375,6 @@ def test_nobody_is_quoted_when_nobody_wrote_since(tmp_db: str, since: dict[str, 
     session = make_session(context_window=20_000)
     get_storage().register_workstream(session.ws_id)
     assert _quote(session, *messages) == "dense"
-
-
-def test_a_second_compaction_quotes_nobody(tmp_db: str) -> None:
-    """The user's words stand only in the first summary, so the second one can lose them."""
-    session = make_session(context_window=20_000)
-    get_storage().register_workstream(session.ws_id)
-    first = _quote(session, _typed("Fix it."), WORKING, _sent_during("Not in prod."), WORKING)
-    assert "Fix it.\nThen the user sent: Not in prod.\n" in first
-    session._go_on_after_compaction(0)
-    assert _quote(session, *dicts_from_turns(session.messages), WORKING) == "dense"
-
-
-def test_a_second_compaction_quotes_what_was_sent_since_the_first(tmp_db: str) -> None:
-    session = make_session(context_window=20_000)
-    get_storage().register_workstream(session.ws_id)
-    _quote(session, _typed("Fix it."), WORKING)
-    session._go_on_after_compaction(0)
-    since = [*dicts_from_turns(session.messages), WORKING, _sent_during(STOP), WORKING]
-    assert _quote(session, *since) == (
-        f"dense\n\n## Continue\nThe user's last message was: {STOP}\n"
-        "Continue assisting from where we left off."
-    )
 
 
 def test_the_users_words_cross_as_they_were_sent(tmp_db: str) -> None:

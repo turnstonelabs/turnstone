@@ -2761,10 +2761,13 @@ stored, when it came. The block's further lines are indented under that one. A
 notice that woke the agent has the time of the wake.
 
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the user's last words (their last message with the
-time it came, and what they sent while tools ran after it) and a bounded
-verbatim wind-down. A second compaction quotes only what they sent since the
-first. Coordinator compaction appends exact task/child handle mappings from
+compaction can also carry the user's last message with the time it came, what
+they added to it while the model worked (messages sent while tools ran, comments
+typed with approvals, refused calls), and a bounded verbatim wind-down. The
+summary's turn holds what it quotes, in memory only, so every compaction of a run
+quotes all of it again. The model's answer settles it: a compaction right behind
+the answer quotes nothing, unless the message that was answered is still in the
+history. Coordinator compaction appends exact task/child handle mappings from
 storage instead of asking the summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:

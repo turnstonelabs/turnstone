@@ -383,7 +383,7 @@ def test_the_quote_says_when_the_message_came(
     tmp_db: str, messages: list[dict[str, Any]], quote: str
 ) -> None:
     session = make_registered_session(ws_id="c" * 32, user_id="owner", context_window=20_000)
-    session.messages = turns_from_dicts([*messages, {"role": "assistant", "content": "On it."}])
+    session.messages = turns_from_dicts([*messages, _result("ok")])
     session._msg_tokens = [1] * len(session.messages)
     _compact(session, auto=True)
     assert f"\n\n## Continue\n{quote}Continue" in session.messages[1].text
