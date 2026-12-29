@@ -1155,8 +1155,14 @@ def _check_patterns(
     flags: list[str],
     ann: list[str],
     parent_flag: str = "",
+    *,
+    redact_text: str | None = None,
 ) -> tuple[str, str | None]:
-    """Run configurable patterns for a category.  Returns (risk, sanitized_or_None)."""
+    """Run configurable patterns for a category.  Returns (risk, sanitized_or_None).
+
+    Detection reads ``text``; redaction applies to ``redact_text`` when given,
+    the text the categories before this one already redacted.
+    """
     risk = "none"
     sanitized: str | None = None
     need_redact = False
@@ -1171,7 +1177,9 @@ def _check_patterns(
             if pat.is_credential:
                 need_redact = True
     if need_redact:
-        sanitized = _redact_with_patterns(text, category_patterns)
+        sanitized = _redact_with_patterns(
+            text if redact_text is None else redact_text, category_patterns
+        )
     return risk, sanitized
 
 
@@ -1554,10 +1562,11 @@ def evaluate_output(
                     flags,
                     ann,
                     parent,
+                    redact_text=sanitized,
                 )
                 risk = _max_risk(risk, pat_risk)
                 if pat_sanitized:
-                    sanitized = pat_sanitized if sanitized is None else pat_sanitized
+                    sanitized = pat_sanitized
             # Run hard-coded complex checks for categories that need them
             if cat == "prompt_injection":
                 risk = _max_risk(risk, _check_camouflage(output, flags, ann))
