@@ -8,7 +8,8 @@ sub-agent's calls have always had:
 - its **questions**, asked, answered and judged, on every stream above it.  An answer given at any
   of those levels resolves the one question (``SessionUIBase._find_question``), and approvals
   given above cover its calls (``SessionUIBase.standing_grants``);
-- its own **steps**, on its parent's stream only.  Those of its own sub-agents stay one level down.
+- its own **steps**, on its parent's stream only.  Those of its own sub-agents stay one level down,
+  but for the output guard's warnings: whoever answers a question has to know them.
 
 Its text and its reasoning stay in its own tab.  A repeat is for display: one that fails is logged
 and changes no result.
@@ -46,6 +47,8 @@ class SubAgentLink:
     #: The ``task_agent`` call there that this sub-agent runs for, and its turn's generation.
     _task_call_id = ""
     _generation = 0
+    #: The start of its task, which tells a person which sub-agent asks.
+    _name = ""
     _hold: Callable[[str | None], object]
 
     def attach(
@@ -55,6 +58,7 @@ class SubAgentLink:
         *,
         hold: Callable[[str | None], object],
         generation: int = 0,
+        name: str = "",
     ) -> None:
         """Link this UI below *above*, before the sub-agent's first turn.
 
@@ -62,8 +66,10 @@ class SubAgentLink:
         the one of the turn that made it.  *hold* makes the workstream above show the state it is
         given, ``attention`` or ``evaluation``, and ``None`` ends that.  It is called on every
         change of this sub-agent's state, and never raises because the turn above is over.
+        *name* is that of the sub-agent, which its questions carry.
         """
         self._task_call_id, self._generation, self._hold = call_id, generation, hold
+        self._name = name
         self._above = above
 
     def detach(self) -> None:
@@ -112,8 +118,9 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
         *,
         hold: Callable[[str | None], object],
         generation: int = 0,
+        name: str = "",
     ) -> None:
-        super().attach(above, call_id, hold=hold, generation=generation)
+        super().attach(above, call_id, hold=hold, generation=generation, name=name)
         above.add_sub_agent(self)
 
     def detach(self) -> None:
@@ -142,6 +149,9 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
             shown["call_ids"] = [self._name_above(call_id) for call_id in shown["call_ids"]]
         if "items" in shown:
             shown["items"] = [self._item_for_above(item) for item in shown["items"]]
+            if "cycle_id" in shown:
+                # A question.  One from further down names its own sub-agent already.
+                shown.setdefault("asked_by", self._name)
         return shown
 
     def _item_for_above(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -150,6 +160,9 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
             "call_id": self._name_above(item["call_id"]),
             "parent_call_id": self._task_call_id,
         }
+        if step := item.get("parent_call_id"):
+            # A sub-agent of this one asks.  The card above has a row for the call that runs it.
+            shown["step_call_id"] = self._name_above(step)
         for key in ("heuristic_verdict", "judge_verdict"):
             if verdict := shown.get(key):
                 # A client finds the verdict's place by this id when a later one replaces it.
@@ -172,8 +185,15 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
     def _repeat(self, above: SessionUIBase, event: dict[str, Any]) -> None:
         """Put *event* on the stream above if it belongs there."""
         kind = event["type"]
-        # One that a sub-agent of this one put here is marked with that one's id.
-        own = "agent_ws_id" not in event
+        # One that a sub-agent of this one put here is marked with that one's id.  So is the
+        # result of the call that ran it, which stands below no call here.
+        own = "agent_ws_id" not in event or (
+            kind == "tool_result" and "parent_call_id" not in event
+        )
+        if not own and kind == "output_warning":
+            # What a sub-agent of this one has read.  That one's next question comes above too, at
+            # the call which runs it, so the warning stands there.  The call that read has no row.
+            event, own = {**event, "call_id": event["parent_call_id"]}, True
         if own and kind == "tool_pending":
             # The first event of a batch: its ids name new calls from here on.
             self._step += 1
@@ -205,6 +225,7 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
                 event["prompt_tokens"],
                 event["context_window"],
                 generation=self._generation,
+                agent_ws_id=self.ws_id,
             )
         elif own and kind == "compaction":
             self._repeat_compaction(above, event)

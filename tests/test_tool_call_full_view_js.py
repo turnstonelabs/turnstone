@@ -409,6 +409,7 @@ def _child_approval_block(scenario: str) -> None:
         for signature in (
             "  function _evidenceLineText(line) {",
             "  function _renderSubItem(item) {",
+            "  function _refusalLine(item) {",
             "  function renderApprovalBlock(child, detail) {",
         )
     )
@@ -417,6 +418,22 @@ def _child_approval_block(scenario: str) -> None:
         "const { maxSeverityItem, buildConvApprovalPreview, buildConvHiddenWarning, convShownText,"
         " wireConvAnswer } = conv;\n"
         "const submitChildApproval = () => {};\n" + renderers + "\n" + scenario
+    )
+
+
+def test_child_approval_block_says_when_a_sub_agent_asks() -> None:
+    """The row is that of the child, whose own model asked nothing."""
+    _child_approval_block(
+        r"""
+const items = [{call_id: 'c1', func_name: 'bash', approval_label: 'bash', needs_approval: true,
+  header: '\u2699 bash: echo hi', preview: ''}];
+const shown = extra => text(renderApprovalBlock({ws_id: 'ws-1', name: 'child'}, {cycle_id: 'q', items, ...extra}));
+const esc = String.fromCharCode(27);
+assert(shown({asked_by: 'check the "disk"' + esc + '[2K'}).includes(
+  'Asked by a sub-agent: "check the \'disk\'' + String.fromCharCode(0x241b) + '[2K"'),
+  shown({asked_by: 'x'}));
+assert(!shown({}).includes('sub-agent'), 'the child itself asks');
+"""
     )
 
 
@@ -518,22 +535,24 @@ assert(!banner.includes(key) && !banner.includes(ESC) && banner.includes(ch(0x24
 
 
 def test_child_approval_block_warns_of_a_hidden_part() -> None:
-    """Approve in the children tree runs every call, the ones stacked under "more" too."""
+    """Approve in the children tree runs every call, and the one the warning is about is in view."""
     _child_approval_block(
         r"""
-const call = (id, preview) => ({call_id: id, func_name: 'write_file', needs_approval: true,
-  header: '⚙ write_file: .env', preview});
+const call = (id, preview, asked = true) => ({call_id: id, func_name: 'write_file',
+  needs_approval: asked, header: '⚙ write_file: .env', preview});
 const block = (...items) => renderApprovalBlock({ws_id: 'ws-1', name: 'child'}, {call_id: 'c1', items});
 const key = 'API_KEY=x;rm${IFS}-r${IFS}/srv';
 const more = el => !!el.querySelector('.approval-disclosure').open;
-const plain = block(call('c1', 'a'), call('c2', 'b'));
+const plain = block(call('c1', 'a', false), call('c2', 'b'));
 assert(!plain.querySelector('.conv-hidden-warning') && !more(plain), 'nothing is hidden');
 const hidden = block(call('c1', 'a'), call('c2', key));
 const at = hidden.children.findIndex(el => el.classList.contains('conv-hidden-warning'));
 assert(at > 0 && hidden.children[at + 1].classList.contains('approval-actions'),
   'the warning stands above the buttons');
-assert(more(hidden), 'and the call it is about is in view');
-assert(!more(block(call('c1', key), call('c2', 'b'))), 'which the first call always is');
+assert(more(hidden), 'and the call it is about is in view: several asked calls always are');
+const leads = block(call('c1', 'b', false), call('c2', key));
+assert(leads.querySelector('.conv-hidden-warning') && !more(leads),
+  'as is a single asked call, which leads');
 """
     )
 
@@ -559,6 +578,58 @@ assert(JSON.stringify(shown) === JSON.stringify([
   [['⚙ task_agent (autonomous agent, skill: deploy)'], ['    Ship it.']],
   [[], ['⚙ bash: make']],
 ]), JSON.stringify(shown));
+"""
+    )
+
+
+def test_child_approval_block_asks_about_the_calls_that_wait() -> None:
+    """A sub-agent's calls of one reply are one question.  A call that failed at once (an edit of a
+    file that it hasn't read) took the buttons away from the command beside it, and said that a
+    policy had blocked it; and of several commands all but the first were folded away above
+    Approve."""
+    _child_approval_block(
+        r"""
+const blockFor = items => renderApprovalBlock({ws_id: 'ws-1', name: 'child'},
+  {cycle_id: 'c', items});
+const call = (id, name, line, extra) => ({call_id: id, func_name: name, needs_approval: true,
+  header: '⚙ ' + name + ': ' + line, preview: '', ...extra});
+const buttons = block => block.querySelectorAll('button').map(b => b.textContent);
+const fold = block => block.querySelector('.approval-disclosure');
+const inFront = block => block.querySelectorAll('.approval-preview')
+  .filter(el => !fold(block) || !fold(block).contains(el)).map(text);
+const equal = (got, want, what) => assert(JSON.stringify(got) === JSON.stringify(want),
+  what + ': got ' + JSON.stringify(got) + ', want ' + JSON.stringify(want));
+
+const failed = call('c1', 'edit_file', 'notes.md', {needs_approval: false,
+  error: 'Error: must read_file notes.md before editing it'});
+const allowed = call('c2', 'read_file', 'a.txt', {needs_approval: false});
+const command = call('c3', 'bash', 'make clean');
+let block = blockFor([failed, allowed, command]);
+equal(buttons(block), ['Deny', 'Approve'], 'the command can be answered');
+assert(!text(block).includes('POLICY'), 'no policy was involved: ' + text(block));
+equal(text(block.querySelector('.approval-tool')), 'bash + 2 more', 'the call that asks leads');
+equal(inFront(block), ['⚙ bash: make clean'], 'and stands above the buttons');
+assert(text(fold(block)).includes('edit_file: notes.md') && text(fold(block)).includes('a.txt'),
+  'the others are in the fold');
+equal(block.querySelectorAll('.approval-policy-block').map(text),
+  ['⛔ Error: must read_file notes.md before editing it'], 'which says what won\'t run, and why');
+assert(fold(block).contains(block.querySelector('.approval-policy-block')), 'and only the fold');
+assert(block.getAttribute('aria-label').endsWith('⚙ bash: make clean'), 'a screen reader hears it');
+
+const judged = (it, risk_level) => ({...it, heuristic_verdict: {
+  risk_level, recommendation: 'review', intent_summary: risk_level + ' one', confidence: 0.8}});
+block = blockFor([judged(failed, 'high'), judged(command, 'low'), judged(allowed, 'medium')]);
+equal([text(block.querySelector('.approval-pill')), text(block.querySelector('.approval-summary'))],
+  ['MEDIUM 0.80', 'medium one'], 'the risk is that of what can run');
+
+const more = [command, call('c4', 'bash', 'make install'), allowed];
+assert(!fold(blockFor([command, allowed])).open, 'what needs no answer stays folded');
+assert(fold(blockFor(more)).open, 'one Approve is for both, so both can be seen');
+
+block = blockFor([allowed, failed]);
+equal(buttons(block), [], 'nothing waits here');
+assert(block.querySelector('.approval-policy-block').textContent.includes('must read_file'),
+  'the refusal is told as before');
 """
     )
 

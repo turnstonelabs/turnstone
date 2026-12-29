@@ -520,14 +520,14 @@ class TestTranscriptChip:
         is the deliberate reopen everywhere else."""
         body = _read(_INTERACTIVE_JS)
         assert "!accepted && !isError && this._host.isFocused(this)" in body
-        assert "this._host.onPreview(preview);" in body
+        assert "this._host.onPreview(preview, ownerId);" in body
 
     def test_replay_path_renders_chip_without_auto_open(self) -> None:
         body = _read(_INTERACTIVE_JS)
         # The replay branch builds the chip…
         assert "buildPreviewChip(msg.preview" in body
         # …and the auto-open call appears exactly once (the live path).
-        assert body.count("this._host.onPreview(preview)") == 1
+        assert body.count("this._host.onPreview(preview,") == 1
 
     def test_tool_result_event_passes_preview(self) -> None:
         assert "evt.preview," in _read(_INTERACTIVE_JS)
@@ -535,9 +535,13 @@ class TestTranscriptChip:
     def test_host_bridge_carries_transport_ctx(self) -> None:
         """The preview pane fetches blobs from the ORIGINATING workstream
         through the same node proxy — the bridge must pass both base and
-        wsId, not just the descriptor."""
-        body = _read(_INTERACTIVE_JS)
-        assert "window.TS_SHELL.openPreview(descriptor, { base: base, wsId: wsId })" in body
+        wsId, not just the descriptor.  A step in a sub-agent's card names the
+        sub-agent."""
+        body = " ".join(_read(_INTERACTIVE_JS).split())
+        assert (
+            "window.TS_SHELL.openPreview(descriptor, { base: base, wsId: ownerId || wsId, })"
+            in body
+        )
 
 
 class TestShellWiring:

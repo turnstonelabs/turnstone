@@ -352,6 +352,25 @@ assert(v.scroller.scrollTop === 1400, 'explicit local send did not resume follow
 
 
 @node_skip
+def test_a_comment_on_an_approval_is_labelled_as_one() -> None:
+    method = extract_braced(_INTERACTIVE.read_text(), "  addSystemContext(content, source, meta) {")
+    _run(
+        "const pane = { messagesEl: document.createElement('div'), removeEmptyState() {},"
+        " scrollToBottom() {},"
+        + method
+        + """ };
+const label = (priority) => {
+  const el = pane.addSystemContext('framed', 'user_interjection', { message: 'words', priority });
+  return el.children[0].children[0].textContent;
+};
+assert(label('approval') === 'comment on the approval', label('approval'));
+assert(label('notice') === 'queued message', label('notice'));
+assert(label('important') === 'queued message · important', label('important'));
+"""
+    )
+
+
+@node_skip
 @pytest.mark.parametrize("surface", ["interactive", "coordinator"])
 def test_edit_resend_resumes_following_even_if_history_refetch_fails(surface: str) -> None:
     common = """

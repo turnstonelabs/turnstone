@@ -254,6 +254,8 @@ data: {"type":"node_lost","node_id":"db-west-03"}
 data: {"type":"node_updated","node_id":"db-west-04","server_url":"http://10.0.3.4:8080","max_ws":10,"reachable":true,"reachable_reason":"","version":"0.3.0","health":{"status":"ok","version":"0.3.0"},"aggregate":{"total_tokens":48200,"total_tool_calls":156}}
 ```
 
+The `ws_closed` of a workstream that was deleted, and not only closed, has `"reason":"deleted"`.
+
 Keepalive comments (`: keepalive\n\n`) are sent every 5 seconds. Clients should reconnect on error with exponential backoff.
 
 ### `GET /health`

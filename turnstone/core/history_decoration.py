@@ -500,18 +500,6 @@ def project_history_messages(
     Returns a NEW list of NEW entry dicts (strict 1:1 with *messages*) —
     never mutates the input.  Pure transform; safe from any thread.
     """
-    # Pre-scan: which tool_call_ids have a result message?  An assistant
-    # tool_call with no result is an orphan; only the LAST such turn is
-    # marked "pending" (see the reversed single-turn marking below) —
-    # a mid-conversation orphan (cancelled / interrupted) must still
-    # render its tool block, so it is deliberately left unmarked.
-    resulted_call_ids: set[str] = set()
-    for msg in messages:
-        if msg.get("role") == "tool":
-            cid = msg.get("tool_call_id")
-            if cid:
-                resulted_call_ids.add(str(cid))
-
     history: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role")
@@ -664,6 +652,10 @@ def project_history_messages(
             preview = msg.get("_preview")
             if isinstance(preview, dict) and preview:
                 entry["preview"] = preview
+            # The sub-agent that the call ran, as the live event names it: the page
+            # loads the card's steps from that sub-agent's own history.
+            if msg.get("_agent_ws_id"):
+                entry["agent_ws_id"] = msg["_agent_ws_id"]
             if isinstance(content, list):
                 # Renderers require a string (``replayHistory`` calls
                 # ``stripAnsi(content).trim()``; coord joins text parts), so
@@ -708,21 +700,22 @@ def project_history_messages(
     # (9) Mark ``pending`` ONLY on the LAST assistant tool-call turn, and
     #     only when the workstream is genuinely awaiting approval for it
     #     (``awaiting_approval`` — the live ``_pending_approval`` read)
-    #     AND it still has an orphan (a tool_call with no result in the
-    #     loaded window).  ``pending`` tells the renderer to skip the
+    #     AND it still has an orphan (a tool_call with no result after
+    #     it; an earlier one is another turn's, as some servers repeat
+    #     their ids).  ``pending`` tells the renderer to skip the
     #     static tool block because the SSE replay re-emits the live
     #     approve_request prompt instead, so this must track the same
     #     signal as that re-emit.  An orphan that is executing or was
     #     interrupted is NOT awaiting approval, so it stays unmarked and
     #     renders its tool block (the fresh-connect-during-execution gap).
     if awaiting_approval:
+        resulted: set[str] = set()
         for entry in reversed(history):
+            if entry.get("role") == "tool":
+                resulted.add(str(entry.get("tool_call_id")))
             tcs = entry.get("tool_calls")
             if tcs:
-                has_orphan = any(
-                    tc.get("id") and str(tc["id"]) not in resulted_call_ids for tc in tcs
-                )
-                if has_orphan:
+                if any(tc.get("id") and str(tc["id"]) not in resulted for tc in tcs):
                     entry["pending"] = True
                 break
 

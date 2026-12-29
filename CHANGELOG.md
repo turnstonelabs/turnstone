@@ -56,6 +56,10 @@ retired. See [the release process](docs/releasing.md).
     in the conversation too. Afterwards **Go on in a copy** makes a conversation
     of it. Its steps outlast a reload and a restart, and a fork shows them as long
     as the original keeps the call.
+  - While a sub-agent asks, the input line stays open: Enter there sends your
+    message and answers nothing.
+  - In the terminal, in Discord and in Slack, a sub-agent's question says so, with
+    the start of its task.
   - Without a named persona it has the conversation's, text included. The
     conversation's skill comes along only when the call names it.
   - It has `memory`, `skills`, `watch` and more where its persona has them, and
@@ -74,6 +78,14 @@ retired. See [the release process](docs/releasing.md).
 
 ### Fixed
 
+- **An answer that was refused or lost no longer reads as given.** The buttons
+  stay, and the card says why. When a Stop or an answer gets no reply, the page
+  says so, and what can hold it up: a browser keeps only six connections to a
+  server.
+- **A stored call shows what ran.** After a reload the page left out the beginning
+  of some: `/etc/hosts` for `echo backup:/etc/hosts`, and no `https:` before the
+  address of a `web_fetch`. And a call that was stopped at its question reads as
+  approved no longer.
 - **A deleted conversation takes its watches along (#1649).** Their commands ran
   on, with nobody to tell. Watches that earlier deletes left behind are not
   cleaned up.

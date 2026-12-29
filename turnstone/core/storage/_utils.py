@@ -2314,13 +2314,14 @@ def reconstruct_turns(
         raw_meta = _source_meta_from_json(row[10]) if len(row) > 10 else None
         if raw_meta is not None:
             # The ``meta`` column is role-exclusive: a TOOL row carries the
-            # typed ``{"effect_status": ..., "preview": ..., "acting_principal": ...,
-            # "time": ..., "finish": ...}`` envelope (each key optional); a SYSTEM
-            # row carries operator-context ``source_meta``. Route so a tool's
-            # disposition doesn't land under source_meta (and vice versa) —
-            # ``source_meta`` IS a public projection, so an unrouted tool key
-            # would surface as display metadata. Legacy SYSTEM rows (bare
-            # source_meta dict, no tool keys) fall through.
+            # typed ``{"effect_status": ..., "preview": ..., "agent_ws_id": ...,
+            # "acting_principal": ..., "time": ..., "finish": ...}`` envelope
+            # (each key optional); a SYSTEM row carries operator-context
+            # ``source_meta``. Route so a tool's disposition doesn't land under
+            # source_meta (and vice versa) — ``source_meta`` IS a public
+            # projection, so an unrouted tool key would surface as display
+            # metadata. Legacy SYSTEM rows (bare source_meta dict, no tool keys)
+            # fall through.
             if role == "assistant":
                 assistant_meta = dict(raw_meta)
                 provenance = TurnProvenance.from_meta(assistant_meta.pop(PROVENANCE_META_KEY, None))
@@ -2340,6 +2341,7 @@ def reconstruct_turns(
             elif role == "tool" and (
                 "effect_status" in raw_meta
                 or "preview" in raw_meta
+                or "agent_ws_id" in raw_meta
                 or "acting_principal" in raw_meta
                 or TURN_TIME_META_KEY in raw_meta
                 or FINISH_META_KEY in raw_meta
@@ -2350,6 +2352,8 @@ def reconstruct_turns(
                     meta.extra["effect_status"] = raw_meta["effect_status"]
                 if "preview" in raw_meta:
                     meta.extra["preview"] = raw_meta["preview"]
+                if "agent_ws_id" in raw_meta:
+                    meta.extra["agent_ws_id"] = raw_meta["agent_ws_id"]
                 # The principal whose turn executed this effect — an audit
                 # identity kept OFF the dict bridge (``turn_to_dict`` projects
                 # no key for it), so it cannot reach /history, export, SSE, or
@@ -3070,6 +3074,9 @@ def _fork_turn_insert_row(
             meta_envelope["effect_status"] = turn.effect_status.value
         if fork_preview is not None:
             meta_envelope["preview"] = fork_preview
+        # The sub-agent itself isn't copied: it stays with the source and is deleted with it.
+        if turn.agent_ws_id:
+            meta_envelope["agent_ws_id"] = turn.agent_ws_id
         acting_principal = turn.meta.extra.get("acting_principal")
         if isinstance(acting_principal, str) and acting_principal:
             meta_envelope["acting_principal"] = acting_principal

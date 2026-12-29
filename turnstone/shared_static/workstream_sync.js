@@ -255,6 +255,11 @@ export class WorkstreamSync {
   // signal that fires for the browser's own reconnects as well as ours, and a deferred connect
   // establishes nothing. Must stay a number; undefined would decline every seedless render.
   #epoch = 0;
+  // The number (#epoch) of the connection that the last show edge asks for: what its replay could
+  // not bring is loaded at once (#decideTruncatedResync).
+  #shownEpoch = 0;
+  // The pane is not on the screen, as its owner says (setOnScreen).
+  #offScreen = false;
   #strikes = 0;
   // The first stream did not open promptly (the tab was hidden, a first dial was refused or
   // errored, the login park, a repair), so whatever the pane read at first paint may have moved
@@ -398,6 +403,18 @@ export class WorkstreamSync {
     if (this.#phase === "live") this.#armStaleRetry(this.#generation);
   }
 
+  // Whether the pane is on the screen, for an owner that hides panes itself.  One that isn't has
+  // no stream, as in a hidden browser tab: over plain http a browser holds six connections to a
+  // server, and with a stream in each of them no request gets out, not even a Stop.
+  setOnScreen(onScreen) {
+    this.#offScreen = !onScreen;
+    this.#onVisibilityChange();
+  }
+
+  #hidden() {
+    return document.hidden || this.#offScreen;
+  }
+
   destroy() {
     if (this.#phase === "destroyed") return;
     this.#terminate("destroyed");
@@ -491,7 +508,7 @@ export class WorkstreamSync {
     // Never stream into a hidden tab: its throttled event loop is the likeliest slow consumer to
     // overflow the server's send queue, and an idle hidden tab holds a connection for nothing.
     // The show edge connects.
-    if (document.hidden) {
+    if (this.#hidden()) {
       this.#setPhase("paused");
       return;
     }
@@ -591,11 +608,12 @@ export class WorkstreamSync {
   // they fire hidden. Show acts only in `paused`, so it cannot open a stream any of them hold
   // down. The reply refs survive the teardown, so the visible tail is intact on return.
   #onVisibilityChange() {
-    if (document.hidden) {
+    if (this.#hidden()) {
       if (!this.#source) return;
       this.#closeTransport();
       this.#setPhase("paused");
     } else if (this.#phase === "paused") {
+      this.#shownEpoch = this.#epoch + 1;
       this.#connect();
     }
   }
@@ -728,9 +746,12 @@ export class WorkstreamSync {
   // reconnect (ruled 2026-07-20, #882; never an in-place refetch). /history trims a running turn
   // whenever it returns a cursor, expecting the caller to replay from it, so an in-place render
   // wiped the executing turn with no redelivery. Mid-stream the resync is deferred to the idle
-  // edge, not dropped: a rebuild would detach the live bubble (reasoning-only included).
+  // edge, not dropped: a rebuild would detach the live bubble (reasoning-only included). Except
+  // for a pane that was just shown: nobody was reading it, whoever comes back wants to see what
+  // happened meanwhile, and panes are not shown in a herd.
   #decideTruncatedResync() {
-    if (this.#view.liveState().streaming) {
+    const justShown = this.#epoch === this.#shownEpoch;
+    if (this.#view.liveState().streaming && !justShown) {
       this.#resyncPending = true;
       return;
     }
@@ -739,7 +760,8 @@ export class WorkstreamSync {
     // started now would reconnect and defeat it. The wake-up connect presents the gap cursor, so
     // the envelope returns and the resync is deferred, not lost.
     if (this.#recordChurnAndMaybeTrip()) return;
-    this.#scheduleTruncatedResync();
+    if (justShown) this.#reload();
+    else this.#scheduleTruncatedResync();
   }
 
   // The one counter-and-log step for replay-window misses. Churn is deliberately not counted

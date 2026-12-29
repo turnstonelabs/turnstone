@@ -376,6 +376,7 @@ export function createSavedTable(opts) {
       var gone = {};
       ids.forEach(function (id) {
         gone[id] = true;
+        if (window.TS_SHELL) window.TS_SHELL.notifySessionClosed(id, "deleted");
       });
       var kept = state.rows.filter(function (s) {
         return !gone[s.ws_id];

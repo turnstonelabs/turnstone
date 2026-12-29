@@ -372,8 +372,13 @@ class TerminalUI(SessionUI):
                     return line
                 raise EOFError
 
-    def approve_tools(self, items: list[dict[str, Any]]) -> tuple[bool, str | None]:
+    def approve_tools(
+        self, items: list[dict[str, Any]], *, asked_by: str | None = None
+    ) -> tuple[bool, str | None]:
         """Display tool previews and prompt for batch approval.
+
+        *asked_by* is the name of the sub-agent below whose batch this is, if it isn't this
+        session's own.
 
         Returns (approved: bool, feedback: str | None).
         """
@@ -454,6 +459,9 @@ class TerminalUI(SessionUI):
                 return False, "Cancelled by user"
             # All headers, previews, and heuristic verdicts
             lines: list[str] = []
+            if asked_by is not None and needs_person:
+                who = visible(asked_by).replace('"', "'")  # a model chose the words
+                lines.append(f'  {DIM}Asked by a sub-agent: "{who}"{RESET}\n')
             for raw in items:
                 item = _shown(raw)
                 header = item.get("header") or item.get("func_name", "")
@@ -885,7 +893,9 @@ class SubAgentTerminalUI(SubAgentLink, WorkstreamTerminalUI):
     too.  Its text stays in its stored conversation.
     """
 
-    def approve_tools(self, items: list[dict[str, Any]]) -> tuple[bool, str | None]:
+    def approve_tools(
+        self, items: list[dict[str, Any]], *, asked_by: str | None = None
+    ) -> tuple[bool, str | None]:
         above: TerminalUI | None = self._above
         if above is None or self._approval_was_cancelled(items):
             return False, "Cancelled by user"
@@ -894,7 +904,7 @@ class SubAgentTerminalUI(SubAgentLink, WorkstreamTerminalUI):
             for item in items:
                 self.on_agent_step(self._task_call_id, item)
             return True, None
-        return above.approve_tools(items)
+        return above.approve_tools(items, asked_by=self._name if asked_by is None else asked_by)
 
     def on_agent_step(self, parent_call_id: str, item: dict[str, Any]) -> None:
         self._tell_above("step", lambda above: above.on_agent_step(parent_call_id, item))

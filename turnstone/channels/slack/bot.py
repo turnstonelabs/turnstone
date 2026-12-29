@@ -1205,6 +1205,7 @@ class TurnstoneSlackBot:
                 slack_channel,
                 thread_ts,
                 owner_user_id,
+                event.asked_by,
             )
 
     async def _handle_intent_verdict(self, ws_id: str, event: IntentVerdictEvent) -> None:
@@ -1319,9 +1320,12 @@ class TurnstoneSlackBot:
         channel: str,
         thread_ts: str,
         owner_user_id: str | None,
+        asked_by: str,
     ) -> None:
+        # The start of the task of the sub-agent that asks, if one does.
+        who = f"Asked by a sub-agent: `{_code_span_name(asked_by)}`\n" if asked_by else ""
         tool_lines: list[str] = []
-        body_len = 0
+        body_len = len(who)
         truncated_items = 0
         shown_items = [redacted(item) for item in items]
         part_hidden = any(
@@ -1364,7 +1368,7 @@ class TurnstoneSlackBot:
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": title + "\n".join(tool_lines),
+                    "text": title + who + "\n".join(tool_lines),
                     # As on the verdict: no URL or channel name in a command becomes a link.
                     "verbatim": True,
                 },

@@ -42,8 +42,13 @@ class _Terminal:
             make_session(ui=self.g, ws_id="g"),
         ]
         self.holds: list[tuple[str, str | None]] = []
-        self.c.attach(self.p, "task-c", hold=lambda state: self.holds.append(("c", state)))
-        self.g.attach(self.c, "task-g", hold=lambda state: self.holds.append(("g", state)))
+        for ui, above in ((self.c, self.p), (self.g, self.c)):
+            ui.attach(
+                above,
+                f"task-{ui.ws_id}",
+                hold=lambda state, who=ui.ws_id: self.holds.append((who, state)),
+                name=f'"task" of {ui.ws_id}\x1b[2K',
+            )
 
 
 @pytest.fixture
@@ -73,6 +78,22 @@ def test_skip_permissions_covers_what_is_below_it(
         assert terminal.g.approve_tools([_call("c1", "read_file"), _call("c2")]) == (True, None)
 
     prompt.assert_not_called()
+
+
+def test_an_admins_deny_holds_at_every_level(
+    make_terminal: Callable[..., _Terminal], storage_backend: Any
+) -> None:
+    storage_backend.create_tool_policy("p-1", "no bash", "bash", "deny", 0)
+    terminal = make_terminal()
+    terminal.p.auto_approve = True
+    call = _call("c1")
+
+    with patch("builtins.input") as prompt:
+        terminal.g.approve_tools([call])
+
+    prompt.assert_not_called()
+    assert (call["denied"], call["_refused_by"]) == (True, "policy")
+    assert call["error"] == "Blocked by tool policy ('bash')"
 
 
 def test_always_covers_every_level(make_terminal: Callable[..., _Terminal]) -> None:
@@ -122,6 +143,26 @@ def test_two_sub_agents_prompt_one_after_the_other(
     shown = capsys.readouterr().out
     assert "bash: from-c" in shown
     assert "bash: from-g" in shown
+
+
+def test_a_card_says_which_sub_agent_asks(
+    make_terminal: Callable[..., _Terminal], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its call may be one the conversation could never make, or that of another sub-agent."""
+    terminal = make_terminal()
+    shown = []
+    with patch("builtins.input", return_value="y"):
+        for ui in (terminal.g, terminal.c, terminal.p):
+            ui.approve_tools([_call(f"from {ui.ws_id}")])
+            shown.append(capsys.readouterr().out)
+
+    for who, card in zip("gc", shown, strict=False):
+        # The words are the model's: they can't leave their quotation marks, and no code of theirs
+        # reaches the terminal.
+        asked = card.index(f"Asked by a sub-agent: \"'task' of {who}\u241b[2K\"")
+        assert asked < card.index(f"bash: from {who}")
+        assert card.count("Asked by") == 1
+    assert "sub-agent" not in shown[2]
 
 
 def test_a_step_that_asks_nobody_does_not_wait_behind_an_open_prompt(

@@ -25,6 +25,11 @@ def _fields_of(cls: type[Any]) -> frozenset[str]:
 
 # ---------------------------------------------------------------------------
 # Server per-workstream events  (/v1/api/workstreams/{ws_id}/events)
+#
+# A running sub-agent's steps and questions also appear on the stream of the workstream above it.
+# ``agent_ws_id`` names the sub-agent right below that workstream there.  When one further down asks,
+# each item has a ``step_call_id``: the call that runs the one who asks.  On the final result of the
+# call that ran it, ``agent_ws_id`` names a sub-agent too; on everything else it is empty.
 # ---------------------------------------------------------------------------
 
 
@@ -168,6 +173,7 @@ class AgentContextEvent(ServerEvent):
     parent_call_id: str = ""
     prompt_tokens: int = 0
     context_window: int = 0
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -199,12 +205,14 @@ class ToolPendingEvent(ServerEvent):
 
     type: str = "tool_pending"
     items: list[dict[str, Any]] = field(default_factory=list)
+    agent_ws_id: str = ""
 
 
 @dataclass
 class ToolInfoEvent(ServerEvent):
     type: str = "tool_info"
     items: list[dict[str, Any]] = field(default_factory=list)
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -221,6 +229,9 @@ class ApproveRequestEvent(ServerEvent):
     cycle_id: str = ""
     items: list[dict[str, Any]] = field(default_factory=list)
     judge_pending: bool = False
+    agent_ws_id: str = ""
+    # The start of its task, if a sub-agent asks, even one further down than ``agent_ws_id``.
+    asked_by: str = ""
 
 
 @dataclass
@@ -238,6 +249,7 @@ class ApprovalResolvedEvent(ServerEvent):
     always: bool = False
     cycle_id: str = ""
     call_ids: list[str] = field(default_factory=list)
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -251,6 +263,7 @@ class ToolResultEvent(ServerEvent):
     accepted: bool = False
     effect_status: str = ""
     _event_id: int | None = None
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -258,6 +271,7 @@ class ToolOutputChunkEvent(ServerEvent):
     type: str = "tool_output_chunk"
     call_id: str = ""
     chunk: str = ""
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -320,6 +334,7 @@ class IntentVerdictEvent(ServerEvent):
     judge_model: str = ""
     verdict_id: str = ""
     latency_ms: int = 0
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -351,6 +366,7 @@ class OutputWarningEvent(ServerEvent):
     confidence: float = 0.0
     reasoning: str = ""
     judge_model: str = ""
+    agent_ws_id: str = ""
 
 
 @dataclass
@@ -403,6 +419,7 @@ class CompactionEvent(ServerEvent):
     before_tokens: int | None = None
     after_tokens: int | None = None
     summary: str = ""
+    agent_ws_id: str = ""
 
 
 # ---------------------------------------------------------------------------

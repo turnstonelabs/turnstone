@@ -2076,6 +2076,23 @@ class TestTaskCardNamesAddedTools:
         )
 
     @pytest.mark.parametrize(
+        ("off", "left"),
+        [({"mcp_enabled": False}, "memory"), ({"memory_enabled": False}, "mcp__docs__read")],
+    )
+    def test_the_card_leaves_out_what_a_persona_switches_off(
+        self, tmp_db, mock_openai_client, off, left
+    ) -> None:
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"bash", "task_agent"})),
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        header, _preview = self._card(
+            session, tool_allowlist=["bash", "memory", "mcp__docs__read"], **off
+        )
+        assert header.endswith(f", adds: {left})")
+
+    @pytest.mark.parametrize(
         ("persona", "added"),
         [
             ({}, "MCP tools"),

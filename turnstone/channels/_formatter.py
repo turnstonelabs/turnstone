@@ -155,12 +155,13 @@ def redacted(item: dict[str, Any]) -> dict[str, Any]:
 _QUESTION_LENGTH = 4000
 
 
-def format_approval_request(items: list[dict[str, Any]]) -> str:
+def format_approval_request(items: list[dict[str, Any]], asked_by: str = "") -> str:
     """Format tool-approval *items* into a human-readable message.
 
     Items use the server's SSE format: ``func_name``, ``preview``,
     ``approval_label``, ``header``.  Falls back to the nested
-    ``function.name`` format for compatibility.
+    ``function.name`` format for compatibility.  *asked_by* is the start of the
+    task of the sub-agent that asks, if one does.
     """
     shown = [redacted(item) for item in items]
     notes = [REDACTION_NOTE if new != old else "" for new, old in zip(shown, items, strict=True)]
@@ -169,6 +170,9 @@ def format_approval_request(items: list[dict[str, Any]]) -> str:
     if any(note and asks(item) for note, item in zip(notes, items, strict=True)):
         head.insert(0, REDACTION_WARNING)
         length -= len(REDACTION_WARNING)
+    if asked_by:
+        head.append(f"Asked by a sub-agent: `{_code_span_name(asked_by)}`")
+        length -= len(head[-1])
     entries = [_question_entry(*call, length) for call in zip(shown, notes, strict=True)]
     if len("\n".join(entries)) > length:
         share = max(length // len(items) - 1, 100)
@@ -178,6 +182,12 @@ def format_approval_request(items: list[dict[str, Any]]) -> str:
         left_out += 1
         entries[len(items) - left_out :] = [f"\u2026and {left_out} more, in the web UI"]
     return "\n".join([*head, *entries])
+
+
+def _code_span_name(raw: str) -> str:
+    """*raw* for a code span: a backslash escapes nothing there, so no backtick of its own may end
+    the span early (an unknown tool's name is whatever the model sent)."""
+    return truncate(" ".join(visible(raw).splitlines()).replace("`", "'"), 100)
 
 
 def _question_entry(item: dict[str, Any], note: str, length: int) -> str:
@@ -195,9 +205,7 @@ def _question_entry(item: dict[str, Any], note: str, length: int) -> str:
             args = json.dumps(args, ensure_ascii=False)
         preview = redact_credentials(str(args))
     header = str(item.get("header") or "")
-    # The name sits in a code span, where a backslash escapes nothing, so no backtick of its
-    # own may end the span early (an unknown tool's name is whatever the model sent).
-    name = truncate(" ".join(visible(name).splitlines()).replace("`", "'"), 100)
+    name = _code_span_name(name)
     entry = f"\u2022 `{name}`{note}"
     if not header:
         return f"{entry}: {escape_inline(preview, max_length=200)}" if preview else entry

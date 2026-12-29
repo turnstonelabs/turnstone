@@ -781,7 +781,7 @@ class TurnstoneBot:
             await self.router.send_approval(ws_id, cycle_id, approved=True)
             await thread.send("*Tool auto-approved.*")
         elif not policy_handled:
-            text = format_approval_request(event.items)
+            text = format_approval_request(event.items, event.asked_by)
             # What the rules say of each call that asks, the strictest first.
             asked = [it for it in event.items if it.get("needs_approval") and not it.get("error")]
             rated = [(_risk_rank(it.get("heuristic_verdict") or {}), it) for it in asked]

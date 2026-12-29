@@ -1378,6 +1378,7 @@ class SessionUIBase:
         context_window: int,
         *,
         generation: int = 0,
+        agent_ws_id: str = "",
     ) -> None:
         """Publish and retain one task agent's latest context reading.
 
@@ -1396,6 +1397,8 @@ class SessionUIBase:
             "prompt_tokens": prompt_tokens,
             "context_window": context_window,
         }
+        if agent_ws_id:
+            event["agent_ws_id"] = agent_ws_id
         with self._agent_contexts_lock:
             current = self._agent_contexts.get(parent_call_id)
             if current is not None and current[0] > generation:
@@ -4527,6 +4530,7 @@ class SessionUIBase:
         preview: dict[str, Any] | None = None,
         effect_status: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        agent_ws_id: str = "",
     ) -> int:
         """Publish the canonical accepted TOOL row without replaying metrics.
 
@@ -4542,6 +4546,8 @@ class SessionUIBase:
         image bytes also stay out of the event ring; ``output`` is the same
         text-only projection persisted for ``/history`` and attachments remain
         content-addressed in storage.
+
+        ``agent_ws_id`` names the sub-agent that the call ran, as ``/history`` does.
         """
         event: dict[str, Any] = {
             "type": "tool_result",
@@ -4565,6 +4571,8 @@ class SessionUIBase:
                 }
                 for item in attachments
             ]
+        if agent_ws_id:
+            event["agent_ws_id"] = agent_ws_id
         return self._enqueue(event)
 
     def on_tool_output_chunk(self, call_id: str, chunk: str) -> None:

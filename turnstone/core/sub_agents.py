@@ -192,7 +192,9 @@ class SubAgentRunner:
         run = SubAgentRun(manager, ws, scope, level=self._level)
         try:
             run.session.become_sub_agent(task)
-            run.ui.attach(parent.ui, task.call_id, hold=hold, generation=task.generation)
+            run.ui.attach(
+                parent.ui, task.call_id, hold=hold, generation=task.generation, name=ws.name
+            )
             scope.check()
             if not manager.commit_create(ws):
                 raise RuntimeError("it was closed or deleted before it could begin")

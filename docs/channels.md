@@ -264,6 +264,7 @@ an embed with:
   name. The call runs as it was written, and a rule can hide more than a secret, such as
   all of a quoted value. The embed is then orange at least, and **Approve** is gray. Slack
   shows the same warning with an orange mark, and its **Approve** loses its green
+- For a sub-agent's calls, a line that says so, with the start of its task
 - **Approve** (green), **Reject** (red), **Always Approve** (gray) buttons
 - Only linked users can interact with approval buttons
 - The approval decision is forwarded to the server via HTTP

@@ -569,7 +569,7 @@ Show the user rich content in a preview pane beside the conversation.
   Downloads reuse that stored name with an ASCII-safe fallback. The model receives only a one-line
   confirmation — to reason about content, use `web_fetch` / `read_file` instead. Preview content is
   size-capped per kind (pages 4 MB, PDFs 32 MB, images 4 MB, tables 2 MB, text 512 KB) and GC'd with
-  the workstream.
+  the workstream. A sub-agent's preview doesn't open by itself: its step has a chip that opens it.
 - **Auto-approve**: URL targets require confirmation (network access); file
   paths and `attachment:` targets run unprompted (local reads).
 - **Session kinds**: Interactive sessions only, not coordinators.

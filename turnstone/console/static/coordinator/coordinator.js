@@ -3984,7 +3984,16 @@ function createCoordinatorPane(root, wsId, opts) {
     }
     const shown = buildConvApprovalPreview(item);
     if (shown) sub.appendChild(shown);
+    if (item.error) sub.appendChild(_refusalLine(item));
     return sub;
+  }
+
+  // Why a call won't run, whatever the answer to those beside it.
+  function _refusalLine(item) {
+    const line = document.createElement("div");
+    line.className = "approval-policy-block";
+    line.textContent = "\u26d4 " + convShownText(item.error).text;
+    return line;
   }
 
   // Loading-state placeholder rendered while the bulk fetch is
@@ -4032,13 +4041,15 @@ function createCoordinatorPane(root, wsId, opts) {
     if (!detail || !Array.isArray(detail.items) || detail.items.length === 0) {
       return null;
     }
-    const items = detail.items;
-    // Pill + body display follow the highest-risk item; tool-name
-    // summary still leads with item[0] (envelope-level approve resolves
-    // them all so leading with [0] keeps the operator's mental model
-    // anchored on "what the LLM dispatched first").
+    // The calls that wait for an answer lead: the block shows its first call
+    // above the buttons and folds the others away.
+    const asks = (it) => !!it.needs_approval && !it.error;
+    const asked = detail.items.filter(asks);
+    const items = [...asked, ...detail.items.filter((it) => !asks(it))];
+    // Pill + body display follow the highest-risk item of those that can run.
     const primary = items[0];
-    const severityItem = maxSeverityItem(items);
+    const runs = items.filter((it) => !it.error);
+    const severityItem = maxSeverityItem(runs.length ? runs : items);
     const judge = severityItem.judge_verdict || null;
     const heuristic = severityItem.heuristic_verdict || null;
     const verdict = judge || heuristic;
@@ -4048,10 +4059,9 @@ function createCoordinatorPane(root, wsId, opts) {
     // pill would contradict that. Only the judge-tier upgrade is
     // genuinely pending; the heuristic itself is already final.
     const judgePending = !!detail.judge_pending && !verdict;
-    // Tool-policy denial detection — any item with .error set and
-    // !needs_approval is server-blocked. Drives a banner instead of
-    // buttons (clicking either would no-op since the call won't run).
-    const policyBlocked = items.some((it) => it.error && !it.needs_approval);
+    // Nothing here can be answered: the calls were refused before anybody was
+    // asked. Drives a banner instead of buttons.
+    const policyBlocked = !asked.length && items.some((it) => it.error);
     const judgeUnavailable = !verdict && !judgePending && !policyBlocked;
 
     const block = document.createElement("div");
@@ -4068,6 +4078,16 @@ function createCoordinatorPane(root, wsId, opts) {
           ? convShownText(primary.header).text
           : items.length + " tool calls"),
     );
+
+    if (detail.asked_by) {
+      // A sub-agent of the child asks. Its name is the start of its task, in
+      // the words of a model.
+      const who = document.createElement("div");
+      who.className = "approval-summary";
+      const name = convShownText(detail.asked_by).text.replaceAll('"', "'");
+      who.textContent = 'Asked by a sub-agent: "' + name + '"';
+      block.appendChild(who);
+    }
 
     // Header line: pill + tool name(s) + tier:model
     const header = document.createElement("div");
@@ -4152,19 +4172,8 @@ function createCoordinatorPane(root, wsId, opts) {
 
     block.appendChild(header);
 
-    // Tool-policy denial: server-side policy already blocked at least
-    // one call in the envelope; render a banner instead of buttons
-    // (clicking either would no-op since the call won't run).
     if (policyBlocked) {
-      const banner = document.createElement("div");
-      banner.className = "approval-policy-block";
-      const denied = items.find((it) => it.error && !it.needs_approval);
-      banner.textContent =
-        "\u26d4 " +
-        (denied && denied.error
-          ? convShownText(denied.error).text
-          : "blocked by tool policy");
-      block.appendChild(banner);
+      block.appendChild(_refusalLine(items.find((it) => it.error)));
       return block;
     }
 
@@ -4200,10 +4209,11 @@ function createCoordinatorPane(root, wsId, opts) {
         reasonLine.appendChild(text);
         block.appendChild(reasonLine);
       }
-      // Auto-expand for high/crit risk, recommendation=deny, or a
-      // long preview (>4 lines) \u2014 the plan's \u00a7Frontend visual design
-      // auto-expand rule. Operator sees the full context by default
-      // at the moment they most need it.
+      // Auto-expand for high/crit risk, recommendation=deny, a long
+      // preview (>4 lines) \u2014 the plan's \u00a7Frontend visual design
+      // auto-expand rule \u2014 or several calls that one Approve answers.
+      // Operator sees the full context by default at the moment they
+      // most need it.
       const risk = ((verdict && verdict.risk_level) || "").toLowerCase();
       const rec = (verdict && verdict.recommendation) || "";
       const previewLines = primary.preview
@@ -4217,8 +4227,7 @@ function createCoordinatorPane(root, wsId, opts) {
         risk === "critical" ||
         rec === "deny" ||
         longPreview ||
-        // The warning is about a call in here.
-        !!buildConvHiddenWarning(items.slice(1));
+        asked.length > 1;
       if (evidence.length > 0 || longReasoning || items.length > 1) {
         const disclosure = document.createElement("details");
         disclosure.className = "approval-disclosure";

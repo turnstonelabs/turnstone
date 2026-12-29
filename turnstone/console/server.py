@@ -3642,7 +3642,7 @@ async def proxy_api(request: Request) -> Response:
 
     server_url = _get_server_url(request, node_id)
     if not server_url:
-        return JSONResponse({"error": "Node not found"}, status_code=404)
+        return JSONResponse({"error": "Node not found", "code": "node_not_found"}, status_code=404)
 
     # Detect if this came through the /v1/ proxy route
     api_prefix = "api"
