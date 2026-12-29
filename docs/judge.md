@@ -660,13 +660,16 @@ before the rules that recognise a key by its prefix, so a value or token that
 starts with such a key is still redacted whole. The browser's display redaction
 applies these rules too.
 
-Questions in a chat, audit details, stored error messages and the framework's
-own log previews go further: a value under one of the JSON-secret names, or
+Questions in a chat, audit details and the framework's own log previews go
+further: a value under one of the JSON-secret names, or
 under a token or key name such as `session_token`, `api_token` or `access_key`, is
 redacted whatever it looks like, except `true`, `false`, `none` and `null`, in a
 line `password: ...`, in `password=...` or `--password=...`, and in JSON at any
 length. The guard leaves these in tool output, which holds code that the model
-has to read.
+has to read. In the text of a stored error, a line that
+begins with such a name keeps what follows when that is several words, which
+is its reason (`token: expired at 12:03`). One value there is redacted like
+anywhere else.
 
 ### Configuration
 
