@@ -1324,8 +1324,28 @@ export function buildConvButton(role, label, kbdHint, ariaLabel) {
   return btn;
 }
 
+// What a question says above its buttons when redaction hides part of a call it
+// decides about, null when nothing is hidden.  The CSS colours the buttons that
+// approve by it.  A redaction can hide more than a secret (_redactionNote), and
+// the call runs as it was written.  The words are the chat gateways'
+// (channels/_formatter.py).
+export function buildConvHiddenWarning(items) {
+  const hides = (item) =>
+    item.needs_approval &&
+    !item.error &&
+    (convShownText(item.header).redacted ||
+      convShownText(item.preview).redacted ||
+      _fullCallEntries(String(item.arguments || "")).some((e) => e.redacted));
+  if (!(items || []).some(hides)) return null;
+  const warning = document.createElement("div");
+  warning.className = "conv-hidden-warning";
+  warning.textContent = "Approve runs the unredacted call.";
+  return warning;
+}
+
 // Action row (.conv-actions) -- Deny / Approve all / Approve, right-aligned via
 // a spacer (the coordinator idiom).  opts:
+//   items        -- the question's calls, for buildConvHiddenWarning
 //   onApprove / onDeny / onAlways -- click callbacks (pane-specific resolution)
 //   alwaysLabel  -- aria/title for the "always" button; omit -> no Approve-all
 //                   button (nothing to persist)
@@ -1347,6 +1367,8 @@ export function buildConvActions(opts) {
           : "review";
     actions.classList.add("conv-verdict-glow--" + g);
   }
+  const warning = buildConvHiddenWarning(opts.items);
+  if (warning) actions.appendChild(warning);
   const spacer = document.createElement("div");
   spacer.className = "conv-actions-spacer";
   actions.appendChild(spacer);

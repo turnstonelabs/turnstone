@@ -414,7 +414,8 @@ def _child_approval_block(scenario: str) -> None:
     )
     _run(
         f"const conv = await import({_shared('conversation.js')});\n"
-        "const { maxSeverityItem, buildConvApprovalPreview, convShownText, wireConvAnswer } = conv;\n"
+        "const { maxSeverityItem, buildConvApprovalPreview, buildConvHiddenWarning, convShownText,"
+        " wireConvAnswer } = conv;\n"
         "const submitChildApproval = () => {};\n" + renderers + "\n" + scenario
     )
 
@@ -512,6 +513,27 @@ block = blockFor([refused]);
 const banner = block.querySelector('.approval-policy-block').textContent;
 assert(!banner.includes(key) && !banner.includes(ESC) && banner.includes(ch(0x241b) + '[2J'),
   'the policy banner is redacted and shows its controls: ' + JSON.stringify(banner));
+"""
+    )
+
+
+def test_child_approval_block_warns_of_a_hidden_part() -> None:
+    """Approve in the children tree runs every call, the ones stacked under "more" too."""
+    _child_approval_block(
+        r"""
+const call = (id, preview) => ({call_id: id, func_name: 'write_file', needs_approval: true,
+  header: '⚙ write_file: .env', preview});
+const block = (...items) => renderApprovalBlock({ws_id: 'ws-1', name: 'child'}, {call_id: 'c1', items});
+const key = 'API_KEY=x;rm${IFS}-r${IFS}/srv';
+const more = el => !!el.querySelector('.approval-disclosure').open;
+const plain = block(call('c1', 'a'), call('c2', 'b'));
+assert(!plain.querySelector('.conv-hidden-warning') && !more(plain), 'nothing is hidden');
+const hidden = block(call('c1', 'a'), call('c2', key));
+const at = hidden.children.findIndex(el => el.classList.contains('conv-hidden-warning'));
+assert(at > 0 && hidden.children[at + 1].classList.contains('approval-actions'),
+  'the warning stands above the buttons');
+assert(more(hidden), 'and the call it is about is in view');
+assert(!more(block(call('c1', key), call('c2', 'b'))), 'which the first call always is');
 """
     )
 

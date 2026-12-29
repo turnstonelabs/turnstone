@@ -815,3 +815,59 @@ await receive({type: 'approval_resolved', approved: true, cycle_id: 'q2', call_i
 equal(says(), before, 'none');
 """
     )
+
+
+_KEY = "API_KEY=x;rm${IFS}-r${IFS}/srv"
+
+
+@pytest.mark.parametrize("client", ["interactive", "coordinator"])
+@pytest.mark.parametrize(
+    ("call", "hidden"),
+    [
+        ({"header": f"bash: {_KEY} make"}, True),
+        (
+            {
+                "func_name": "write_file",
+                "header": "write_file: .env",
+                "preview": f"{_KEY}",
+            },
+            True,
+        ),
+        (
+            {
+                "func_name": "mcp__ops__run",
+                "header": "mcp__ops__run",
+                "arguments": '{"password": "x; rm -r /srv"}',
+            },
+            True,
+        ),
+        ({"header": "bash: make"}, False),
+        # Refused already: Approve doesn't run it.
+        (
+            {"header": f"bash: {_KEY}", "needs_approval": False, "error": "blocked"},
+            False,
+        ),
+    ],
+    ids=["a command", "a file", "an MCP value", "nothing", "a refused call"],
+)
+def test_a_question_warns_when_part_of_a_call_is_hidden(
+    at_the_page: Callable[..., None], client: str, call: dict[str, Any], hidden: bool
+) -> None:
+    """Redaction takes more than a secret: here a command that runs behind a key."""
+    at_the_page(
+        r"""
+await receive({type: 'approve_request', cycle_id: 'q1', judge_pending: false,
+  items: [call('c1', 'make'), call('c2', 'make', CALL)]});
+const warnings = question().querySelectorAll('.conv-hidden-warning').map(el => el.textContent);
+equal(warnings, HIDDEN
+  ? ['Approve runs the unredacted call.'] : [], 'the warning');
+if (HIDDEN && !CALL.func_name) equal(root.querySelectorAll('.conv-redaction-note').map(note =>
+  note.closest('.conv-row').dataset.callId), ['c2'], 'and the call says that it is this one');
+await read();
+await click(button('approve'));
+equal(sent('/approve').map(answer => answer.approved), [true], 'and Approve still approves');
+""",
+        client=client,
+        CALL=call,
+        HIDDEN=hidden,
+    )

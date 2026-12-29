@@ -45,6 +45,7 @@ import {
   buildConvVerdict,
   buildConvWarning,
   buildConvActions,
+  buildConvHiddenWarning,
   buildConvStatus,
   buildConvResult,
   buildConvApprovalPreview,
@@ -1985,6 +1986,7 @@ function createCoordinatorPane(root, wsId, opts) {
       ? "Always approve " + alwaysNames.join(", ")
       : "";
     return buildConvActions({
+      items,
       kbd: { approve: "⏎", deny: "D", always: "⇧A" },
       alwaysLabel,
       onApprove: () => _resolveBatchAction(batch, true, false),
@@ -4214,7 +4216,9 @@ function createCoordinatorPane(root, wsId, opts) {
         risk === "crit" ||
         risk === "critical" ||
         rec === "deny" ||
-        longPreview;
+        longPreview ||
+        // The warning is about a call in here.
+        !!buildConvHiddenWarning(items.slice(1));
       if (evidence.length > 0 || longReasoning || items.length > 1) {
         const disclosure = document.createElement("details");
         disclosure.className = "approval-disclosure";
@@ -4266,6 +4270,8 @@ function createCoordinatorPane(root, wsId, opts) {
     // Preview \u2014 what's actually being run for the primary item.
     const shown = buildConvApprovalPreview(primary);
     if (shown) block.appendChild(shown);
+    const warning = buildConvHiddenWarning(items);
+    if (warning) block.appendChild(warning);
 
     // Action row: Deny + Approve.  Buttons are addEventListener-bound
     // (not inline onclick) since the row is dynamically created and

@@ -3079,6 +3079,7 @@ class Pane {
         .map((it) => it.approval_label || it.func_name);
       block.dataset.alwaysNames = JSON.stringify(alwaysNames);
       const actions = buildConvActions({
+        items,
         kbd: { approve: "y", deny: "n", always: "a" },
         alwaysLabel: alwaysNames.length
           ? "Always approve " + alwaysNames.join(", ")
@@ -3377,6 +3378,7 @@ class Pane {
           row.appendChild(buildConvVerdict(verdict, { judgePending }));
         }
         const actions = buildConvActions({
+          items, // each row's Approve answers for all of them
           kbd: { approve: "y", deny: "n" },
           glowRec: verdict && verdict.recommendation,
           withFeedback: true,
