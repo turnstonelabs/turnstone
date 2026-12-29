@@ -317,6 +317,89 @@ assert(summary.querySelector('.conv-row-args').textContent === '⚙ bash: true '
     )
 
 
+def test_what_a_reader_could_not_see_is_spelled_out() -> None:
+    """Characters that turn the reading order, and those that are drawn as nothing: in the row, the
+    full call, the verdict and what is approved for good."""
+    _builders(
+        r"""
+const ch = code => String.fromCodePoint(code);
+const command = 'echo one ' + ch(0x2067) + 'two' + ch(0x2069);
+const seen = 'echo one [U+2067]two[U+2069]';
+const url = 'https://example.com/a.png' + ch(0xe0061) + ch(0x200b);
+const seenUrl = 'https://example.com/a.png[U+E0061][U+200B]';
+
+const holder = document.createElement('div');
+holder.appendChild(conv.buildConvCmd({func_name: 'bash', header: '⚙ bash: ' + command,
+  preview: '    ' + command + '\n    ' + url}));
+assert(text(holder.querySelector('.conv-row-cmd')) === '$ ' + seen,
+  'the command line: ' + JSON.stringify(text(holder.querySelector('.conv-row-cmd'))));
+assert(text(holder.querySelector('.conv-row-diff')) === '    ' + seen + '\n    ' + seenUrl,
+  'the preview: ' + JSON.stringify(text(holder.querySelector('.conv-row-diff'))));
+const summary = conv.buildConvRow({func_name: 'x' + ch(0x200b), call_id: 's'},
+  {argsText: '⚙ bash: ' + command});
+assert(summary.querySelector('.conv-row-args').textContent === '⚙ bash: ' + seen, 'a coordinator row');
+assert(text(summary.querySelector('.conv-row-name')) === 'x[U+200B]', 'a made-up name');
+const always = conv.buildConvActions({alwaysLabel: 'Always approve mcp_resource__' + url})
+  .querySelector('.conv-btn--always');
+assert(always.title === 'Always approve mcp_resource__' + seenUrl
+  && always.getAttribute('aria-label') === always.title, 'what is allowed for good: ' + always.title);
+
+const shown = args(open(row('mcp__web__post', JSON.stringify({
+  command, ['ur' + ch(0x200b) + 'l']: url, headers: {['x' + ch(0x202e) + 'y']: command}}))));
+assert(shown[0][1] === seen, 'the full call: ' + JSON.stringify(shown[0]));
+assert(shown[1][0] === 'ur[U+200B]l' && shown[1][1] === seenUrl, 'its names too: ' + JSON.stringify(shown[1]));
+assert(shown[2][1] === JSON.stringify({'x[U+202E]y': seen}, null, 2),
+  'and names further in: ' + JSON.stringify(shown[2]));
+
+// A rule's sentence quotes the command, and the judge may.
+const verdict = document.createElement('div');
+verdict.appendChild(conv.buildConvVerdict({risk_level: 'low', recommendation: 'approve',
+  intent_summary: 'Runs ' + command, reasoning: 'Only ' + command, evidence: ['Saw ' + command]}));
+for (const [part, words] of [['summary', 'Runs '], ['reasoning', 'Only '], ['evidence', '• Saw ']]) {
+  const el = verdict.querySelector('.conv-verdict-' + part);
+  assert(text(el) === words + seen, 'the verdict, ' + part + ': ' + JSON.stringify(text(el)));
+}
+"""
+    )
+
+
+def test_a_direction_mark_stays_in_a_task_and_shows_anywhere_else() -> None:
+    _builders(
+        r"""
+const mark = String.fromCodePoint(0x200f);
+const hello = 'שלום!' + mark;
+const card = item => {
+  const holder = document.createElement('div');
+  holder.appendChild(conv.buildConvCmd(item));
+  return [text(holder.querySelector('.conv-row-cmd')), text(holder.querySelector('.conv-row-diff'))];
+};
+const name = 'א' + mark;
+const cards = [
+  [{func_name: 'task_agent', header: '⚙ task_agent: ' + name, preview: hello}, ['א[U+200F]', hello]],
+  // The node's own line in a file change names where a link leads.
+  [{func_name: 'write_file', header: '⚙ write_file: ' + name, preview: 'Warning: symlink ' + hello},
+    ['א[U+200F]', 'Warning: symlink שלום![U+200F]']],
+  [{func_name: 'bash', header: '⚙ bash: echo ' + hello, preview: 'echo ' + hello},
+    ['$ echo שלום![U+200F]', 'echo שלום![U+200F]']],
+];
+for (const [item, shown] of cards) {
+  assert(JSON.stringify(card(item)) === JSON.stringify(shown),
+    'the row of ' + item.func_name + ': ' + JSON.stringify(card(item)));
+}
+const calls = [
+  ['task_agent', {prompt: hello, skill: name}, [hello, 'א[U+200F]']],
+  ['write_file', {path: name, content: hello}, ['א[U+200F]', 'שלום![U+200F]']],
+  ['bash', {command: hello}, ['שלום![U+200F]']],
+];
+for (const [tool, given, shown] of calls) {
+  const values = args(open(row(tool, JSON.stringify(given)))).map(([_name, value]) => value);
+  assert(JSON.stringify(values) === JSON.stringify(shown),
+    'the full call of ' + tool + ': ' + JSON.stringify(values));
+}
+"""
+    )
+
+
 def _child_approval_block(scenario: str) -> None:
     """Run *scenario* with the coordinator's children-tree approval block: its
     real renderers, beside the shared builders they import."""

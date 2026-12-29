@@ -478,6 +478,54 @@ class TestMrkdwnFieldEscaping:
 
         assert text["text"].split("\n")[1:] == [chr(0x2022) + f" `{shown}`", "```p```"]
 
+    def test_what_a_reader_could_not_see_is_spelled_out(self) -> None:
+        turned = "echo one " + chr(0x2067) + "two" + chr(0x2069)
+        item = {"call_id": "c-1", "func_name": "x" + chr(0x200B), "preview": turned}
+        shown = "echo one [U+2067]two[U+2069]"
+
+        assert self._approval_card_text([item])["text"].split("\n")[1:] == [
+            chr(0x2022) + " `x[U+200B]`",
+            f"```{shown}```",
+        ]
+        verdict = self._verdict_section(func_name="bash", intent_summary="Runs " + turned)
+        assert verdict["text"].endswith(f"\n```Runs {shown}```")
+
+    def test_only_a_line_feed_becomes_a_space(self) -> None:
+        """Other characters that end a line for one program or another show."""
+        breaks = "\r\x0b\x0c\x1c\x85" + chr(0x2028) + chr(0x2029)
+        shown = "␍␋␌␜[U+0085][U+2028][U+2029]"
+        text = f"a{breaks}b\nc"
+
+        card = self._approval_card_text([{"call_id": "c-1", "func_name": text, "preview": ""}])
+        verdict = self._verdict_section(func_name="bash", intent_summary=text)
+
+        assert card["text"].split("\n")[1] == f"• `a{shown}b c`"
+        assert verdict["text"].endswith(f"\n```a{shown}b c```")
+
+    def test_a_direction_mark_stays_in_a_message_and_shows_anywhere_else(self) -> None:
+        hello = "שלום!" + chr(0x200F)
+        items = [
+            {"call_id": "c-1", "func_name": "notify", "preview": hello},
+            {"call_id": "c-2", "func_name": "write_file", "preview": hello},
+            # A child with no first message: its header names the skill.
+            {
+                "call_id": "c-3",
+                "func_name": "spawn_workstream",
+                "header": hello,
+                "preview": "",
+                "needs_approval": True,
+            },
+        ]
+
+        assert self._approval_card_text(items)["text"].split("\n")[1:] == [
+            "• `notify`",
+            f"```{hello}```",
+            "• `write_file`",
+            "```שלום![U+200F]```",
+            "• `spawn_workstream`",
+            "```שלום![U+200F]```",
+        ]
+
     def test_policy_deny_notice_escapes_names_but_feedback_stays_verbatim(self) -> None:
         from turnstone.channels._routing import PolicyVerdict
         from turnstone.channels.slack.routes import SlackRoute

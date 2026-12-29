@@ -11,6 +11,8 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
+from turnstone.ui.colors import visible
+
 if TYPE_CHECKING:
     import httpx2
 
@@ -123,7 +125,7 @@ def format_approval_request(items: list[dict[str, Any]]) -> str:
         header = escape_inline(str(item.get("header") or ""), max_length=None)
         # The name sits in a code span, where a backslash escapes nothing, so no backtick of its
         # own may end the span early (an unknown tool's name is whatever the model sent).
-        name = truncate(" ".join(str(name).splitlines()).replace("`", "'"), 100)
+        name = truncate(" ".join(visible(name).splitlines()).replace("`", "'"), 100)
         if header:
             lines.append(f"\u2022 `{name}`: {header}")
         elif preview:
@@ -204,13 +206,13 @@ _INLINE_MARKUP = re.compile(r"[\\*_~`|<\[\]:@]")
 def escape_inline(text: str, max_length: int | None = 400) -> str:
     """*text* as one line of literal Discord text, cut to *max_length* characters before escaping.
 
-    Line breaks become spaces and the ends are trimmed; nothing else changes, so a command keeps
-    its spacing, and a URL shows as text rather than a link.  The cut comes first, so no escape is
-    cut in half; twice the default still fits a 1024-character embed field with room for the
-    verdict line.  ``None`` keeps the whole text.  Line starts need no escaping: the text never
-    begins one.
+    What a reader couldn't see is spelled out (``visible``), then line feeds become spaces and the
+    ends are trimmed; nothing else changes, so a command keeps its spacing, and a URL shows as text
+    rather than a link.  The cut comes first, so no escape is cut in half; twice the default still
+    fits a 1024-character embed field with room for the verdict line.  ``None`` keeps the whole
+    text.  Line starts need no escaping: the text never begins one.
     """
-    flat = " ".join(text.splitlines()).strip()
+    flat = " ".join(visible(text).splitlines()).strip()
     if max_length is not None:
         flat = truncate(flat, max_length)
     return _INLINE_MARKUP.sub(lambda m: "\\" + m.group(0), flat)

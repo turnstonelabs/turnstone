@@ -39,6 +39,7 @@ from turnstone.ui.colors import (
     BOLD,
     DIM,
     GREEN,
+    PROSE_PREVIEWS,
     RED,
     RESET,
     YELLOW,
@@ -48,6 +49,7 @@ from turnstone.ui.colors import (
     green,
     red,
     show_controls,
+    visible,
     yellow,
 )
 from turnstone.ui.markdown import MarkdownRenderer
@@ -95,7 +97,7 @@ SLASH_COMMANDS = [
 ]
 
 
-def _style_preview(preview: str) -> str:
+def _style_preview(preview: str, *, prose: bool = False) -> str:
     """Colour an approval preview's lines as the session used to: removed lines
     red, added lines green, edit separators, warnings and notes yellow, the rest
     dim.  The session sends previews as plain text, so it no longer colours them
@@ -103,12 +105,12 @@ def _style_preview(preview: str) -> str:
 
     Takes the preview as the session sent it: each line's marker is read as
     written, where a form feed or another whitespace control still counts as
-    indentation, and the line is printed with its control characters shown.
+    indentation, and the line is printed ``visible``.
     """
     styled: list[str] = []
     for line in preview.split("\n"):
         text = line.strip()
-        shown = show_controls(line)
+        shown = visible(line, prose=prose)
         if text.startswith(("---", "Warning:", "(")):
             styled.append(yellow(shown))
         elif text.startswith("-"):
@@ -122,7 +124,7 @@ def _style_preview(preview: str) -> str:
 
 def _shown(values: dict[str, Any]) -> dict[str, Any]:
     """A copy of *values* to print from, each string in it, and each string in a
-    list in it, through ``show_controls``.
+    list in it, through ``visible``.
 
     For the dicts the session hands the UI (an approval item, a verdict, an output
     assessment, a sub-agent step), so a top-level field printed from one is shown
@@ -136,9 +138,9 @@ def _shown(values: dict[str, Any]) -> dict[str, Any]:
     copy: dict[str, Any] = {}
     for key, value in values.items():
         if isinstance(value, str):
-            value = show_controls(value)
+            value = visible(value)
         elif isinstance(value, list):
-            value = [show_controls(v) if isinstance(v, str) else v for v in value]
+            value = [visible(v) if isinstance(v, str) else v for v in value]
         copy[key] = value
     return copy
 
@@ -193,8 +195,9 @@ class TerminalUI(SessionUI):
     Text from a model or from outside (a tool, a server, the judge) goes through
     ``show_controls`` before the UI colours and prints it, so it can't move the
     cursor, rewrite a line, or leave the terminal in a mode (line wrap off,
-    hidden text) that changes how a later approval card reads.  ``on_info``
-    messages are composed by the session with its own colours and print as sent.
+    hidden text) that changes how a later approval card reads.  The card itself
+    goes through ``visible``, which shows more.  ``on_info`` messages are composed
+    by the session with its own colours and print as sent.
     """
 
     def __init__(self) -> None:
@@ -397,7 +400,9 @@ class TerminalUI(SessionUI):
                     styled = (
                         red(item["preview"])
                         if item.get("error")
-                        else _style_preview(raw["preview"])
+                        else _style_preview(
+                            raw["preview"], prose=raw.get("func_name") in PROSE_PREVIEWS
+                        )
                     )
                     lines.append(styled + "\n")
                 verdict = item.get("_heuristic_verdict")

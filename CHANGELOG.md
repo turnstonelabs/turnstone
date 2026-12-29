@@ -103,6 +103,15 @@ retired. See [the release process](docs/releasing.md).
   reads that the user denied it.** It told people that they had refused something
   they never saw. It now reads that nobody answered and that the call did not run.
   This concerns servers with `tools.approval_timeout_seconds` set.
+- **A question about a call spells out the characters that its reader couldn't
+  see.** Some characters turn the order in which a text is read, and some are
+  drawn as nothing or as a gap. In a command, an address or a name that waits
+  for an approval, each now shows as its code point, such as `[U+2067]`, except
+  where the script uses it: in the web UI's card, full call and verdict, in the
+  terminal, in Discord and in Slack. Ordinary writing looks as before in any
+  language: Persian, the scripts of India and emoji keep their joiners, and a
+  task or a message in Hebrew or Arabic its direction marks. In a command with a
+  Hebrew file name, or a change to a Hebrew file, those marks show.
 
 ## [2026-12-26]
 

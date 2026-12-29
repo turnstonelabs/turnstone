@@ -59,6 +59,7 @@ from turnstone.sdk.events import (
     ThinkingStartEvent,
     ThinkingStopEvent,
 )
+from turnstone.ui.colors import PROSE_PREVIEWS, visible
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -142,7 +143,7 @@ def _code_span_name(raw: object) -> str:
     An unknown tool's name is whatever the model sent, and mrkdwn has no escape for emphasis or a
     line break, so the span carries it, with no backtick of its own to end the span early.
     """
-    flat = " ".join(str(raw).splitlines()).replace("`", "'").strip()
+    flat = " ".join(visible(raw).splitlines()).replace("`", "'").strip()
     return _escape_mrkdwn(truncate(flat or "tool", 100))
 
 
@@ -1228,7 +1229,7 @@ class TurnstoneSlackBot:
         )
         # The summary goes on one line in a fence, where nothing renders: mrkdwn has no escape
         # for emphasis, and a line of its own could pass for the verdict line above it.
-        summary = " ".join((event.intent_summary or "").splitlines()).strip()
+        summary = " ".join(visible(event.intent_summary or "").splitlines()).strip()
         if summary:
             verdict_text += f"\nSummary:\n```{_sanitize_slack_preview(summary)}```"
         # Append the verdict section in-place on the cached blocks so
@@ -1324,8 +1325,11 @@ class TurnstoneSlackBot:
             raw_preview = item.get("preview", "")
             if not raw_preview and item.get("needs_approval") and not item.get("error"):
                 raw_preview = item.get("header", "")
+            prose = bool(item.get("preview")) and item.get("func_name") in PROSE_PREVIEWS
             preview = (
-                _sanitize_slack_preview(raw_preview, max_length=_APPROVAL_PER_ITEM_PREVIEW)
+                _sanitize_slack_preview(
+                    visible(raw_preview, prose=prose), max_length=_APPROVAL_PER_ITEM_PREVIEW
+                )
                 if raw_preview
                 else ""
             )
