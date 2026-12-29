@@ -1045,11 +1045,16 @@ MCP-compatible service.
    Python's. A schema holding NaN or an infinity, which no JSON request can carry, is
    left out too. Rules a provider adds beyond JSON Schema are not checked: a provider
    that refuses, say, an array schema without `items` still refuses requests that
-   offer such a tool. The server's other tools are published as usual. Its status
-   lists each tool left out with the schema field that is wrong (`skipped_tools`,
-   shown in the admin console's MCP Servers tab), and a warning in the log names them
-   when a catalog first leaves them out and whenever they change (once for each user's
-   catalog of a per-user server).
+   offer such a tool. A tool whose name a question about a call couldn't show is left
+   out as well: a person decides by that name. That is a name with a line break, one
+   with a character that can't be seen where its script doesn't use it, or one longer
+   than 256 characters. Spaces, dots and letters of any script stay, since some model
+   servers take them; a provider that doesn't still refuses requests that offer such a
+   tool. The server's other tools are published as usual. Its status lists each tool
+   left out with what is wrong with its schema or its name (`skipped_tools`, shown in
+   the admin console's MCP Servers tab), and a warning in the log names them when a
+   catalog first leaves them out and whenever they change (once for each user's catalog
+   of a per-user server).
 
 4. **Merging**: MCP tools are appended after the role's built-in tools via
    `merge_mcp_tools()`. Built-in tools appear first, giving them natural LLM priority.

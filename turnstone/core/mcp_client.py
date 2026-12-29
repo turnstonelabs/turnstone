@@ -99,6 +99,7 @@ from turnstone.core.mcp_oauth import (
 )
 from turnstone.core.oauth.context import oauth_context
 from turnstone.core.sse_limits import MAX_SSE_EVENT_SIZE
+from turnstone.ui.colors import visible
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Sequence
@@ -901,6 +902,10 @@ def _make_capturing_http_client(
 _SKIPPED_TOOL_NAME_MAX_LEN = 128
 # Most tools a log line about a catalog's tools left out names; it counts the rest.
 _SKIPPED_TOOLS_LOGGED_MAX = 10
+# Longest tool name a catalog publishes. MCP asks for 128 characters at most, and hosted models take
+# no more, but a model server of one's own takes any, and a name generated from an API's path can be
+# longer.
+_TOOL_NAME_MAX_LEN = 256
 # Input-schema verdicts by a digest of the schema's compact JSON text; see
 # :func:`_cached_input_schema_problem`.
 _INPUT_SCHEMA_VERDICTS: dict[bytes, str | None] = {}
@@ -917,7 +922,8 @@ class SkippedTool:
     """A tool an MCP server lists that its catalog leaves out, and why.
 
     Both fields are display text, on one line and bounded. ``reason`` names the field of the tool's
-    input schema that is wrong and what is wrong with it, never the field's value.
+    input schema that is wrong and what is wrong with it, never the field's value, or says what is
+    wrong with the tool's name.
     """
 
     name: str
@@ -1065,6 +1071,20 @@ def _cached_input_schema_problem(schema: dict[str, Any]) -> str | None:
     return verdict
 
 
+def _tool_name_problem(name: str) -> str | None:
+    """Why a question about a call can't show *name*, or ``None``.
+
+    A person answers the question by that name. Spaces, dots and letters of any script stay, since
+    a model server of one's own takes them; what goes is a name that is not one line of characters
+    that a reader can see.
+    """
+    if len(name) > _TOOL_NAME_MAX_LEN:
+        return f"name is longer than {_TOOL_NAME_MAX_LEN} characters"
+    if "\n" in name or "\t" in name or visible(name) != name:
+        return "name has a line break or a character that can't be seen"
+    return None
+
+
 def _split_tools(
     tools: Sequence[mcp_types.Tool],
 ) -> tuple[list[mcp_types.Tool], tuple[SkippedTool, ...]]:
@@ -1073,15 +1093,16 @@ def _split_tools(
     A tool whose input schema is not valid JSON Schema is left out, whichever model the catalog
     serves. A provider that checks the schemas it is sent refuses the whole request when one is
     invalid, so the tool would fail every model request that offers it; with tool search, that is
-    every request after a search loads it, for the rest of the conversation. The server's other
-    tools stay published, and its status lists the tools left out, each with its reason. The
-    connection test splits here; every path that publishes a catalog goes through
-    :func:`_catalog_tools`.
+    every request after a search loads it, for the rest of the conversation. So is a tool whose
+    name a question about a call can't show (:func:`_tool_name_problem`). The server's other tools
+    stay published, and its status lists the tools left out, each with its reason. The connection
+    test splits here; every path that publishes a catalog goes through :func:`_catalog_tools`.
     """
     published: list[mcp_types.Tool] = []
     skipped: list[SkippedTool] = []
     for tool in tools:
-        problem = _cached_input_schema_problem(_tool_input_schema(tool))
+        schema_problem = _cached_input_schema_problem(_tool_input_schema(tool))
+        problem = schema_problem or _tool_name_problem(tool.name)
         if problem is None:
             published.append(tool)
         else:
@@ -6135,8 +6156,7 @@ class MCPClientManager:
             else ""
         )
         log.warning(
-            "MCP server '%s'%s lists %d tool(s) whose input schema is not valid JSON Schema, "
-            "left out of its catalog: %s%s",
+            "MCP server '%s'%s lists %d tool(s) left out of its catalog: %s%s",
             server_name,
             user,
             len(skipped),
