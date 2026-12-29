@@ -112,6 +112,14 @@ retired. See [the release process](docs/releasing.md).
   language: Persian, the scripts of India and emoji keep their joiners, and a
   task or a message in Hebrew or Arabic its direction marks. In a command with a
   Hebrew file name, or a change to a Hebrew file, those marks show.
+- **An MCP tool whose name a question couldn't show is left out.** That is a
+  name with a line break, one with a character that can't be seen where its
+  script doesn't use it, or one longer than 256 characters. Names with spaces,
+  dots or letters of any script stay, and the server's other tools work as
+  usual. The admin console's MCP Servers tab and the connection test list what
+  is left out, with the reason. In the terminal, the line that asks for the
+  approval now names a call only when its name is a single word; the card above
+  it always does.
 
 ## [2026-12-26]
 

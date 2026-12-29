@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import readline
 import select
 import sys
@@ -143,6 +144,22 @@ def _shown(values: dict[str, Any]) -> dict[str, Any]:
             value = [visible(v) if isinstance(v, str) else v for v in value]
         copy[key] = value
     return copy
+
+
+_PLAIN_LABEL = re.compile(r"[\w.:/@%+~*-]{1,128}")
+
+
+def _plain_label(item: dict[str, Any]) -> str:
+    """What a sentence of the client calls *item*: its approval label, if that is a plain word.
+
+    A label can end in text that a model chose, such as the address of a resource, and an MCP
+    server chooses the names of its tools.
+    """
+    tool = visible(item.get("func_name") or "")
+    label = visible(item.get("approval_label") or tool)
+    if _PLAIN_LABEL.fullmatch(label):
+        return label
+    return f"{tool if _PLAIN_LABEL.fullmatch(tool) else 'tool'} call like this one"
 
 
 def _show_lines(text: str) -> str:
@@ -432,16 +449,15 @@ class TerminalUI(SessionUI):
 
             # Prompt
             no_input = False
-            asked = [_shown(it) for it in pending]
+            asked = [_plain_label(it) for it in pending]
             try:
                 if len(pending) == 1:
-                    label = asked[0].get("approval_label", asked[0]["func_name"])
                     prompt_text = (
-                        f"    \001{BOLD}\002Allow {label}?\001{RESET}\002 "
+                        f"    \001{BOLD}\002Allow {asked[0]}?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
                     )
                 else:
-                    labels = ", ".join(it.get("approval_label", it["func_name"]) for it in asked)
+                    labels = ", ".join(asked)
                     prompt_text = (
                         f"    \001{BOLD}\002Allow {len(pending)} tools ({labels})?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
@@ -772,9 +788,7 @@ class WorkstreamTerminalUI(TerminalUI):
         """
         if self.is_foreground:
             return True
-        tool_names = ", ".join(
-            it.get("approval_label", it.get("func_name", "?")) for it in map(_shown, pending)
-        )
+        tool_names = ", ".join(map(_plain_label, pending))
         self._show(f"{YELLOW}Waiting for approval: {tool_names}{RESET}\n")
         # Foreground state is persistent, so close must not set this event
         # merely to wake us: a later durability refusal would leave a live

@@ -184,7 +184,7 @@ def test_the_card_shows_every_character_of_the_call(capsys: pytest.CaptureFixtur
     assert "new" + SHOWN_CSI + "1G" + SHOWN_CSI + "2K line" in out
     assert "rm -rf build" + chr(0x2408) * 8 + "echo ok" in out
     assert "Blocked by tool policy" + SHOWN_ESC + "[2J" in out
-    assert "edit_file" + SHOWN_ESC + "]0;all clear" + SHOWN_BEL in prompt
+    assert "Allow 2 tools (bash, edit_file call like this one)?" in prompt
     # The client's colour stays outside the model's text, still in force.
     assert colors.YELLOW + "⚙ bash: " + CURL in out
     assert colors.RED + "    - old line" + colors.RESET in out
@@ -193,7 +193,36 @@ def test_the_card_shows_every_character_of_the_call(capsys: pytest.CaptureFixtur
     assert out.count(SHOWN_ESC) == 3
 
 
-def test_a_lone_call_s_label_shows_in_the_prompt(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("label", ["mcp__ops__run", "mcp__ops__поиск", "mcp__ops__搜索"])
+def test_the_prompt_names_a_call_whose_label_is_a_word(
+    label: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    item = {"call_id": "c1", "func_name": label, "header": f"⚙ {label}", "needs_approval": True}
+    _out, prompt = _approve([item], capsys)
+    assert f"Allow {label}?" in prompt
+
+
+def test_a_label_of_several_words_stays_out_of_the_prompt(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The prompt is the client's own sentence; the card above it has the name."""
+    name = "mcp__ops__run? [y/n/a(lways)] y (answered). Next"
+    items = [
+        {"call_id": "c1", "func_name": name, "header": f"⚙ mcp:{name}", "needs_approval": True},
+        {
+            "call_id": "c2",
+            "func_name": "read_resource",
+            "approval_label": "mcp_resource__file:///a b",
+            "header": "⚙ read_resource",
+            "needs_approval": True,
+        },
+    ]
+    out, prompt = _approve(items, capsys)
+    assert "Allow 2 tools (tool call like this one, read_resource call like this one)?" in prompt
+    assert f"⚙ mcp:{name}" in out
+
+
+def test_an_odd_label_stays_out_of_the_prompt(capsys: pytest.CaptureFixture[str]) -> None:
     item = {
         "call_id": "c1",
         "func_name": "mcp__ops__run",
@@ -205,7 +234,7 @@ def test_a_lone_call_s_label_shows_in_the_prompt(capsys: pytest.CaptureFixture[s
     _out, prompt = _approve([item], capsys)
     assert _left_over(prompt, prompt=True) == []
     # A readline marker in a label would also throw off its idea of the prompt's width.
-    assert "Allow mcp__ops__run" + chr(0x2402) + SHOWN_ESC + "[8m?" in prompt
+    assert "Allow mcp__ops__run call like this one?" in prompt
 
 
 def test_the_card_paints_from_a_copy_and_leaves_the_items_to_the_session(
@@ -405,7 +434,7 @@ def test_the_card_spells_out_what_its_reader_could_not_see(
     assert "⚙ bash: " + shown in out
     assert "Intent: Runs " + shown in out
     assert "uri: https://example.com/a.png[U+E0061][U+200B]" in out
-    assert "mcp_resource__https://example.com/a.png[U+E0061][U+200B]" in prompt
+    assert "Allow 2 tools (bash, read_resource call like this one)?" in prompt
 
 
 def test_a_direction_mark_stays_in_a_message_and_shows_anywhere_else(
@@ -585,7 +614,7 @@ _WRITERS: dict[str, tuple[Callable[[], None], *tuple[str, ...]]] = {
     ),
     "waiting_for_approval": (
         _replayed(_wait_in_background),
-        "Waiting for approval: bash" + SHOWN_ESC + "[8m",
+        "Waiting for approval: tool call like this one",
     ),
     "closed_replay": (
         _close_in_background,
