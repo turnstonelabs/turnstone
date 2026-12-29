@@ -526,6 +526,11 @@ def close_stale_orphans_on_connection(
         sa.update(workstreams)
         .where(workstreams.c.ws_id.in_(stale))
         .values(state="closed", **fence_out_values())
-        .returning(workstreams.c.ws_id)
+        .returning(workstreams.c.ws_id, workstreams.c.parent_call_id)
     )
-    return [row[0] for row in conn.execute(stmt)]
+    closed = conn.execute(stmt).fetchall()
+    # A sub-agent's watches end with its run, and a crash cut that short. Nobody opens it again.
+    cut_short = [row.ws_id for row in closed if row.parent_call_id is not None]
+    if cut_short:
+        conn.execute(sa.delete(watches).where(watches.c.ws_id.in_(cut_short)))
+    return [row.ws_id for row in closed]

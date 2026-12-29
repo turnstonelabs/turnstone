@@ -1870,7 +1870,7 @@ masked as `404`; a workstream record that can't be read answers `503`.
 
 ### `POST /v1/api/workstreams/{ws_id}/delete`
 
-Permanently delete a saved workstream and all its messages from storage.
+Permanently delete a saved workstream and all its messages from storage, and end its watches.
 
 Requires `write` scope and project access. Deleting a coordinator also requires `admin.coordinator`,
 including through the node endpoint or a console routing proxy. Authorization and deletion use the

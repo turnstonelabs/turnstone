@@ -50,6 +50,7 @@ from turnstone.core.storage._schema import (
     structured_memories,
     user_roles,
     users,
+    watches,
     workstream_attachments,
     workstream_config,
     workstream_overrides,
@@ -934,6 +935,23 @@ def assert_attachment_blobs_match(
             )
 
 
+def _attachments_in_id_order(attachment_ids: list[str]) -> sa.ColumnElement[bool]:
+    """Match these blobs in an UPDATE that locks their rows in id order.
+
+    A plain UPDATE of several rows locks them as its plan finds them, so on PostgreSQL two
+    transactions that share two blobs could each hold the one that the other waits for. For the
+    same reason a transaction counts all its blobs in one go, and waits for no other row after
+    that. SQLite has one writer at a time and ignores the lock.
+    """
+    in_id_order = (
+        sa.select(workstream_attachments.c.attachment_id)
+        .where(workstream_attachments.c.attachment_id.in_(attachment_ids))
+        .order_by(workstream_attachments.c.attachment_id)
+        .with_for_update()
+    )
+    return workstream_attachments.c.attachment_id.in_(in_id_order)
+
+
 def retain_attachment_refs(conn: Any, attachment_ids: list[str]) -> None:
     """Increment existing blobs for a newly inserted batch of references.
 
@@ -958,7 +976,7 @@ def retain_attachment_refs(conn: Any, attachment_ids: list[str]) -> None:
     retained = set(
         conn.execute(
             sa.update(workstream_attachments)
-            .where(workstream_attachments.c.attachment_id.in_(ids))
+            .where(_attachments_in_id_order(ids))
             .values(refcount=workstream_attachments.c.refcount + increment)
             .returning(workstream_attachments.c.attachment_id)
         ).scalars()
@@ -992,7 +1010,7 @@ def release_attachment_refs(conn: Any, attachment_ids: list[str]) -> None:
     )
     conn.execute(
         sa.update(workstream_attachments)
-        .where(workstream_attachments.c.attachment_id.in_(ids))
+        .where(_attachments_in_id_order(ids))
         .values(refcount=workstream_attachments.c.refcount - decrement)
     )
     conn.execute(
@@ -1173,7 +1191,8 @@ def save_attachment_commit_transaction(
                         "refcount": 0,
                         "origin": origin,
                     }
-                    for attachment in blobs.values()
+                    # In id order: another save of the same new blob waits here.
+                    for _attachment_id, attachment in sorted(blobs.items())
                 ]
             )
             .on_conflict_do_nothing(index_elements=["attachment_id"])
@@ -2550,23 +2569,13 @@ def _compaction_watermark(row: Any) -> int | None:
     return parse_checkpoint_watermark(row[10] if len(row) > 10 else None)
 
 
-def delete_sub_agents_on_connection(
-    conn: Any,
-    ws_id: str,
-    *,
-    call_ids: Collection[str] | None = None,
-    since: str = "",
-    pre_delete: Callable[[Any, sa.ColumnElement[bool]], None] | None = None,
+def lock_sub_agents_on_connection(
+    conn: Any, ws_id: str, *, call_ids: Collection[str] | None = None, since: str = ""
 ) -> list[str]:
-    """Delete the sub-agents of *ws_id* with every level below them and all they own.
+    """Lock the sub-agents of *ws_id* with every level below them, and return their ids.
 
     With *call_ids*, only the sub-agents that one of these calls started at *since* or later (a
-    stored ``created``), and what is below them. Their own leases don't matter: a holder's next
-    write finds its row gone and is refused. *pre_delete* gets the messages that go next, as
-    :func:`delete_messages_after_core` passes them.
-
-    Returns the attachment references that the deleted messages held, for the caller to release
-    together with its own.
+    stored ``created``), and what is below them.
 
     The caller has locked the row of *ws_id*. Each level is locked before the one below it is
     read: a create locks its parent's row first (:func:`admit_sub_agent_on_connection`), so
@@ -2585,9 +2594,9 @@ def delete_sub_agents_on_connection(
         for row in conn.execute(direct).fetchall()
         if call_ids is None or row.parent_call_id in call_ids
     ]
-    doomed: list[str] = []
+    below: list[str] = []
     while level:
-        doomed += level
+        below += level
         level = [
             row.ws_id
             for start in range(0, len(level), _PURGE_CHUNK)
@@ -2597,9 +2606,30 @@ def delete_sub_agents_on_connection(
                 )
             ).fetchall()
         ]
+    return below
+
+
+def delete_workstreams_on_connection(
+    conn: Any,
+    ws_ids: list[str],
+    *,
+    pre_delete: Callable[[Any, sa.ColumnElement[bool]], None] | None = None,
+) -> tuple[set[str], list[str]]:
+    """Delete *ws_ids* and all they own but the blobs. The caller has locked their rows.
+
+    A lease on one of them doesn't matter here: its holder's next write finds the row gone and is
+    refused. *pre_delete* gets the messages that go next, as :func:`delete_messages_after_core`
+    passes them.
+
+    Returns the ids that had a row, and the attachment references that the messages held. The
+    caller releases those all at once, as the last locks of its transaction. A save holds the row
+    of its workstream when it wants the blobs. This writes the rows of a coordinator's children,
+    so with the blobs in hand it could wait for such a save, and the save for it.
+    """
+    deleted: set[str] = set()
     ref_ids: list[str] = []
-    for start in range(0, len(doomed), _PURGE_CHUNK):
-        chunk = doomed[start : start + _PURGE_CHUNK]
+    for start in range(0, len(ws_ids), _PURGE_CHUNK):
+        chunk = ws_ids[start : start + _PURGE_CHUNK]
         messages = conversations.c.ws_id.in_(chunk)
         if pre_delete is not None:
             pre_delete(conn, messages)
@@ -2613,14 +2643,23 @@ def delete_sub_agents_on_connection(
                 structured_memories.c.scope_id.in_(chunk),
             )
         )
-        for table in (
-            memory_index_snapshots,
-            workstream_config,
-            workstream_overrides,
-            workstreams,
-        ):
+        for table in (memory_index_snapshots, workstream_config, workstream_overrides, watches):
             conn.execute(sa.delete(table).where(table.c.ws_id.in_(chunk)))
-    return ref_ids
+        # A coordinator's children stay. Without this they would keep a parent that is gone, and
+        # ``list_workstreams(parent_ws_id=<deleted>)`` would still return them. Cheaper than a
+        # foreign key with ON DELETE SET NULL, and SQLite's table needn't be rewritten for it.
+        conn.execute(
+            sa.update(workstreams)
+            .where(workstreams.c.parent_ws_id.in_(chunk), workstreams.c.parent_call_id.is_(None))
+            .values(parent_ws_id=None)
+        )
+        gone = conn.execute(
+            sa.delete(workstreams)
+            .where(workstreams.c.ws_id.in_(chunk))
+            .returning(workstreams.c.ws_id)
+        )
+        deleted.update(row[0] for row in gone.fetchall())
+    return deleted, ref_ids
 
 
 # A workstream registered moments ago is a user mid-first-turn, not debris —
@@ -2874,9 +2913,8 @@ def delete_messages_after_core(
         call_ids.update(call.id for call in _tool_calls_from_json(tool_calls))
     if call_ids:
         first_removed = min(timestamp for _refs, _tool_calls, timestamp in deleted)
-        doomed_ids += delete_sub_agents_on_connection(
-            conn, ws_id, call_ids=call_ids, since=first_removed, pre_delete=pre_delete
-        )
+        below = lock_sub_agents_on_connection(conn, ws_id, call_ids=call_ids, since=first_removed)
+        doomed_ids += delete_workstreams_on_connection(conn, below, pre_delete=pre_delete)[1]
     release_attachment_refs(conn, doomed_ids)
     if deleted:
         stamp_conversation_change(conn, ws_id)

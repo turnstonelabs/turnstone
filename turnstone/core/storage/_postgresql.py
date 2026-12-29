@@ -186,10 +186,11 @@ from turnstone.core.storage._utils import (
     admit_sub_agent_on_connection,
     build_memory_scope_or_clause,
     clone_workstream_transaction,
-    delete_sub_agents_on_connection,
+    delete_workstreams_on_connection,
     find_orphan_conversations,
     get_watch_snapshot_on_connection,
     listed_project_predicate,
+    lock_sub_agents_on_connection,
     memory_index_health_inputs_on_connection,
     parse_checkpoint_watermark,
     prepare_attachment_commit,
@@ -658,9 +659,9 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             )
         with self._conn() as conn:
             self._admit_bulk_import_parents(conn, ws_ids)
-            retain_attachment_refs(conn, attachment_ids)
             conn.execute(sa.insert(conversations), insert_rows)
             stamp_conversation_change(conn, ws_ids, now=now)
+            retain_attachment_refs(conn, attachment_ids)
             conn.commit()
 
     def _admit_bulk_import_parents(
@@ -1591,6 +1592,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             conditions.append(~workstreams.c.ws_id.in_(exclude_ws_ids))
 
         deleted: list[str] = []
+        ref_ids: list[str] = []
         tokenless_deleted = 0
         with self._conn() as conn:
             # Lock only the durable row at candidate admission. Publication
@@ -1632,10 +1634,15 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 ).fetchone()
                 if exact_incarnation is None:
                     continue
-                if self._delete_workstream_on_connection(conn, ws_id):
+                gone, refs = delete_workstreams_on_connection(
+                    conn, [ws_id, *lock_sub_agents_on_connection(conn, ws_id)]
+                )
+                ref_ids += refs
+                if ws_id in gone:
                     deleted.append(ws_id)
                     if not token:
                         tokenless_deleted += 1
+            release_attachment_refs(conn, ref_ids)
             conn.commit()
         if tokenless_deleted:
             log.warning(
@@ -1653,46 +1660,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
 
     def _delete_workstream_on_connection(self, conn: Any, ws_id: str) -> bool:
         """Delete one row, its dependents and its sub-agents inside the caller's transaction."""
-        ref_ids = delete_sub_agents_on_connection(conn, ws_id)
-        # Refcount GC over every referenced blob (content-addressed ids are
-        # global, so a deduped blob may be shared with another workstream —
-        # decrement, don't blanket-delete by ws_id).  Blobs that hit 0 are
-        # pruned; any still referenced elsewhere survive.
-        referenced = conn.execute(
-            sa.select(conversations.c.attachments).where(
-                sa.and_(
-                    conversations.c.ws_id == ws_id,
-                    conversations.c.attachments.is_not(None),
-                )
-            )
-        ).fetchall()
-        for (refs,) in referenced:
-            ref_ids.extend(_parse_attachment_refs(refs))
+        deleted, ref_ids = delete_workstreams_on_connection(
+            conn, [ws_id, *lock_sub_agents_on_connection(conn, ws_id)]
+        )
         release_attachment_refs(conn, ref_ids)
-        conn.execute(sa.delete(conversations).where(conversations.c.ws_id == ws_id))
-        conn.execute(
-            sa.delete(memory_index_snapshots).where(memory_index_snapshots.c.ws_id == ws_id)
-        )
-        conn.execute(
-            sa.delete(structured_memories).where(
-                structured_memories.c.scope == "workstream",
-                structured_memories.c.scope_id == ws_id,
-            )
-        )
-        conn.execute(sa.delete(workstream_config).where(workstream_config.c.ws_id == ws_id))
-        conn.execute(sa.delete(workstream_overrides).where(workstream_overrides.c.ws_id == ws_id))
-        # Null-out parent_ws_id on children — see sqlite sibling for rationale.
-        conn.execute(
-            sa.update(workstreams)
-            .where(workstreams.c.parent_ws_id == ws_id)
-            .values(parent_ws_id=None)
-        )
-        deleted = conn.execute(
-            sa.delete(workstreams)
-            .where(workstreams.c.ws_id == ws_id)
-            .returning(workstreams.c.ws_id)
-        ).fetchone()
-        return deleted is not None
+        return ws_id in deleted
 
     def delete_workstream(self, ws_id: str, *, lease: LeaseFence | None = None) -> bool:
         with self._conn() as conn:

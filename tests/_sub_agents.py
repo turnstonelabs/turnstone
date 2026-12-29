@@ -14,9 +14,8 @@ import sqlalchemy as sa
 from turnstone.core.storage._schema import (
     conversations,
     memory_index_snapshots,
+    metadata,
     structured_memories,
-    workstream_config,
-    workstream_overrides,
     workstreams,
 )
 
@@ -29,6 +28,15 @@ if TYPE_CHECKING:
 #: How many seconds a test may wait for what has to happen. A busy disk makes a save fifty times
 #: slower, so no test judges by the clock: one that says "nobody waits for this" lets it hang.
 PATIENCE = 60.0
+
+#: Records that name a workstream and stay when it is deleted, and a chat channel's own route.
+_KEPT = {
+    "channel_routes",
+    "intent_verdicts",
+    "output_assessments",
+    "scheduled_task_runs",
+    "usage_events",
+}
 
 
 def hang(until: threading.Event) -> None:
@@ -96,6 +104,9 @@ def fill(
         ws_id,
         "x",
     )
+    backend.create_watch(
+        f"watch-{ws_id}", ws_id, "node-a", "w", "true", 60.0, None, 100, "model", "2026-01-01"
+    )
     with backend._engine.begin() as conn:
         conn.execute(
             sa.insert(memory_index_snapshots).values(
@@ -114,14 +125,10 @@ def rows_left(backend: Any, *ws_ids: str) -> dict[str, int]:
     """How many rows each table still holds for *ws_ids*; tables with none are left out."""
     counts = {}
     with backend._engine.connect() as conn:
-        for table, column in (
-            (workstreams, workstreams.c.ws_id),
-            (conversations, conversations.c.ws_id),
-            (memory_index_snapshots, memory_index_snapshots.c.ws_id),
-            (structured_memories, structured_memories.c.scope_id),
-            (workstream_config, workstream_config.c.ws_id),
-            (workstream_overrides, workstream_overrides.c.ws_id),
-        ):
+        for table in metadata.sorted_tables:
+            column = table.c.scope_id if table is structured_memories else table.c.get("ws_id")
+            if column is None or table.name in _KEPT:
+                continue
             n = conn.execute(
                 sa.select(sa.func.count()).select_from(table).where(column.in_(ws_ids))
             ).scalar_one()
