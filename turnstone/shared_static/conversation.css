@@ -1048,6 +1048,58 @@
   color: color-mix(in srgb, var(--ok) 70%, var(--ink-3));
   border-color: color-mix(in srgb, var(--ok) 40%, var(--hair));
 }
+/* Redaction hides part of a call the question is about: a warning above the
+   buttons, and orange on those that approve, here and in the coordinator's
+   children tree.  Only a verdict against the call still glows. */
+.conv-hidden-warning {
+  flex-basis: 100%;
+  padding: 5px 10px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  border: 1.5px solid var(--warn-fill);
+  border-left-width: 4px;
+  border-radius: var(--r-md);
+}
+/* It stands in for the command's own note in a question about one call.  With
+   several, the note says which of them has the hidden part. */
+.conv-batch--solo:has(> .conv-actions > .conv-hidden-warning)
+  > .conv-row
+  > .conv-redaction-note,
+.approval-block:has(> .conv-hidden-warning):not(:has(.approval-sub-item))
+  > .conv-redaction-note {
+  display: none;
+}
+.conv-hidden-warning::before {
+  content: "⚠ ";
+}
+.conv-hidden-warning ~ .conv-btn--approve,
+.ch-row .conv-hidden-warning + .approval-actions .act.primary {
+  color: #101316;
+  background: var(--warn-fill);
+  border-color: var(--warn-fill);
+}
+.conv-hidden-warning ~ .conv-btn--always {
+  color: var(--ink);
+  background: transparent;
+  border-color: var(--warn-fill);
+}
+.conv-hidden-warning ~ .conv-btn--always:hover {
+  background: color-mix(in srgb, var(--warn-fill) 15%, var(--panel));
+}
+.conv-hidden-warning ~ .conv-btn--approve:hover,
+.ch-row .conv-hidden-warning + .approval-actions .act.primary:hover {
+  background: color-mix(in srgb, var(--warn-fill) 85%, white);
+  color: #101316;
+}
+.conv-hidden-warning ~ .conv-btn--approve .conv-kbd {
+  color: inherit;
+  border-color: currentColor;
+}
+.conv-actions:not(.conv-verdict-glow--deny) .conv-hidden-warning ~ .conv-btn {
+  box-shadow: none;
+}
 /* Optional feedback input (interactive affordance — the operator can attach
    a note to an approve/deny; the coordinator gate doesn't collect one). */
 .conv-feedback {

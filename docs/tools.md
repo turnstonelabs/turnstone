@@ -122,6 +122,10 @@ Remote clients resolve the exact round by `cycle_id` (or a member `call_id`).
 - A character that a reader couldn't see, because it turns the reading order or is
   drawn as nothing, shows as its code point, such as `[U+2067]`, except where the
   script uses it: Persian, Hindi and emoji, for example, keep their joiners.
+- The web UI, Discord and Slack show a call with its credentials redacted, and a
+  redaction can hide more than a secret. When it hides part of a call that a question
+  is about, the question warns that Approve runs the unredacted call. In the web UI
+  the buttons that approve are then orange, and don't glow as recommended.
 - Items where `needs_approval` is `False` (auto-approved tools) are shown
   but do not block execution.
 - Items where `needs_approval` is `True` require the user to accept or deny.

@@ -153,6 +153,12 @@ retired. See [the release process](docs/releasing.md).
   web UI's full call goes by is redacted whatever it looks like: among the values
   given to an MCP tool, in `--password=...` and in a quoted header of a command.
   Audit details, stored error messages and log previews hide such values as well.
+- **The web UI warns when part of a question is hidden.** It shows a call with its
+  credentials redacted, and a redaction can hide more than the secret, such as a
+  command right behind a key. A question about such a call now warns that Approve
+  runs the unredacted call, for every tool. Its Approve and Approve all are
+  orange, and don't glow when the judge recommends them. The coordinator's list of
+  its workstreams warns in the same way.
 
 ## [2026-12-26]
 
