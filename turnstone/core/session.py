@@ -2972,6 +2972,22 @@ def _notify_delivery_statuses(results: Any) -> list[str]:
     return sorted(statuses)
 
 
+def _card_line(text: str) -> str:
+    """*text* as one line of a question's preview.
+
+    What follows a line break in it stands further in, so a value that a model or a server chose
+    starts no line of the card's own.
+    """
+    return "    " + text.replace("\n", "\n        ")
+
+
+def _shortened(text: str) -> str:
+    """The start of *text*, for a header, which says how much it leaves out."""
+    from turnstone.core.judge import honest_truncate
+
+    return honest_truncate(text, 80)
+
+
 def _screen_tool_url(url: str, allow_private_network: bool) -> tuple[str | None, bool, bool]:
     """SSRF-screen a tool's target URL before approval, without a DNS lookup.
 
@@ -20241,6 +20257,8 @@ class ChatSession:
             item = self._prepare_tool_item(tc, offer=offer)
         else:
             item = self._unoffered_tool_item(call_id, func_name, offer)
+        # One line: a break in a path or a name would start a line that reads as another call.
+        item["header"] = (item.get("header") or "").replace("\n", "\u240a")
         item["_principal_id"] = self._tool_prepare_principal_id()
         return item
 
@@ -20517,7 +20535,7 @@ class ChatSession:
                     "call_id": call_id,
                     "func_name": func_name,
                     "header": f"\u2717 {func_name}: {exc}",
-                    "preview": f"    {preview}",
+                    "preview": _card_line(preview),
                     "needs_approval": False,
                     "error": (
                         f"JSON parse error for tool '{func_name}': {exc}\n"
@@ -20781,7 +20799,7 @@ class ChatSession:
                 "error": "Error: missing query",
             }
         path = os.path.expanduser(args.get("path", "") or ".")
-        preview = f"    /{pattern}/ in {path}"
+        preview = _card_line(f"/{pattern}/ in {path}")
         return {
             "call_id": call_id,
             "func_name": "search",
@@ -20875,7 +20893,7 @@ class ChatSession:
         # Build preview
         preview_parts = []
         if is_symlink:
-            preview_parts.append(f"    Warning: symlink — actual target: {resolved}")
+            preview_parts.append(_card_line(f"Warning: symlink — actual target: {resolved}"))
         if is_overwrite:
             preview_parts.append("    Warning: overwriting existing file not previously read")
         if is_append:
@@ -21029,6 +21047,7 @@ class ChatSession:
             }
 
         # Pre-read to validate all edits and build diff preview
+        places: dict[int, str] = {}
         try:
             with open(resolved) as f:
                 content = f.read()
@@ -21063,6 +21082,9 @@ class ChatSession:
                             f"at lines {line_list} — use near_line or replace_all"
                         ),
                     }
+                if len(occurrences) > 1 and nl is not None:
+                    line = content.count("\n", 0, pick_nearest(content, old, nl)) + 1
+                    places[i] = f"    (at line {line}, the nearest to line {nl})"
         except FileNotFoundError:
             return {
                 "call_id": call_id,
@@ -21085,18 +21107,26 @@ class ChatSession:
         # Build diff preview
         preview_parts = []
         if is_symlink:
-            preview_parts.append(f"    Warning: symlink — actual target: {resolved}")
+            preview_parts.append(_card_line(f"Warning: symlink — actual target: {resolved}"))
         if replace_all:
             occ = content.count(edits[0]["old_string"])
             preview_parts.append(f"    (replace_all: {occ} occurrences)")
         for i, edit in enumerate(edits):
             if len(edits) > 1:
                 preview_parts.append(f"    --- edit {i + 1}/{len(edits)} ---")
-            for line in edit["old_string"].splitlines():
+            if i in places:
+                preview_parts.append(places[i])
+            # Not splitlines(), which also breaks a line at a character that a program reads on after.
+            for line in edit["old_string"].removesuffix("\n").split("\n"):
                 preview_parts.append(f"    - {line}")
             if edit["new_string"]:
-                for line in edit["new_string"].splitlines():
+                for line in edit["new_string"].removesuffix("\n").split("\n"):
                     preview_parts.append(f"    + {line}")
+                # The lines above look alike when only the last line break differs.
+                ends = edit["new_string"].endswith("\n")
+                if ends != edit["old_string"].endswith("\n"):
+                    verb = "adds" if ends else "removes"
+                    preview_parts.append(f"    ({verb} a line break at the end)")
             else:
                 n = len(edit["old_string"])
                 preview_parts.append(f"    (deletion — {n} chars removed)")
@@ -21247,7 +21277,7 @@ class ChatSession:
                 "call_id": call_id,
                 "func_name": "web_fetch",
                 "header": "\u2717 web_fetch: invalid url",
-                "preview": f"    {url}",
+                "preview": _card_line(url),
                 "needs_approval": False,
                 "error": f"Error: URL must start with http:// or https:// (got {url!r})",
             }
@@ -21263,20 +21293,19 @@ class ChatSession:
                 "header": "\u2717 web_fetch: blocked (private network)"
                 if private_block
                 else "\u2717 web_fetch: blocked",
-                "preview": f"    {url}",
+                "preview": _card_line(url),
                 "needs_approval": False,
                 "error": screen_err,
             }
         unavailable = self._unusable_web_fetch_model_error(call_id)
         if unavailable is not None:
             return unavailable
-        q_preview = question[:200] + ("..." if len(question) > 200 else "")
-        preview = f"    {url}\n    Q: {q_preview}"
+        preview = f"    {url}\n{_card_line(f'Q: {question}')}"
         private_tag = " (private network)" if private_origin else ""
         return {
             "call_id": call_id,
             "func_name": "web_fetch",
-            "header": f"\u2699 web_fetch: {url[:80]}{private_tag}",
+            "header": f"\u2699 web_fetch: {_shortened(url)}{private_tag}",
             "preview": preview,
             "needs_approval": True,
             "approval_label": "web_fetch",
@@ -21322,7 +21351,7 @@ class ChatSession:
         item: dict[str, Any] = {
             "call_id": call_id,
             "func_name": "open_preview",
-            "header": f"⚙ open_preview: {target[:80]}",
+            "header": f"⚙ open_preview: {_shortened(target)}",
             "preview": "",
             "execute": self._exec_open_preview,
             "kind": kind,
@@ -21340,12 +21369,12 @@ class ChatSession:
                     "header": "✗ open_preview: blocked (private network)"
                     if private_block
                     else "✗ open_preview: blocked",
-                    "preview": f"    {target}",
+                    "preview": _card_line(target),
                     "needs_approval": False,
                     "error": screen_err,
                 }
             if private_origin:
-                item["header"] = f"⚙ open_preview: {target[:80]} (private network)"
+                item["header"] += " (private network)"
             item.update(
                 {
                     "preview": f"    {target}",
@@ -21417,13 +21446,11 @@ class ChatSession:
         category = args.get("category", "general") or "general"
         if category not in ("general", "news", "it", "science"):
             category = "general"
-        q_preview = query[:200] + ("..." if len(query) > 200 else "")
-        preview = f"    {q_preview}"
         return {
             "call_id": call_id,
             "func_name": "web_search",
-            "header": f"\u2699 web_search: {query[:80]}",
-            "preview": preview,
+            "header": f"\u2699 web_search: {_shortened(query)}",
+            "preview": _card_line(query),
             "needs_approval": True,
             "approval_label": "web_search",
             "execute": self._exec_web_search,
@@ -21457,7 +21484,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "tool_search",
             "header": f"\u2699 tool_search: {query[:80]}",
-            "preview": f"    {query}",
+            "preview": _card_line(query),
             "needs_approval": False,
             "execute": self._exec_tool_search,
             "query": query,
@@ -21736,7 +21763,6 @@ class ChatSession:
             persona_tools = snap.tools
             persona_mcp = snap.mcp
             persona_memory = snap.memory
-        preview_text = prompt[:300] + ("..." if len(prompt) > 300 else "")
         header = "\u2699 task_agent (autonomous agent"
         if skill_data:
             # Principal-load-only skills were denied above, so a skill that
@@ -21749,7 +21775,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "task_agent",
             "header": header,
-            "preview": f"    {preview_text}",
+            "preview": textwrap.indent(prompt, "    "),
             "needs_approval": True,
             "approval_label": "task_agent",
             "execute": self._exec_task,
@@ -22683,9 +22709,7 @@ class ChatSession:
             if skill_err:
                 return self._coord_tool_error(call_id, "spawn_workstream", skill_err)
         if initial_message:
-            first_line = initial_message.splitlines()[0]
-            preview_line = first_line[:120] + ("..." if len(first_line) > 120 else "")
-            header_bits = [f"\u2699 spawn_workstream: {preview_line}"]
+            header_bits = [f"\u2699 spawn_workstream: {_shortened(initial_message)}"]
             preview_body = textwrap.indent(initial_message, "    ")
         else:
             header_bits = ["\u2699 spawn idle workstream"]
@@ -22985,8 +23009,6 @@ class ChatSession:
             if spec.get("_error"):
                 preview_rows.append(f"  {idx}. [invalid — {spec['_error']}]")
             elif initial_message:
-                first_line = initial_message.splitlines()[0]
-                preview_line = first_line[:80] + ("..." if len(first_line) > 80 else "")
                 tag_bits = []
                 if skill:
                     tag_bits.append(f"skill={skill}")
@@ -22995,7 +23017,8 @@ class ChatSession:
                 if target_node:
                     tag_bits.append(f"node={target_node}")
                 tags = (" [" + ", ".join(tag_bits) + "]") if tag_bits else ""
-                preview_rows.append(f"  {idx}. {preview_line}{tags}")
+                first = _shortened(initial_message).replace("\n", "\n        ")
+                preview_rows.append(f"  {idx}. {first}{tags}")
             else:
                 preview_rows.append(f"  {idx}. (idle)")
 
@@ -23281,9 +23304,7 @@ class ChatSession:
             return self._coord_tool_error(call_id, "send_to_workstream", "ws_id is required")
         if not message.strip():
             return self._coord_tool_error(call_id, "send_to_workstream", "message is required")
-        first_line = message.splitlines()[0]
-        preview_line = first_line[:120] + ("..." if len(first_line) > 120 else "")
-        header = f"\u2699 send_to_workstream {ws_id}: {preview_line}"
+        header = f"\u2699 send_to_workstream {ws_id}: {_shortened(message.strip())}"
         preview_body = textwrap.indent(message, "    ")
         # Trust only relaxes own-subtree sends; foreign ws_ids always
         # prompt for approval even under trust.
@@ -23351,7 +23372,7 @@ class ChatSession:
         reason = (args.get("reason") or "").strip()
         header = f"\u2699 close_workstream: {ws_id}"
         if reason:
-            header += f" ({reason[:80]})"
+            header += f" ({_shortened(reason)})"
         return {
             "call_id": call_id,
             "func_name": "close_workstream",
@@ -23403,7 +23424,7 @@ class ChatSession:
         reason = self._coord_str_arg(args, "reason").strip()
         header = "\u2699 close_all_children"
         if reason:
-            header += f": {reason[:80]}"
+            header += f": {_shortened(reason)}"
         return {
             "call_id": call_id,
             "func_name": "close_all_children",
@@ -24274,7 +24295,7 @@ class ChatSession:
         approval_args_digest = (
             hashlib.sha256(arguments.encode("utf-8")).hexdigest()[:8] if arguments else "no-args"
         )
-        preview = f"arguments: {arguments}" if arguments else "(no arguments)"
+        preview = _card_line(f"arguments: {arguments}" if arguments else "(no arguments)")
         return {
             "call_id": call_id,
             "func_name": "skills",
@@ -24379,10 +24400,10 @@ class ChatSession:
             return self._coord_tool_error(call_id, "skills", f"create: {err_msg}")
         projected_risk = self._scan_proposed_skill(content, session_fields.get("allowed_tools"))
         preview_lines = [
-            f"    name: {name}",
+            _card_line(f"name: {name}"),
             f"    kind: {kind}",
-            f"    category: {category}",
-            f"    description: {description[:120]}",
+            _card_line(f"category: {category}"),
+            _card_line(f"description: {description}"),
             f"    content length: {len(content)} chars",
             f"    projected risk: {projected_risk or 'unknown'}",
         ]
@@ -24641,7 +24662,7 @@ class ChatSession:
             projected_risk = self._scan_proposed_skill(final_content, final_at)
         else:
             projected_risk = current_risk
-        preview_lines = [f"    name: {name}"]
+        preview_lines = [_card_line(f"name: {name}")]
         for k, v in updates.items():
             if k == "content":
                 preview_lines.append(f"    content: <{len(v)} chars>")
@@ -24651,8 +24672,7 @@ class ChatSession:
                 # Whole: a cut list could hide a tool or a target.
                 preview_lines.append(f"    {k}: {v}")
             else:
-                vstr = str(v)
-                preview_lines.append(f"    {k}: {vstr[:120]}")
+                preview_lines.append(_card_line(f"{k}: {v}"))
         # If the *final* state grants tool approvals, say what it grants on the approval card.
         # Compute against the resolved final state — not just the existing row — so an update
         # that explicitly turns auto_approve OFF doesn't false-positive the warning, and an
@@ -24847,7 +24867,7 @@ class ChatSession:
             if normalized != "[]":
                 existing_notify = normalized
         preview_lines = [
-            f"    name: {name}",
+            _card_line(f"name: {name}"),
             f"    enabled: {bool(existing.get('enabled'))} -> {enable}",
         ]
         if existing_risk:
@@ -26015,12 +26035,7 @@ class ChatSession:
         parts = func_name.split("__", 2)
         display = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else func_name
 
-        preview_lines = []
-        for key, val in args.items():
-            val_str = str(val)
-            if len(val_str) > 200:
-                val_str = val_str[:200] + "..."
-            preview_lines.append(f"    {key}: {val_str}")
+        preview_lines = [_card_line(f"{key}: {val}") for key, val in args.items()]
         preview = "\n".join(preview_lines) if preview_lines else "    (no arguments)"
 
         return {
@@ -26143,7 +26158,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "read_resource",
             "header": "\u2699 read_resource",
-            "preview": f"    uri: {uri}",
+            "preview": _card_line(f"uri: {uri}"),
             "needs_approval": True,
             "approval_label": f"mcp_resource__{self._normalize_resource_uri(uri)}",
             "execute": self._exec_read_resource,
@@ -26231,7 +26246,7 @@ class ChatSession:
                 "error": "arguments must be a JSON object with string values",
             }
         arguments = {str(k): str(v) for k, v in raw_arguments.items()}
-        preview_parts = [f"    name: {name}"]
+        preview_parts = [_card_line(f"name: {name}")]
         if arguments:
             preview_parts.append(f"    arguments: {arguments}")
         return {
@@ -28991,6 +29006,7 @@ class ChatSession:
         target_desc = f"@{username}" if has_username else f"{channel_type}:{channel_id}"
 
         preview = message[:120] + ("..." if len(message) > 120 else "")
+        preview = preview.replace("\n", "\n    ")
         return {
             "call_id": call_id,
             "func_name": "notify",
@@ -29309,13 +29325,15 @@ class ChatSession:
         except (ValueError, TypeError):
             max_polls = 100
 
-        display_cmd = command.split("\n")[0]
-        condition_display = f", stop_on={stop_on}" if stop_on else ", on change"
+        condition = f"stop_on={stop_on}" if stop_on else "on change"
+        preview = _card_line(f"{command}, {condition}")
+        if "\n" in command:
+            preview = f"{textwrap.indent(command, '    ')}\n{_card_line(f'({condition})')}"
         return {
             "call_id": call_id,
             "func_name": "watch",
             "header": f'\u23f1 watch: "{name}" every {poll_every_str}',
-            "preview": f"    {display_cmd}{condition_display}",
+            "preview": preview,
             "needs_approval": True,
             "approval_label": "watch",
             "execute": self._exec_watch,

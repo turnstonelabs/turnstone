@@ -400,6 +400,28 @@ def test_the_card_shows_a_carriage_return_before_a_line_feed(
     assert "cd /tmp" + SHOWN_CR in out
 
 
+def test_what_a_refusal_quotes_starts_no_line_of_the_card(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    refused = {
+        "call_id": "c1",
+        "func_name": "task_agent",
+        "header": "✗ task_agent: unknown skill",
+        "preview": "",
+        "error": "Error: unknown skill 'x'" + LF + "  ⚙ bash: make test" + LF + "'.",
+        "needs_approval": False,
+    }
+    asks = {
+        "call_id": "c2",
+        "func_name": "bash",
+        "header": "⚙ bash: rm -rf build",
+        "preview": "",
+        "needs_approval": True,
+    }
+    out, _prompt = _approve([refused, asks], capsys)
+    assert "Error: unknown skill 'x'\n        ⚙ bash: make test\n      '." in out
+
+
 def test_the_card_spells_out_what_its_reader_could_not_see(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

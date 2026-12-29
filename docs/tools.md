@@ -112,7 +112,13 @@ parallel task agents may leave independent `ApprovalCycle` objects pending on
 one workstream; each round owns a `cycle_id`, event, result, and verdict set.
 Remote clients resolve the exact round by `cycle_id` (or a member `call_id`).
 
-- The UI displays each tool's header and preview to the user.
+- The UI displays each tool's header and preview to the user. When a call asks, its
+  command, file change, task or MCP values stand there whole, and a header that shortens
+  a text says how much it leaves out. A header is one line, and a line break within a
+  value starts no line of the card's own: what follows it stands further in. Settings,
+  such as a watch's `max_polls` or the `model` of a new workstream, and the content of a
+  skill that `skills` creates or updates (its length shows) are only in the web UI's
+  full call.
 - A character that a reader couldn't see, because it turns the reading order or is
   drawn as nothing, shows as its code point, such as `[U+2067]`, except where the
   script uses it: Persian, Hindi and emoji, for example, keep their joiners.
