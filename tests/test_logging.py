@@ -231,6 +231,14 @@ class TestContextInjection:
         root = logging.getLogger()
         root.handlers.clear()
         root.setLevel(logging.WARNING)
+        self._clear_context()
+
+    def teardown_method(self):
+        # A context left set here would replace the fields of later tests' records.
+        self._clear_context()
+
+    @staticmethod
+    def _clear_context():
         for var in (ctx_node_id, ctx_ws_id, ctx_user_id, ctx_request_id):
             var.set("")
 

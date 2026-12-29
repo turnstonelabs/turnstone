@@ -130,6 +130,7 @@ from turnstone.core.session_ui_base import (
     SessionUIBase,
     fire_judge_verdict_metric,
 )
+from turnstone.core.sub_agent_ui import SubAgentUI
 from turnstone.core.tools import TOOLS  # noqa: F401 — available for introspection
 from turnstone.core.trajectory import final_assistant_text
 from turnstone.core.web_helpers import RevalidatingStaticFiles
@@ -562,6 +563,19 @@ class WebUI(SessionUIBase):
     # interactive and coord share the same bookkeeping.
 
 
+class SubAgentWebUI(SubAgentUI, WebUI):
+    """The web UI of a running sub-agent, linked to the workstream above it."""
+
+    def _publish_global_state_snapshot(
+        self,
+        state: str,
+        payload: dict[str, Any],
+        *,
+        include_content: bool,
+    ) -> None:
+        """Nothing on the node's stream: the workstream above shows that this one waits."""
+
+
 # ---------------------------------------------------------------------------
 # Pure ASGI middleware (NOT BaseHTTPMiddleware — that breaks SSE streaming)
 # ---------------------------------------------------------------------------
@@ -874,7 +888,7 @@ def _interactive_events_replay(
         yield from pending_cards
         with ui._ws_lock:
             cached_verdicts = list(ui._llm_verdicts.values())
-        for v in cached_verdicts:
+        for v in (*cached_verdicts, *ui.sub_agent_question_verdicts()):
             yield {"type": "intent_verdict", **v}
 
 
@@ -2376,7 +2390,9 @@ def _capture_cancel_forensics(session: Any, ui: Any, *, was_running: bool) -> di
     the dropped dict doesn't bloat the tool-result payload.
     """
     out: dict[str, Any] = {"was_running": was_running}
-    pending = getattr(ui, "_pending_approval", None)
+    # The oldest question it waits for, which can be a sub-agent's.
+    find_question = getattr(ui, "find_approval_cycle", None)
+    pending = find_question() if callable(find_question) else None
     if isinstance(pending, dict):
         tool_names: list[str] = []
         first_call_id = ""

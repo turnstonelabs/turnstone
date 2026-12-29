@@ -270,7 +270,7 @@ def test_session_code_asks_one_place_whether_web_search_is_available() -> None:
         ("core/session.py", "ChatSession._web_search_available")
     }
     assert scan.references["_web_search_available"] == {
-        ("core/session.py", "ChatSession._get_active_tools"),
+        ("core/session.py", "ChatSession._without_unusable_tools"),
         ("core/session.py", "ChatSession._build_system_prefix_plan"),
         ("core/session.py", "ChatSession._run_agent_loop"),
         ("eval/core.py", "HeadlessSession._run_headless_loop"),

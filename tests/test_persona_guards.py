@@ -1980,6 +1980,127 @@ class TestPersonaDiscovery:
         assert "Available for interactive: engineer (default), writer" in item["error"]
 
 
+def _mcp_catalog(*names: str) -> MagicMock:
+    client = MagicMock()
+    client.get_tools.return_value = [{"function": {"name": name}} for name in names]
+    client.resource_count_for_user.return_value = 0
+    client.prompt_count_for_user.return_value = 0
+    return client
+
+
+class TestHeldTools:
+    """What a session has itself: the card of a ``task_agent`` call names the tools beyond it."""
+
+    @pytest.mark.parametrize(
+        ("snapshot", "held", "lacking"),
+        [
+            (None, ["bash", "memory", "mcp__docs__read"], ["read_resource", "use_prompt"]),
+            (_snap(tools=frozenset({"bash"})), ["bash", "kill_shell"], ["read_file"]),
+            (_snap(tools=frozenset({"bash"})), [], ["mcp__docs__read"]),
+            # Its own tool search can load the rest of the catalog, but no builtin tool.
+            (_snap(tools=frozenset({"tool_search"})), ["mcp__docs__read"], ["bash"]),
+            (_snap(mcp=False), ["bash"], ["mcp__docs__read", "read_resource"]),
+            (_snap(memory=False), ["bash"], ["memory"]),
+        ],
+    )
+    def test_a_session_holds_what_it_is_offered_or_can_load(
+        self, tmp_db, mock_openai_client, snapshot, held, lacking
+    ) -> None:
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=snapshot,
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        names = session._held_tool_names()
+        assert names.issuperset(held)
+        assert names.isdisjoint([*lacking, "no_such_tool", ""])
+
+    def test_a_search_an_operator_revoked_loads_nothing(self, tmp_db, mock_openai_client) -> None:
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"tool_search"})),
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        session._revoked_tools = frozenset({"tool_search"})
+        assert "mcp__docs__read" not in session._held_tool_names()
+
+
+class TestTaskCardNamesAddedTools:
+    """The card of a ``task_agent`` call says what a named persona brings along."""
+
+    @staticmethod
+    def _card(session: ChatSession, **persona: Any) -> tuple[str, str]:
+        get_storage().create_persona(
+            {
+                "persona_id": "p-helper",
+                "name": "helper",
+                "base_prompt": "x",
+                "applies_to_kinds": ["interactive"],
+                **persona,
+            }
+        )
+        item = session._prepare_task("t1", {"prompt": "go", "persona": "helper"})
+        assert item["needs_approval"] is True, item
+        return item["header"], item["preview"]
+
+    def test_the_card_lists_what_the_conversation_lacks(self, tmp_db, mock_openai_client) -> None:
+        """In the header and in the preview: a channel or tree card shows only one of them."""
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"read_file", "task_agent"})),
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        header, preview = self._card(
+            session, tool_allowlist=["read_file", "bash", "write_file", "tool_search"]
+        )
+        # ``bash_output`` and ``kill_shell`` come with ``bash``, as every list of a set says.
+        added = "bash, write_file, mcp__docs__read"
+        assert header == f"\u2699 task_agent (autonomous agent, persona: helper, adds: {added})"
+        assert preview == f"    Adds tools this conversation doesn't have: {added}\n    go"
+
+    @pytest.mark.parametrize(
+        "persona",
+        [{}, {"tool_allowlist": ["read_file"]}, {"mcp_enabled": False, "memory_enabled": False}],
+    )
+    def test_a_persona_that_adds_nothing_leaves_the_card_as_it_was(
+        self, tmp_db, mock_openai_client, persona
+    ) -> None:
+        session = _session(mock_openai_client, mcp_client=_mcp_catalog("mcp__docs__read"))
+        assert self._card(session, **persona) == (
+            "\u2699 task_agent (autonomous agent, persona: helper)",
+            "    go",
+        )
+
+    @pytest.mark.parametrize(
+        ("persona", "added"),
+        [
+            ({}, "MCP tools"),
+            ({"tool_allowlist": ["bash", "mcp__docs__read"]}, "MCP tools"),
+            ({"tool_allowlist": ["read_resource"]}, "MCP tools"),
+            ({"tool_allowlist": ["bash"]}, ""),
+            ({"mcp_enabled": False}, ""),
+        ],
+    )
+    def test_mcp_tools_are_named_together_where_the_conversation_has_none(
+        self, tmp_db, mock_openai_client, persona, added
+    ) -> None:
+        """A session without MCP does not know the catalog."""
+        session = _session(mock_openai_client, persona_snapshot=_snap(mcp=False))
+        header, _preview = self._card(session, **persona)
+        assert header.endswith(f"adds: {added})" if added else "persona: helper)")
+
+    def test_a_long_list_is_cut_and_counted(self, tmp_db, mock_openai_client) -> None:
+        names = [f"mcp__docs__tool_{n:02d}" for n in range(40)]
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"task_agent"})),
+            mcp_client=_mcp_catalog(*names),
+        )
+        header, _preview = self._card(session, tool_allowlist=names)
+        assert header.count("mcp__docs__tool_") == 15
+        assert header.endswith("mcp__docs__tool_14, and 25 more)")
+
+
 class TestNudgeToolVisibility:
     """``_nudges_enabled`` generalises from "the memory tool" to
     ``NUDGE_REQUIRED_TOOL``, so the class split is pinned at the

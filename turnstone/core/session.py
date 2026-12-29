@@ -246,6 +246,7 @@ from turnstone.core.personas import (
     resolve_persona_for_kind,
     snapshot_from_config,
     snapshot_from_persona,
+    without_companion_tools,
 )
 from turnstone.core.preview import (
     PREVIEW_BLOB_KIND,
@@ -2573,6 +2574,10 @@ _TASKS_WRITE_ACTIONS: frozenset[str] = frozenset({"add", "update", "remove", "re
 # that is the judge-context budget (thousands of chars), which would make
 # the preview slice a no-op.
 _TASK_PREVIEW_FIELD_CHARS = 60
+
+# How many of the tools that a named persona brings the card of a ``task_agent`` call names, before
+# it only counts the rest: an MCP server can have hundreds.
+_ADDED_TOOLS_NAMED = 15
 
 # Matches resource paths referenced in skill content (scripts/foo.py, etc.)
 _RESOURCE_PATH_RE = re.compile(
@@ -10357,6 +10362,15 @@ class ChatSession:
                     ]
                 tools = tools + [tool_search.get_search_tool_definition()]
 
+        tools = self._without_unusable_tools(tools, caps)
+        # Last of all, once the list is final: text a description marks ``only_with_tool``
+        # is removed where a gate above took that tool out.
+        return drop_text_for_absent_tools(self._apply_persona_visibility(tools))
+
+    def _without_unusable_tools(
+        self, tools: list[dict[str, Any]], caps: ModelCapabilities
+    ) -> list[dict[str, Any]]:
+        """*tools* without the built-in ones that nothing connected here can serve."""
         # Gate web_search: only include when the provider or a backend can run it
         if not self._web_search_available(caps):
             tools = _without_tool(tools, "web_search")
@@ -10373,10 +10387,53 @@ class ChatSession:
             self._mcp_effective_user_id
         ):
             tools = _without_tool(tools, "use_prompt")
+        return tools
 
-        # Last of all, once the list is final: text a description marks ``only_with_tool``
-        # is removed where a gate above took that tool out.
-        return drop_text_for_absent_tools(self._apply_persona_visibility(tools))
+    def _held_tool_names(self) -> frozenset[str]:
+        """The tools this session has itself: those it is offered, and those its own tool search
+        can still load. A tool that an operator revoked is not among them."""
+        tools = list(self._get_active_tools() or [])
+        # Read once: an MCP catalog refresh on another thread can replace or drop the manager.
+        tool_search = self._tool_search
+        if tool_search and "tool_search" not in self._revoked_tools:
+            tools += tool_search.get_deferred_tools()
+        return frozenset(
+            name
+            for tool in tools
+            if (name := tool.get("function", {}).get("name")) and name not in self._revoked_tools
+        )
+
+    def _tools_added_by(self, snap: PersonaSnapshot) -> str:
+        """The tools that a sub-agent under *snap* has and this session has not, as a card lists
+        them; ``""`` when there are none.
+
+        A session without MCP doesn't know the catalog, so there they are named together. As
+        every list of a persona's tools does, this one leaves out those that come with another.
+        """
+        shown = snap.tools
+        searches = shown is None or "tool_search" in shown
+        held = self._held_tool_names()
+
+        def brings(name: str) -> bool:
+            if name in held or (name == "memory" and not snap.memory):
+                return False
+            if _is_mcp_surface_tool(name) and not snap.mcp:
+                return False
+            return shown is None or name in shown or (searches and name not in BUILTIN_TOOL_NAMES)
+
+        usable = self._without_unusable_tools(self._tools, self._get_capabilities())
+        names = [tool.get("function", {}).get("name", "") for tool in usable]
+        added = without_companion_tools([name for name in names if brings(name)])
+        if len(added) > _ADDED_TOOLS_NAMED:
+            rest = len(added) - _ADDED_TOOLS_NAMED
+            added = [*added[:_ADDED_TOOLS_NAMED], f"and {rest} more"]
+        if (
+            snap.mcp
+            and not self._persona_mcp
+            and (searches or any(map(_is_mcp_surface_tool, shown or ())))
+        ):
+            added.append("MCP tools")
+        return ", ".join(added)
 
     def _natively_loaded_tool_names(self) -> frozenset[str]:
         """Tools that a provider-native tool search in the replayed history loaded.
@@ -21718,6 +21775,7 @@ class ChatSession:
         persona_tools: frozenset[str] | None = None
         persona_mcp = True
         persona_memory = True
+        added_tools = ""
         if persona_arg:
             try:
                 row, perr = resolve_persona_for_kind(
@@ -21763,6 +21821,8 @@ class ChatSession:
             persona_tools = snap.tools
             persona_mcp = snap.mcp
             persona_memory = snap.memory
+            added_tools = self._tools_added_by(snap)
+        preview = textwrap.indent(prompt, "    ")
         header = "\u2699 task_agent (autonomous agent"
         if skill_data:
             # Principal-load-only skills were denied above, so a skill that
@@ -21770,12 +21830,16 @@ class ChatSession:
             header += f", skill: {skill_data['name']}"
         if persona_arg:
             header += f", persona: {persona_arg}"
+        if added_tools:
+            # In both: some cards show a call's header alone, others its preview alone.
+            header += f", adds: {added_tools}"
+            preview = f"    Adds tools this conversation doesn't have: {added_tools}\n{preview}"
         header += ")"
         return {
             "call_id": call_id,
             "func_name": "task_agent",
             "header": header,
-            "preview": textwrap.indent(prompt, "    "),
+            "preview": preview,
             "needs_approval": True,
             "approval_label": "task_agent",
             "execute": self._exec_task,

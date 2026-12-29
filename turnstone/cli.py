@@ -32,6 +32,7 @@ from turnstone.core.session_manager import (
     SessionManager,
 )
 from turnstone.core.session_ui_base import publish_gate_state
+from turnstone.core.sub_agent_ui import SubAgentLink
 from turnstone.core.workstream import (
     Workstream,
     WorkstreamKind,
@@ -839,6 +840,80 @@ class WorkstreamTerminalUI(TerminalUI):
             # Each on the stream it was written to in front, in order.
             self._write_terminal(text, stderr=stderr)
         self._write_terminal(f"  {DIM}--- end buffered output ---{RESET}\n\n")
+
+
+class SubAgentTerminalUI(SubAgentLink, WorkstreamTerminalUI):
+    """The terminal UI of a running sub-agent, which has no tab to bring forward.
+
+    It asks through the UI of the workstream above it, up to the conversation in front: one
+    prompt at a time and one set of approvals, at any depth.  What goes wrong in it shows there
+    too.  Its text stays in its stored conversation.
+    """
+
+    def approve_tools(self, items: list[dict[str, Any]]) -> tuple[bool, str | None]:
+        above: TerminalUI | None = self._above
+        if above is None or self._approval_was_cancelled(items):
+            return False, "Cancelled by user"
+        if not any(it.get("needs_approval") and not it.get("error") for it in items):
+            # Nobody decides on these, so they don't wait behind another sub-agent's prompt.
+            for item in items:
+                self.on_agent_step(self._task_call_id, item)
+            return True, None
+        return above.approve_tools(items)
+
+    def on_agent_step(self, parent_call_id: str, item: dict[str, Any]) -> None:
+        self._tell_above("step", lambda above: above.on_agent_step(parent_call_id, item))
+
+    def _show(self, text: str, *, stderr: bool = False) -> None:
+        pass
+
+    def on_thinking_start(self) -> None:
+        pass
+
+    def on_status(self, usage: dict[str, Any], context_window: int, effort: str) -> None:
+        pass
+
+    def on_tool_result(
+        self,
+        call_id: str,
+        name: str,
+        output: str,
+        *,
+        is_error: bool = False,
+        preview: dict[str, Any] | None = None,
+    ) -> None:
+        self._tell_above(
+            "tool_result",
+            lambda above: above.on_tool_result(call_id, name, output, is_error=is_error),
+        )
+
+    def on_error(self, message: str) -> None:
+        self._tell_above("error", lambda above: above.on_error(message))
+
+    def on_output_warning(self, call_id: str, assessment: dict[str, Any]) -> None:
+        self._tell_above(
+            "output_warning", lambda above: above.on_output_warning(call_id, assessment)
+        )
+
+    def on_intent_verdict(self, verdict: dict[str, Any], judge_event: object | None = None) -> None:
+        self._tell_above("intent_verdict", lambda above: above.on_intent_verdict(verdict))
+
+    def on_state_change(self, state: str) -> None:
+        super().on_state_change(state)
+        self._show_wait_above(state)
+
+    def on_state_change_deferred(
+        self,
+        state: str,
+        *,
+        deferred_persistence: list[Callable[[], None]],
+        owner_valid: Callable[[], bool],
+    ) -> None:
+        super().on_state_change_deferred(
+            state, deferred_persistence=deferred_persistence, owner_valid=owner_valid
+        )
+        # After its own state, and outside its session's generation lock like that.
+        deferred_persistence.append(lambda: self._show_wait_above(state))
 
 
 # ─── Workstream commands ──────────────────────────────────────────────────
