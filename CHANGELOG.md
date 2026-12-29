@@ -159,6 +159,12 @@ retired. See [the release process](docs/releasing.md).
   runs the unredacted call, for every tool. Its Approve and Approve all are
   orange, and don't glow when the judge recommends them. The coordinator's list of
   its workstreams warns in the same way.
+- **The dashboard no longer asks a user to connect an MCP server again while their
+  consent still works.** It did so about half an hour after they had connected it, if
+  the server's sign-in gives no refresh token. The background sweep, which refreshes
+  idle consents, took the missing refresh token for a dead one. It now leaves such a
+  consent alone until its access token expires. A request to connect again that
+  already shows goes away with the next successful call to the server.
 
 ## [2026-12-26]
 

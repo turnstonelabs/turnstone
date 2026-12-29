@@ -43,6 +43,7 @@ from turnstone.core.mcp_client import (
     _decode_tool_result,
 )
 from turnstone.core.mcp_crypto import MCPTokenStore
+from turnstone.core.mcp_oauth import get_user_access_token_classified
 from turnstone.core.oauth.context import OAuthContext, TokenCoordination, oauth_context
 
 if TYPE_CHECKING:
@@ -88,6 +89,7 @@ def _seed_user_token(
     server_name: str = "pool-srv",
     expires_in_seconds: int = 3600,
     access_token: str = "access-aaa",
+    refresh_token: str | None = "refresh-rrr",
 ) -> None:
     expires_at = (datetime.now(UTC) + timedelta(seconds=expires_in_seconds)).strftime(
         "%Y-%m-%dT%H:%M:%S"
@@ -97,7 +99,7 @@ def _seed_user_token(
         user_id,
         server_name,
         access_token=access_token,
-        refresh_token="refresh-rrr",
+        refresh_token=refresh_token,
         expires_at=expires_at,
         scopes="openid",
         as_issuer="https://as.example.com",
@@ -2709,6 +2711,32 @@ class TestUserTokenFreshnessSweep:
         with patch("turnstone.core.mcp_client.get_user_access_token_classified", new=_spy):
             _run_on_loop(loop, mgr._sweep_user_token_freshness())
         assert seen_kwargs and seen_kwargs[0]["force_refresh"] is False  # still warm
+
+    def test_a_grant_without_a_refresh_token_is_not_badged(self, running_loop_mgr, storage) -> None:
+        """Past the keepalive window, a consent whose authorization server issued no refresh
+        token still works. The real lookup runs here: the user is not asked to connect again."""
+        mgr, loop, _ = running_loop_mgr
+        cipher = make_mcp_token_cipher()
+        self._wire(mgr, storage, cipher)
+        mgr._user_token_refresh_keepalive_s = 1800.0
+        _seed_user_token(storage, cipher, user_id="u1", refresh_token=None)
+        stale = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
+        storage.list_mcp_user_token_reconcile_targets = MagicMock(  # type: ignore[method-assign]
+            return_value=[("u1", "pool-srv", stale)]
+        )
+        kinds: list[str] = []
+
+        async def _spy(**kwargs: Any) -> Any:
+            result = await get_user_access_token_classified(**kwargs)
+            kinds.append(result.kind)
+            return result
+
+        with patch("turnstone.core.mcp_client.get_user_access_token_classified", new=_spy):
+            _run_on_loop(loop, mgr._sweep_user_token_freshness())
+
+        assert kinds == ["token"]  # the sweep swallows an error, which leaves no badge either
+        assert storage.list_mcp_pending_consent_by_user("u1") == []
+        assert mgr._token_sweep_warned == set()
 
     def test_warned_set_pruned_to_consented_pairs(self, running_loop_mgr, storage) -> None:
         """A warned pair that is no longer consented (row gone) is dropped from

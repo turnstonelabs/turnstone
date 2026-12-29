@@ -144,12 +144,16 @@ def _seed_token(
     *,
     user_id: str = "user-1",
     server_name: str = "srv-oauth",
-    expires_in_seconds: int = 3600,
+    expires_in_seconds: int | None = 3600,
     refresh: str | None = "refresh-rrr",
     as_issuer: str = "https://as.example.com",
 ) -> None:
-    expires_at = (datetime.now(UTC) + timedelta(seconds=expires_in_seconds)).strftime(
-        "%Y-%m-%dT%H:%M:%S"
+    expires_at = (
+        None
+        if expires_in_seconds is None
+        else (datetime.now(UTC) + timedelta(seconds=expires_in_seconds)).strftime(
+            "%Y-%m-%dT%H:%M:%S"
+        )
     )
     oauth_context(state).token_store.create_user_token(
         user_id,
@@ -773,6 +777,22 @@ class TestObserveOnlyLookup:
 
         assert result.kind == "refresh_failed"
         assert oauth_context(state).token_store.get_user_token("user-1", "srv-oauth") is not None
+
+    @pytest.mark.parametrize("expires_in_seconds", [3600, None])
+    def test_a_valid_token_without_a_refresh_token_is_returned(
+        self, storage: SQLiteBackend, expires_in_seconds: int | None
+    ) -> None:
+        """The sweep forces a refresh to keep the refresh token in use. An authorization
+        server need not issue one; then there is nothing to keep, and the access token works."""
+        _seed_server(storage)
+        client = MagicMock(spec=httpx2.AsyncClient)
+        state = _make_app_state(storage, http_client=client)
+        _seed_token(state, expires_in_seconds=expires_in_seconds, refresh=None)
+
+        result = self._lookup(state)
+
+        assert (result.kind, result.token) == ("token", "access-aaa")
+        client.post.assert_not_called()
 
     def test_healthy_token_still_refreshes(self, storage: SQLiteBackend) -> None:
         """Observe mode is not read-only: a near-expiry token is still refreshed
@@ -1835,6 +1855,24 @@ class TestClassifiedGetter:
 
         result = run_adapter(_run())
         assert result.kind == "refresh_failed"
+
+    def test_a_rejected_token_without_a_refresh_token_is_revoked(
+        self, storage: SQLiteBackend
+    ) -> None:
+        """A dispatch forces the refresh after the MCP server answered 401. The token has not
+        expired, but it doesn't work, so without a refresh token only a new consent helps."""
+        _seed_server(storage)
+        client = MagicMock(spec=httpx2.AsyncClient)
+        state = _make_app_state(storage, http_client=client)
+        _seed_token(state, refresh=None)
+
+        async def _run():
+            return await get_user_access_token_classified(
+                app_state=state, user_id="user-1", server_name="srv-oauth", force_refresh=True
+            )
+
+        assert run_adapter(_run()).kind == "refresh_failed"
+        assert oauth_context(state).token_store.get_user_token("user-1", "srv-oauth") is None
 
     def test_classified_does_not_break_legacy_helper(self, storage: SQLiteBackend) -> None:
         """The legacy ``get_user_access_token`` keeps its ``str | None`` contract."""

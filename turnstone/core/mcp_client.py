@@ -5587,7 +5587,8 @@ class MCPClientManager:
 
         ``force_refresh`` (set by the keepalive gate) exercises the refresh token
         even while the access token is still fresh, so a provider that ages out
-        idle refresh tokens can't expire one between the user's real sessions.
+        idle refresh tokens can't expire one between the user's real sessions. A
+        grant without a refresh token stays as it is until its access token expires.
 
         Surfacing is once-per-transition (tracked in ``_token_sweep_warned``):
         ``refresh_failed`` (dead grant) raises the dashboard pending-consent
