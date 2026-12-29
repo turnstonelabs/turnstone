@@ -465,7 +465,7 @@ def test_postgresql_tool_insert_uses_one_conflict_safe_transaction() -> None:
     )
     assert "UPDATE workstream_attachments" in sql[3]
     assert "UPDATE workstreams" in sql[4]
-    assert all("SELECT workstream_attachments.attachment_id" not in item for item in sql)
+    assert all("workstream_attachments.content" not in item for item in sql)
     assert conn.commits == 1
     assert conn.rollbacks == 0
     assert conn._results == []

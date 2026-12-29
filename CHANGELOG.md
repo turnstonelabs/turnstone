@@ -11,6 +11,14 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-29]
+
+### Fixed
+
+- **A deleted conversation takes its watches along (#1649).** Their commands ran
+  on, with nobody to tell. Watches that earlier deletes left behind are not
+  cleaned up.
+
 ## [2026-12-28]
 
 ### Security

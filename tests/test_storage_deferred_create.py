@@ -531,7 +531,7 @@ def test_postgresql_conditional_delete_uses_returning_when_rowcount_is_unknown()
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
-        _UnknownRowcountResult(row=(ws_id,)),
+        _UnknownRowcountResult(rows=[(ws_id,)]),
     )
 
     assert backend.delete_workstream_if_fork_reserved(ws_id, token) is True
@@ -555,7 +555,7 @@ def test_postgresql_stale_creating_reaper_locks_state_age_and_exact_incarnation(
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
-        _UnknownRowcountResult(row=(ws_id,)),
+        _UnknownRowcountResult(rows=[(ws_id,)]),
     )
 
     assert backend.delete_stale_creating_reservations(
@@ -598,7 +598,7 @@ def test_postgresql_stale_creating_reaper_recovers_tokenless_locked_row(
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
         _UnknownRowcountResult(),
-        _UnknownRowcountResult(row=(ws_id,)),
+        _UnknownRowcountResult(rows=[(ws_id,)]),
     )
 
     assert backend.delete_stale_creating_reservations(

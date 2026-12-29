@@ -39,19 +39,20 @@ from turnstone.core.storage import (
     SubAgentParentGoneError,
     WorkstreamLeaseLostError,
     _postgresql,
+    _utils,
 )
 from turnstone.core.storage._postgresql import PostgreSQLBackend
 from turnstone.core.storage._sqlite import SQLiteBackend
 from turnstone.core.storage._utils import (
     admit_sub_agent_on_connection,
-    delete_sub_agents_on_connection,
+    lock_sub_agents_on_connection,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 _LONG_AGO = "2020-01-01T00:00:00"
-_FAMILY = ["chat", "chat-a", "chat-b", "chat-a1", "chat-a1x"]
+_FAMILY = ["chat", "chat-a", "chat-b", "chat-a1", "chat-b1", "chat-a1x"]
 
 
 def _picture(name: str) -> Any:
@@ -59,7 +60,7 @@ def _picture(name: str) -> Any:
 
 
 def _family(backend: Any) -> None:
-    """``chat`` with sub-agents a and b, a1 below a, and a1x below that; ``other`` with one.
+    """``chat`` with sub-agents a and b, one below each, and a1x below a1; ``other`` with one.
 
     Picture s is used by both conversations and by a sub-agent, picture p only two levels down.
     """
@@ -68,6 +69,7 @@ def _family(backend: Any) -> None:
     add_sub_agent(backend, "chat-a", "chat", "c1", text="walrus a", attachments=[_picture("a")])
     add_sub_agent(backend, "chat-b", "chat", "c2", text="walrus b")
     add_sub_agent(backend, "chat-a1", "chat-a", "c1", text="walrus a1", attachments=[_picture("b")])
+    add_sub_agent(backend, "chat-b1", "chat-b", "c1", text="walrus b1")
     add_sub_agent(backend, "chat-a1x", "chat-a1", "c1", text="walrus a1x")
     backend.register_workstream("other")
     fill(backend, "other", "walrus elsewhere", [_picture("a")])
@@ -293,11 +295,17 @@ def _prune(backend: Any) -> None:
     assert backend.prune_workstreams(retention_days=90) == (0, 1)
 
 
+@pytest.mark.parametrize("chunk", [1, 500])
 @pytest.mark.parametrize("delete", [_delete, _delete_by_reservation, _prune])
 def test_a_deleted_conversation_takes_every_level(
-    storage_backend: Any, delete: Callable[[Any], None]
+    storage_backend: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    delete: Callable[[Any], None],
+    chunk: int,
 ) -> None:
+    """Whatever the size of the chunks that it goes in."""
     backend = storage_backend
+    monkeypatch.setattr(_utils, "_PURGE_CHUNK", chunk)
     _family(backend)
     kept = rows_left(backend, "other", "other-a")
     assert backend.get_attachment("a" * 64)["refcount"] == 3
@@ -332,7 +340,7 @@ def test_one_deleted_sub_agent_takes_only_what_is_below_it(storage_backend: Any)
     backend = storage_backend
     _family(backend)
     assert backend.delete_workstream("chat-a")
-    assert stored_ids(backend) == {"chat", "chat-b", "other", "other-a"}
+    assert stored_ids(backend) == {"chat", "chat-b", "chat-b1", "other", "other-a"}
 
 
 def test_a_coordinators_children_stay_with_their_sub_agents(storage_backend: Any) -> None:
@@ -387,6 +395,20 @@ def test_a_create_that_crashed_halfway_is_cleaned_up_alone(storage_backend: Any)
 
     assert backend.delete_stale_creating_reservations("interactive", "2021-01-01", []) == ["chat-a"]
     assert stored_ids(backend) == {"chat"}
+
+
+def test_closing_the_rows_of_a_crash_ends_the_watches_of_sub_agents(storage_backend: Any) -> None:
+    """A sub-agent isn't opened again, so nothing else would end what it still watches. A chat
+    goes on with its own when somebody opens it."""
+    backend = storage_backend
+    backend.register_workstream("chat", state="running")
+    fill(backend, "chat", "hello")
+    add_sub_agent(backend, "chat-a", "chat", "c1", text="walrus", state="running")
+    for ws_id in ("chat", "chat-a"):
+        set_row(backend, ws_id, updated=_LONG_AGO)
+    closed = backend.bulk_close_stale_orphans("interactive", "2021-01-01T00:00:00", [])
+    assert sorted(closed) == ["chat", "chat-a"]
+    assert [len(backend.list_watches_for_ws(ws_id)) for ws_id in ("chat", "chat-a")] == [1, 0]
 
 
 # -- Rewind and retry -------------------------------------------------------------------------
@@ -516,15 +538,13 @@ def test_a_rewind_over_an_unreadable_call_still_works(storage_backend: Any, stor
 
 
 @pytest.mark.parametrize("how", ["delete", "rewind"])
-def test_the_words_of_a_deleted_sub_agent_are_not_found_in_later_messages(
-    storage_backend: Any, how: str
-) -> None:
+def test_deleted_words_are_not_found_in_later_messages(storage_backend: Any, how: str) -> None:
     """SQLite gives the numbers of deleted messages to the next ones. What the search index still
     held under such a number would be found in a message that never said it."""
     backend = storage_backend
     backend.register_workstream("other")
     backend.register_workstream("chat")
-    save_call(backend, "chat", "c1")
+    save_call(backend, "chat", "c1")  # says "handing on"
     add_sub_agent(backend, "chat-a", "chat", "c1")
     backend.save_message("chat-a", "user", "walrus")
     if how == "delete":
@@ -534,7 +554,8 @@ def test_the_words_of_a_deleted_sub_agent_are_not_found_in_later_messages(
 
     for n in range(4):
         backend.save_message("other", "user", f"message {n}")
-    assert backend.search_history("walrus") == []
+    for word in ("handing", "walrus"):
+        assert backend.search_history(word) == []
 
 
 @pytest.mark.parametrize("how", ["delete", "rewind"])
@@ -771,14 +792,12 @@ def test_the_locks_that_postgresql_takes() -> None:
     admit_sub_agent_on_connection(create, "chat", "c1")
     assert statements(create)[0].endswith("FOR KEY SHARE")
 
-    # Two levels, a third look that finds nothing, and then the first row goes.
+    # Two levels, and a third look that finds nothing.
     delete = ScriptedPostgresConnection([rows("a", "b"), rows("a1"), rows()])
-    with pytest.raises(AssertionError, match="unexpected PostgreSQL statement"):
-        delete_sub_agents_on_connection(delete, "chat")
-    *looks, first_delete = statements(delete)
+    assert lock_sub_agents_on_connection(delete, "chat") == ["a", "b", "a1"]
+    looks = statements(delete)
     assert len(looks) == 3
     assert all(look.startswith("SELECT") and look.endswith("FOR UPDATE") for look in looks)
-    assert first_delete.startswith("DELETE")
 
 
 def test_closing_old_rows_does_not_wait_for_a_delete(storage_backend: Any) -> None:
