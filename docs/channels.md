@@ -250,8 +250,11 @@ both and the gateway hosts both adapters in one process.
 ### Tool Approvals
 
 When manual approval is enabled (the default), tool calls are displayed as
-an orange embed with:
+an embed with:
 
+- The verdict of the rules for each call, and the judge's when it arrives. The
+  strictest colours the embed, from green over orange and red to dark red, and a
+  call without a verdict counts as medium (orange)
 - Tool name and argument preview
 - **Approve** (green), **Reject** (red), **Always Approve** (gray) buttons
 - Only linked users can interact with approval buttons

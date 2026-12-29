@@ -133,6 +133,12 @@ retired. See [the release process](docs/releasing.md).
   no longer starts a line of the card's own. Settings such as the number of polls
   of a watch or the model of a new workstream, and the text of a skill that is
   created or changed, are still only in the web UI's full call.
+- **Discord shows what the rules say of a call, and the strictest verdict colours
+  the question.** The rules' verdict comes with the question and never appeared
+  there. The judge's LOW for one call turned the whole question green, although
+  one Approve runs all of its calls and another was rated HIGH. A question is
+  now as red as its strictest call, and a rule's HIGH stays when the judge rates
+  the same call lower.
 
 ## [2026-12-26]
 
