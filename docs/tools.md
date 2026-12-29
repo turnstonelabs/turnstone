@@ -1224,6 +1224,83 @@ tls_skip_verify = true
   points, as `scheme://host:port`, so the audit log keeps the host after the server
   is deleted.
 
+#### Health checks and keepalive
+
+turnstone pings the MCP connections that all users share and reconnects the ones that
+drop. The same check fetches a server's tools, resources and prompts again when a
+refresh failed or when their cache hint (`ttlMs`, on 2026-07-28 connections) has run
+out.
+
+Per-user connections, to servers with
+[per-user OAuth or sign-in passthrough](mcp-oauth.md#when-to-use-which-auth_type), are
+not pinged. They are closed when nobody uses them. For per-user OAuth (`oauth_user`), a
+background sweep also keeps the users' stored consents usable. Sign-in passthrough
+(`oauth_obo`) has no such sweep: when the identity provider ends a user's captured
+sign-in, that user has to sign in to turnstone again.
+
+Five optional keys in the `[mcp]` table control this, for all servers together:
+
+| Key | Default | What it does |
+|---|---|---|
+| `static_health_check_seconds` | `30` | How often each connected shared server is pinged, stdio servers included. `0` turns the health check off. |
+| `user_token_sweep_seconds` | `240` | How often the sweep goes over the stored `oauth_user` consents and refreshes each access token that has expired or will within a minute. `0` or less turns the sweep off. A positive value below `30` counts as `30`. |
+| `user_token_refresh_keepalive_seconds` | `1800` | How long a consent may go without a refresh before the sweep refreshes it anyway, so that the authorization server does not end it for lack of use. `0` turns this off. |
+| `user_session_idle_ttl_seconds` | `600` | How long a per-user connection (`oauth_user`, `oauth_obo`) may go unused before it is closed. The next call opens it again. `0` does not turn this off: every unused connection is then closed within 30 seconds. |
+| `user_session_lru_max` | `200` | How many per-user connections one process keeps open. Above that, the ones unused for longest are closed, but never one with a call in progress. `0` does not lift the limit: every unused connection is then closed within 30 seconds. |
+
+```toml
+[mcp]
+static_health_check_seconds = 60
+user_token_refresh_keepalive_seconds = 1200
+```
+
+The keys are read only from `config.toml`, when the process starts: they are not in the
+admin console's settings, and a change needs a restart. Each node reads its own file,
+and so does the console, which has connections of its own for coordinator sessions. The
+default Docker stack has no such file. Mount one as the
+[shared bootstrap config](docker.md#shared-bootstrap-config), which the console and
+every node of the stack then read; a node that joined from another machine needs its
+own copy. With the Helm chart, put the table in `config.file`, or in the file you
+supply through `config.existingSecret`. The Terraform deployment mounts no
+`config.toml`, so the defaults apply there.
+
+It doesn't matter where a server is defined: the keys also apply to those added in the
+admin console. The `turnstone` CLI runs the health check but not the sweep.
+
+- **Reconnecting.** When a ping finds the connection dead, turnstone reconnects at
+  once. If that fails, it keeps trying until the server is back, after random waits of
+  up to 2 seconds at first and up to a minute later on. It waits 5 minutes instead
+  while the server's catalog is invalid or the secret store refuses a `secret://`
+  header. From the fourth failure in a row, failures are logged only at debug level. A
+  server that doesn't answer the ping within 30 seconds, or answers that it doesn't
+  know it, keeps its connection. An HTTP 5xx answer counts as a dead connection, and so
+  does a 404 within a session. A server with a call in progress is not pinged.
+- **Choosing the interval.** Every node and the console ping a server separately, also
+  while nobody uses it, so a longer interval means less traffic. But the rest of the
+  health check then comes later too: noticing a drop, fetching a list again, and the
+  first retry of a server that was down when it was added. A reconnect in the admin
+  console acts at once. Stay below the idle limit of a server that ends unused
+  sessions. A ping normally counts as use, but with a longer interval each ping finds
+  the session gone and has to reconnect.
+- **With the health check off**, a server that drops is reconnected by the next call to
+  it, which can fail, or by a reconnect in the admin console. A server that is down at
+  startup offers no tools until `/mcp refresh`, a reconnect in the admin console or,
+  for a server added there, the next **Sync to Nodes** or saved change to a server.
+  Lists are not fetched again after a failed refresh or when their cache hint runs out.
+- **Idle refresh tokens.** The refresh token of an `oauth_user` consent can go unused
+  for `user_token_refresh_keepalive_seconds` plus `user_token_sweep_seconds`, 34
+  minutes with the defaults. If your authorization server ends idle refresh tokens
+  sooner than that, lower the first one: for a 30-minute limit, `1200` leaves a margin.
+  If it issues no refresh tokens, there is nothing to keep alive: a consent lasts as
+  long as its access token, and then the dashboard asks the user to connect the server
+  again.
+- **Consents that have ended.** The sweep never deletes a consent. When the
+  authorization server answers that one has ended (`invalid_grant`, for example), the
+  dashboard asks the user to connect the server again, so they can do it before an
+  unattended run needs it. Any other refusal counts as temporary: the sweep keeps
+  trying, but nobody is asked and nothing is logged. A client secret that is no longer
+  valid, for example, shows only when a call or a new session needs a refresh.
+
 ### Introspection
 
 Use the `/mcp` slash command to list all connected MCP tools:
@@ -1238,17 +1315,18 @@ MCP tools (3):
 
 ### Dynamic tool refresh
 
-MCP tool lists stay up-to-date without restart through two mechanisms:
+MCP tool lists stay up-to-date without restart through three mechanisms:
 
 1. **Push notifications** -- MCP servers that declare `tools.listChanged: true` in
    their capabilities send `notifications/tools/list_changed` when their tool list
-   changes. `MCPClientManager` registers a `message_handler` on each `ClientSession`
-   that triggers an immediate refresh for that server (debounced per server and
-   notification kind, and run off the receive loop). A refresh that fails while
-   the connection stays up is retried automatically on the next health-loop tick
-   until one completes. On 2026-07-28 connections the notifications arrive on a
-   `subscriptions/listen` stream, reopened whenever the server ends it, with a full
-   refresh after each reopen in case a notification was missed in between.
+   changes. `MCPClientManager` registers a `message_handler` on each
+   `ClientSession` that triggers an immediate refresh for that server (debounced
+   per server and notification kind, and run off the receive loop). On a server
+   that all users share, a refresh that fails while the connection stays up is
+   retried at each [health check](#health-checks-and-keepalive) until one
+   completes. On 2026-07-28 connections the notifications arrive on a
+   `subscriptions/listen` stream, reopened whenever the server ends it, with a
+   full refresh after each reopen in case a notification was missed in between.
 
 2. **Manual** -- `/mcp refresh` re-fetches tools from all servers immediately.
    `/mcp refresh <server>` targets a single server. If a server has disconnected,
@@ -1256,9 +1334,14 @@ MCP tool lists stay up-to-date without restart through two mechanisms:
    same controls (refresh / reconnect buttons per server) for cluster-wide
    fan-out.
 
-Reconnects (health-loop, dispatch-driven, or operator-forced) always end in a
-full catalog rediscovery, so a server that changed its tools while disconnected
-comes back current.
+3. **Cache hint** -- on 2026-07-28 connections, a server can say how long its
+   lists stay valid (`ttlMs`). For a server that all users share, the
+   [health check](#health-checks-and-keepalive) fetches them again when that time
+   is up.
+
+Reconnects (by the health check, for a call, or forced by an operator) always
+end in a full catalog rediscovery, so a server that changed its tools while
+disconnected comes back current.
 
 When tools change, `MCPClientManager` rebuilds its merged tool list using copy-on-write
 (new list/dict objects assigned atomically) and notifies all active `ChatSession`
@@ -1355,12 +1438,13 @@ Resource lists stay current through the same mechanisms as tool lists:
 
 1. **Push** -- Servers declaring `resources.listChanged: true` send
    `notifications/resources/list_changed`, triggering an immediate refresh
-   (with the same failed-refresh retry on the health-loop tick).
+   (with the same retry at the health check if it fails).
 2. **Manual** -- `/mcp refresh` re-fetches resources alongside tools.
 
 Servers without push support are refreshed whenever they reconnect (every
-reconnect ends in full rediscovery) or when an operator refreshes manually;
-there is no periodic polling.
+reconnect ends in full rediscovery), when an operator refreshes manually, or
+when a cache hint runs out (see [Dynamic tool refresh](#dynamic-tool-refresh));
+there is no other polling.
 
 ---
 

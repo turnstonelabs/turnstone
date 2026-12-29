@@ -76,6 +76,10 @@ registry_url = "https://registry.internal.example.com"
 
 The resolution order is: database setting > config.toml > default.
 
+The same table also sets how often Turnstone checks its MCP servers, when it
+closes unused per-user connections, and how often it refreshes users' consents:
+see [Health checks and keepalive](tools.md#health-checks-and-keepalive).
+
 ## API Endpoints
 
 Both endpoints require `admin.mcp` permission.

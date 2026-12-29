@@ -27,3 +27,5 @@ Before scheduling a workstream that depends on an `oauth_user` MCP server, the u
 4. Confirm consent in the popup.
 
 This stores tokens that the scheduled run will reuse. Refresh-token rotation is handled transparently on the run side; only the first consent requires browser interaction.
+
+Between runs, a background sweep refreshes the consent so that it does not end for lack of use. If your authorization server ends idle refresh tokens after about half an hour or less, lower the sweep's keepalive setting first: see [Health checks and keepalive](../tools.md#health-checks-and-keepalive). If it issues no refresh tokens, the user has to connect the server again each time the access token expires.

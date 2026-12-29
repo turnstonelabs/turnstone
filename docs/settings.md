@@ -468,6 +468,13 @@ connection, Redis, auth secrets, server bind address). These stay in
 | Auth | `[auth]` | config.toml / env |
 | Console bind | `[console]` | config.toml / env |
 
+The `[mcp]` table in `config.toml` also holds keys that are not in the
+ConfigStore: those for
+[MCP health checks and keepalive](tools.md#health-checks-and-keepalive), and
+`log_level` (see
+[Optional 2026-07-28 settings](tools.md#optional-2026-07-28-settings)). They
+are read only from that file.
+
 **ConfigStore settings** are loaded from the database after storage
 initialization:
 
@@ -758,7 +765,9 @@ To migrate:
 1. Note the values from `config.toml` for sections that overlap with ConfigStore
 2. Use `PUT /v1/api/admin/settings/{key}` or the console Settings tab to set
    each value
-3. Remove the migrated sections from `config.toml`
+3. Remove the migrated keys from `config.toml`. Leave the other keys of a
+   section in place, such as those in `[mcp]` for
+   [health checks and keepalive](tools.md#health-checks-and-keepalive)
 4. Restart the server to verify no warnings
 
 ---

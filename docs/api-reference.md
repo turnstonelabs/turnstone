@@ -2820,7 +2820,7 @@ the `admin.settings` permission.
 | GET | `/v1/api/admin/mcp-servers/{server_id}` | Get a single MCP server with per-node connection status. |
 | PUT | `/v1/api/admin/mcp-servers/{server_id}` | Update an MCP server definition. Partial updates supported. |
 | DELETE | `/v1/api/admin/mcp-servers/{server_id}` | Delete an MCP server definition. |
-| POST | `/v1/api/admin/mcp-servers/reload` | Tell all cluster nodes to re-read the `mcp_servers` DB table and reconcile (add new, remove stale, reconnect changed; with the static health check off, also retry the ones not connected). |
+| POST | `/v1/api/admin/mcp-servers/reload` | Tell all cluster nodes to re-read the `mcp_servers` DB table and reconcile (add new, remove stale, reconnect changed; with the [health check](tools.md#health-checks-and-keepalive) off, also retry the ones not connected). |
 | POST | `/v1/api/admin/mcp-servers/import` | Import servers from a pasted JSON config. Body: `{config: {mcpServers: {...}}}`. Skips existing names. |
 | POST | `/v1/api/admin/mcp-servers/test` | Test a Streamable HTTP server's connection with unsaved values, saving nothing. See [Test connection](#test-connection). |
 

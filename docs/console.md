@@ -644,16 +644,17 @@ The tab has two views toggled via a pill control: **Servers** and
   details give the reason on each node (the console's own connection for
   coordinator sessions included). A saved server whose connect fails stays
   in the list and is retried until it connects, as at startup: by the
-  health check, or, with the health check turned off, by every reload,
-  including the one each save starts. Disable or delete it to stop the
-  retries. Saving refuses a Streamable HTTP URL that cannot be parsed and
-  a header that no request could carry (a stray space at either end of a
-  value, a character outside ASCII), whether the server comes from the
-  form, an import or the registry. A connected server that lists a tool
-  whose input schema is not valid JSON Schema, or whose name a question
-  about a call couldn't show, shows a **tools skipped** badge: models are
-  not offered that tool, and the server's details name each tool left out
-  and what is wrong with its schema or name. Its other tools work as usual
+  [health check](tools.md#health-checks-and-keepalive), or, with the
+  health check turned off, by every reload, including the one each save
+  starts. Disable or delete it to stop the retries. Saving refuses a
+  Streamable HTTP URL that cannot be parsed and a header that no request
+  could carry (a stray space at either end of a value, a character outside
+  ASCII), whether the server comes from the form, an import or the
+  registry. A connected server that lists a tool whose input schema is not
+  valid JSON Schema, or whose name a question about a call couldn't show,
+  shows a **tools skipped** badge: models are not offered that tool, and
+  the server's details name each tool left out and what is wrong with its
+  schema or name. Its other tools work as usual
 - **Test connection** -- the add and edit forms test a Streamable HTTP
   server with no authorization or static headers before you save it. The
   console connects once with the form's values, the way a save would, and

@@ -1013,7 +1013,7 @@ adds, removes, or reconnects servers as needed.
 6. `_exec_mcp_tool()` calls `call_tool_sync()`, which submits the call to the async loop
    through `_submit_root()`, whose work shutdown drains before it stops the loop
 
-**Tool refresh:** Two mechanisms keep tools up-to-date without restart:
+**Tool refresh:** Three mechanisms keep tools up-to-date without restart:
 - **Push:** Servers declaring `tools.listChanged` send `ToolListChangedNotification`;
   the registered `message_handler` triggers immediate single-server refresh. On a 2026-07-28
   connection the notifications arrive on a `subscriptions/listen` stream that the owner task
@@ -1021,6 +1021,9 @@ adds, removes, or reconnects servers as needed.
   the catalogs, since a notification may have been missed in between.
 - **Manual:** `/mcp refresh [server]` calls `refresh_sync()` for on-demand refresh
   (also attempts reconnection for disconnected servers).
+- **Cache hint:** a server on a 2026-07-28 connection can say how long its catalogs stay
+  valid (`ttlMs`). For static servers the health loop lists them again when that time is
+  up.
 
 When tools change, `_rebuild_tools()` creates new `_tools`/`_tool_map` objects
 (copy-on-write for thread safety) and notifies listener callbacks. Each `ChatSession`
