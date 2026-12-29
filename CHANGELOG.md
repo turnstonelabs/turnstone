@@ -35,6 +35,12 @@ retired. See [the release process](docs/releasing.md).
   and reported like a whole one, and the text beside it stays. A result whose
   cuts run through one long key also keeps the marker that says how much is
   missing.
+- **A child's message that is cut to fit shows no piece of a key or token
+  either.** A `wait_for_workstream` result shortens its children's messages
+  before the output guard reads them. Where that runs through a credential, the
+  message now ends with its redaction, and the guard reports it. A password on a
+  cut message's last line no longer takes the next child's answer with it when
+  it is redacted.
 
 ### Fixed
 

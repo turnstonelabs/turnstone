@@ -3069,7 +3069,9 @@ def _wait_states(results: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _fit_wait_result(result: dict[str, Any], *, budget: int) -> str:
+def _fit_wait_result(
+    result: dict[str, Any], *, budget: int, clip: Callable[[str, int], str] | None = None
+) -> str:
     """Serialize a wait result with its messages fitted into ``budget`` characters.
 
     A result that fits is sent as it is.  Otherwise as many messages as fit stay whole, status texts
@@ -3080,7 +3082,8 @@ def _fit_wait_result(result: dict[str, Any], *, budget: int) -> str:
     cut stays cut.  Only messages are cut, never a child's state, id or name, so the JSON survives
     any budget that holds the result with every message cut to nothing; below that the result goes
     out in its shortest form, the messages cheaper whole than cut kept whole and the rest emptied,
-    and the fold's own cut decides.  ``result`` is never mutated.
+    and the fold's own cut decides.  ``clip`` cuts a message to a number of characters or fewer.
+    ``result`` is never mutated.
     """
     entries = result.get("results")
     if not isinstance(entries, dict):
@@ -3149,7 +3152,8 @@ def _fit_wait_result(result: dict[str, Any], *, budget: int) -> str:
     shares = share_room({wid: sizes[wid] for wid in cut}, budget - total)
     fitted = dict(entries)
     for wid in cut:
-        fitted[wid] = _cut(wid, _json_text_prefix(texts[wid], shares[wid]))
+        kept = _json_text_prefix(texts[wid], shares[wid])
+        fitted[wid] = _cut(wid, clip(texts[wid], len(kept)) if clip else kept)
     return _wait_result_json({**result, "results": fitted})
 
 
