@@ -780,6 +780,11 @@ class WorkstreamCounts(BaseModel):
     error: int = 0
 
 
+class SubAgentLoad(BaseModel):
+    running: int = Field(description="Sub-agents running on this node")
+    max: int = Field(description="Sub-agents this node runs at most")
+
+
 class McpStatus(BaseModel):
     servers: int = 0
     resources: int = 0
@@ -794,6 +799,9 @@ class HealthResponse(BaseModel):
     model: str = ""
     max_ws: int = Field(default=10, description="Maximum concurrent workstreams")
     workstreams: WorkstreamCounts = WorkstreamCounts()
+    sub_agents: SubAgentLoad | None = Field(
+        default=None, description="The load of sub-agents, which workstreams doesn't count"
+    )
     backend: BackendStatus | None = None
     default_model: DefaultModelStatus | None = None
     mcp: McpStatus | None = None

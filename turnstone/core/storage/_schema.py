@@ -159,10 +159,15 @@ workstreams = sa.Table(
     # turnstone.core.workstream.  Added in migration 039; coordinator entries
     # live only on the console.
     sa.Column("kind", sa.Text, nullable=False, server_default="interactive"),
-    # parent_ws_id: non-NULL for children spawned by a coordinator.  NULL for
-    # top-level workstreams (including the coordinators themselves).  See
-    # migration 039.
+    # parent_ws_id: non-NULL for children spawned by a coordinator and for
+    # sub-agents.  NULL for top-level workstreams (including the coordinators
+    # themselves).  See migration 039.
     sa.Column("parent_ws_id", sa.Text, nullable=True),
+    # parent_call_id: the mark of a sub-agent. It holds the id of the call, in the parent's
+    # conversation, that started it. NULL for every other workstream, a coordinator's children
+    # and forks included. A marked row is in no list, is deleted with its conversation and can't
+    # be opened again. Added in migration 091.
+    sa.Column("parent_call_id", sa.Text, nullable=True),
     # project_id: the project this workstream is attached to (NULL = none).
     # Resolves the ('project', project_id) recall rung; children inherit the
     # parent's project_id at spawn.  Nullable like parent_ws_id; no FK

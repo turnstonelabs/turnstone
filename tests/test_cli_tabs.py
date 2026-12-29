@@ -27,11 +27,15 @@ from turnstone.cli import (
     _close_parked_tabs,
     _handle_tab_command,
     _handle_ws_command,
+    _open_for_cli_resume,
+    _print_ws_status_line,
+    _refuse_deleting_an_open_tab,
     _start_persistence_retries,
 )
 from turnstone.core.model_registry import ModelConfig, ModelRegistry
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.session import ChatSession
+from turnstone.core.workstream import WorkstreamState
 
 KNOWN_ALIASES = frozenset({"default", "other"})
 
@@ -692,3 +696,86 @@ def test_resume_on_a_default_that_stays_unloaded_builds_once(
 
     assert builds == [None]
     assert not [r for r in caplog.records if "stale_alias_raced" in r.getMessage()]
+
+
+# -- sub-agents ------------------------------------------------------------------
+
+
+def _sub_agent(mgr: Any, parent: Any) -> Any:
+    ws = mgr.create(user_id="", name="part", parent_ws_id=parent.id, parent_call_id="c1")
+    ws.state = WorkstreamState.RUNNING
+    return ws
+
+
+def test_the_ws_commands_number_only_what_they_list(make_cli: Any, capsys: Any) -> None:
+    """The same numbers list, switch and close, with a sub-agent created between two chats."""
+    mgr = make_cli()
+    first = mgr.create(user_id="", name="first")
+    sub = _sub_agent(mgr, first)
+    second = mgr.create(user_id="", name="second")
+
+    assert _handle_ws_command(mgr, "/ws list", False) is False
+    listed = capsys.readouterr().out.splitlines()
+    assert len(listed) == 2
+    assert "1." in listed[0] and "first" in listed[0]
+    assert "2." in listed[1] and "second" in listed[1]
+
+    assert _handle_ws_command(mgr, "/ws 3", False) is False
+    assert "No workstream #3" in capsys.readouterr().out
+    _handle_ws_command(mgr, "/ws close 3", False)
+    assert "No workstream #3" in capsys.readouterr().out
+    _handle_ws_command(mgr, "/ws close 2", False)
+    assert mgr.get(second.id) is None
+    assert mgr.get(sub.id) is sub and mgr.get(first.id) is first
+
+
+def test_the_status_line_leaves_a_working_sub_agent_out(make_cli: Any, capsys: Any) -> None:
+    mgr = make_cli()
+    first = mgr.create(user_id="", name="first")
+    other = mgr.create(user_id="", name="other")
+    _sub_agent(mgr, first)
+    _print_ws_status_line(mgr)
+    assert capsys.readouterr().err == ""
+
+    other.state = WorkstreamState.RUNNING
+    _print_ws_status_line(mgr)
+    line = capsys.readouterr().err
+    assert "2:other" in line and "part" not in line
+
+
+@pytest.mark.parametrize("command", ["/resume", "/delete"])
+def test_a_working_sub_agent_is_neither_brought_forward_nor_deleted_alone(
+    make_cli: Any, storage_backend: Any, capsys: Any, command: str
+) -> None:
+    """Its id can be typed, but it has no tab, and its row goes with its conversation."""
+    mgr = make_cli()
+    chat = mgr.create(user_id="")
+    sub = _sub_agent(mgr, chat)
+
+    if command == "/resume":
+        _handle_tab_command(mgr, f"/resume {sub.id}", chat, False, {})
+    else:
+        assert _refuse_deleting_an_open_tab(mgr, f"/delete {sub.id}") is True
+
+    said = capsys.readouterr().out
+    assert "sub-agent" in said and "still working" in said
+    assert mgr.active_id == chat.id
+    assert mgr.get(chat.id) is chat and mgr.get(sub.id) is sub
+    assert storage_backend.get_workstream(sub.id) is not None
+
+
+def test_resume_of_a_finished_sub_agent_says_why_not(
+    make_cli: Any, storage_backend: Any, capsys: Any
+) -> None:
+    mgr = make_cli()
+    chat = mgr.create(user_id="")
+    sub = _sub_agent(mgr, chat)
+    assert mgr.close(sub.id)
+
+    _handle_tab_command(mgr, f"/resume {sub.id}", chat, False, {})
+    assert f"Cannot resume {sub.id}: This sub-agent has finished" in capsys.readouterr().out
+    assert mgr.active_id == chat.id
+
+    with pytest.raises(SystemExit):
+        _open_for_cli_resume(mgr, sub.id, sub.id)
+    assert f"Cannot resume {sub.id}: This sub-agent has finished" in capsys.readouterr().out

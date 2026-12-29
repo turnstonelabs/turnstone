@@ -47,6 +47,7 @@ from turnstone.core.node_affinity import NodeAffinityError
 from turnstone.core.session_manager import (
     CloseOutcome,
     SessionCapacityError,
+    SubAgentFinishedError,
     WorkstreamAlreadyExistsError,
 )
 from turnstone.core.session_replay import session_replay_preamble
@@ -513,7 +514,7 @@ class SessionEndpointConfig:
     # (alias_or_id) -> canonical_id_or_None. When set, the lifted
     # ``open`` body resolves the path-param ws_id through this
     # callable before any storage lookup. Interactive wires
-    # :func:`turnstone.core.memory.resolve_workstream` so user-friendly
+    # :func:`turnstone.server._resolve_open_target` so user-friendly
     # aliases ("my-debug-ws") map to canonical hex ids. Coord wires
     # ``None`` — coord uses hex ids only.
     open_resolve_alias: AliasResolver | None = None
@@ -2588,7 +2589,7 @@ async def _open_or_refusal(
         # Off the event loop: opening builds a session, takes the owner lease
         # and can retire a stopped copy here.
         return await asyncio.to_thread(mgr.open_with_outcome, ws_id, refuse_closed=refuse_closed)
-    except NodeAffinityError as exc:
+    except (NodeAffinityError, SubAgentFinishedError) as exc:
         return JSONResponse(exc.as_dict(), status_code=exc.status_code)
     except (WorkstreamLeaseHeldError, WorkstreamLeaseLostError) as exc:
         # Open on another node: the 409 names the holder. The console
@@ -2778,7 +2779,7 @@ def make_open_handler(
         # Optional alias resolution. Interactive lets callers pass
         # user-friendly aliases; coord skips this entirely.
         if cfg.open_resolve_alias is not None:
-            resolved = cfg.open_resolve_alias(ws_id)
+            resolved = await asyncio.to_thread(cfg.open_resolve_alias, ws_id)
             if not resolved:
                 return JSONResponse({"error": cfg.not_found_label}, status_code=404)
             ws_id = resolved

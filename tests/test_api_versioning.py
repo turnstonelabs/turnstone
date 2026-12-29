@@ -49,6 +49,7 @@ class TestServerVersioning:
 
         mock_mgr = MagicMock()
         mock_mgr.list_all.return_value = []
+        mock_mgr.sub_agent_count = 0
         mock_mgr.max_active = 10
         app = create_app(
             workstreams=mock_mgr,

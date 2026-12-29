@@ -341,6 +341,7 @@ def node_app(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(srv_mod, "_metrics", MetricsCollector())
     mgr = MagicMock()
     mgr.list_all.return_value = []
+    mgr.sub_agent_count = 0
     mgr.max_active = 10
     return srv_mod.create_app(
         workstreams=mgr,

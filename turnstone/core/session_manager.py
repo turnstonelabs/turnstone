@@ -76,6 +76,40 @@ class SessionCapacityError(RuntimeError):
         super().__init__(f"All {max_active} slots are active")
 
 
+class SubAgentCapacityError(RuntimeError):
+    """As many sub-agents run on this node as it takes. The model that asked for one reads this.
+
+    *waiting* of them wait for a person's answer. They keep their places until it comes, and no
+    list shows them.
+    """
+
+    def __init__(self, max_active: int, waiting: int = 0) -> None:
+        waits = f", {waiting} of them waiting for an answer" if waiting else ""
+        super().__init__(
+            f"No room for another sub-agent on this node ({max_active} are running{waits}). "
+            "Do this part yourself, or try again later."
+        )
+
+
+class SubAgentFinishedError(RuntimeError):
+    """A sub-agent whose run is over can't be opened again.
+
+    Nobody would read what it did next: the conversation that started it has its answer. Its
+    history can still be read without opening it, and a copy of it is an ordinary chat.
+    """
+
+    status_code = 409
+    code = "sub_agent_finished"
+
+    def __init__(self) -> None:
+        super().__init__("This sub-agent has finished and can't be opened again.")
+
+    def as_dict(self) -> dict[str, str]:
+        """A route's answer, with the ways out that a page has and the terminal hasn't."""
+        ways_out = "Its history can still be read, and you can go on in a copy of it."
+        return {"error": f"{self} {ways_out}", "code": self.code}
+
+
 class SessionFactoryLeaseError(ValueError):
     """A session factory built a session without the slot's ``workstream_lease``.
 
@@ -506,8 +540,18 @@ class SessionManager:
 
     @property
     def count(self) -> int:
+        """The loaded workstreams that take a place here: all but the sub-agents."""
         with self._lock:
-            return len(self._workstreams)
+            return self._count_locked(sub_agents=False)
+
+    @property
+    def sub_agent_count(self) -> int:
+        """The loaded sub-agents. They have ``max_active`` places of their own."""
+        with self._lock:
+            return self._count_locked(sub_agents=True)
+
+    def _count_locked(self, *, sub_agents: bool) -> int:
+        return sum(ws.is_sub_agent is sub_agents for ws in self._workstreams.values())
 
     def lease_fence(self, ws_id: str) -> LeaseFence | None:
         """The fence a host presents when it writes ``ws_id`` directly, or ``None``.
@@ -627,7 +671,7 @@ class SessionManager:
 
     def switch(self, ws_id: str) -> Workstream | None:
         with self._lock:
-            if ws_id in self._workstreams and ws_id not in self._pending_creates:
+            if ws_id in self._visible_ids_locked():
                 self._active_id = ws_id
                 return self._workstreams[ws_id]
         return None
@@ -635,11 +679,7 @@ class SessionManager:
     def switch_by_index(self, index: int) -> Workstream | None:
         """1-based index into the creation-order list."""
         with self._lock:
-            visible = [
-                ws_id
-                for ws_id in self._order
-                if self._pending_creates.get(ws_id) is not self._workstreams.get(ws_id)
-            ]
+            visible = self._visible_ids_locked()
             if 1 <= index <= len(visible):
                 ws_id = visible[index - 1]
                 self._active_id = ws_id
@@ -647,15 +687,10 @@ class SessionManager:
         return None
 
     def index_of(self, ws_id: str) -> int:
-        """1-based creation-order index of a workstream, or 0 if absent."""
+        """1-based creation-order index of a workstream, or 0 if it isn't in the list."""
         with self._lock:
-            visible = [
-                wid
-                for wid in self._order
-                if self._pending_creates.get(wid) is not self._workstreams.get(wid)
-            ]
             try:
-                return visible.index(ws_id) + 1
+                return self._visible_ids_locked().index(ws_id) + 1
             except ValueError:
                 return 0
 
@@ -675,6 +710,7 @@ class SessionManager:
         model: str | None = None,
         client_type: str = "",
         parent_ws_id: str | None = None,
+        parent_call_id: str | None = None,
         project_id: str | None = None,
         persona: str = "",
         required_node_id: str | None = None,
@@ -692,6 +728,7 @@ class SessionManager:
             model=model,
             client_type=client_type,
             parent_ws_id=parent_ws_id,
+            parent_call_id=parent_call_id,
             project_id=project_id,
             persona=persona,
             required_node_id=required_node_id,
@@ -711,6 +748,7 @@ class SessionManager:
         model: str | None = None,
         client_type: str = "",
         parent_ws_id: str | None = None,
+        parent_call_id: str | None = None,
         project_id: str | None = None,
         persona: str = "",
         required_node_id: str | None = None,
@@ -727,6 +765,12 @@ class SessionManager:
         Raises ``SessionCapacityError`` when the manager is at capacity with
         no idle workstream to evict — callers (HTTP handlers) translate
         this to 429. An uncapped manager never raises it.
+
+        ``parent_call_id`` makes a sub-agent: the workstream that this call of ``parent_ws_id``
+        started. Sub-agents have ``max_active`` places of their own, evict nobody and are never
+        evicted: ``SubAgentCapacityError`` when those are taken. They are in no list
+        (:meth:`list_all`), nothing about them is announced, and once closed they can't be opened
+        again. ``SubAgentParentGoneError`` when the parent was deleted meanwhile.
 
         ``defer_emit_created``: when ``True``, the workstream is reserved and
         the ``emit_created`` call is skipped. The caller takes ownership of
@@ -791,6 +835,7 @@ class SessionManager:
                     user_id=user_id,
                     name=effective_name,
                     parent_ws_id=parent_ws_id,
+                    parent_call_id=parent_call_id,
                     project_id=project_id,
                     persona=persona,
                     pending=True,
@@ -814,6 +859,7 @@ class SessionManager:
                     state="creating",
                     kind=self.kind,
                     parent_ws_id=parent_ws_id,
+                    parent_call_id=parent_call_id,
                     project_id=project_id,
                     persona=persona,
                     skill_id=skill_id,
@@ -1095,7 +1141,7 @@ class SessionManager:
                     return False
                 ws._emit_created_fired = True
             try:
-                if self._event_emitter is not None:
+                if self._event_emitter is not None and not ws.is_sub_agent:
                     self._event_emitter.emit_created(ws)
             except BaseException:
                 # Publication has already crossed the durable creating→idle
@@ -1122,7 +1168,7 @@ class SessionManager:
                     ws._emit_created_fired = False
                     return False
                 self._pending_creates.pop(ws.id, None)
-                if self._active_id is None:
+                if self._active_id is None and not ws.is_sub_agent:
                     self._active_id = ws.id
             return True
 
@@ -1296,6 +1342,8 @@ class SessionManager:
         here (another request won the race), so callers run their post-load
         work exactly once.
 
+        Raises ``SubAgentFinishedError`` for a sub-agent that is loaded nowhere, and
+        ``WorkstreamLeaseHeldError`` for one that another node has.
         Returns ``None`` when the row doesn't exist, doesn't match our
         kind, or is tombstoned (``state='deleted'``). Turnstone is a
         trusted-team tool — ownership is metadata for audit/display,
@@ -1358,6 +1406,13 @@ class SessionManager:
                 # max_active (evicting an idle peer or raising).
                 if row.get("state") in unopenable:
                     return None, False
+                # Only ``create`` loads a sub-agent. One that isn't loaded here works on the node
+                # that holds its lease, or has finished, whatever state a crash left in its row.
+                if row.get("parent_call_id") is not None:
+                    holder = (self._storage.get_workstream(ws_id) or {}).get("lease_node_id")
+                    if holder and holder != self._node_id:
+                        raise WorkstreamLeaseHeldError(ws_id, holder_node_id=holder)
+                    raise SubAgentFinishedError
 
                 require_execution_node(row.get("required_node_id"), self._node_id)
 
@@ -1839,7 +1894,9 @@ class SessionManager:
             with self._lock:
                 if self._workstreams.get(ws_id) is not candidate:
                     return False
-                was_unadvertised = self._pending_creates.get(ws_id) is candidate
+                was_unadvertised = (
+                    self._pending_creates.get(ws_id) is candidate or candidate.is_sub_agent
+                )
                 candidate._lifecycle_terminal_active = True
                 self._retain_state_tail_locked(candidate)
 
@@ -2005,6 +2062,7 @@ class SessionManager:
                     else (
                         self._pending_creates.get(ws_id) is candidate
                         or ws_id in self._failed_delete_unadvertised
+                        or candidate.is_sub_agent
                     )
                 )
                 delete_event_name = name or (
@@ -2361,7 +2419,7 @@ class SessionManager:
                 self._storage.delete_workstream_override(ws_id)
             except Exception:
                 log.debug("session_mgr.override_delete_failed ws=%s", ws_id[:8], exc_info=True)
-            if self._event_emitter is not None:
+            if self._event_emitter is not None and row.get("parent_call_id") is None:
                 self._event_emitter.emit_closed(ws_id, name=str(row.get("name") or ""))
             return CloseOutcome.CLOSED
 
@@ -2745,10 +2803,11 @@ class SessionManager:
         A workstream another process took over did not close; announcing it
         would drop it from dashboards and panes while it is live there. The
         emitter's lease-retired hook runs instead, also when maintenance closed
-        the row after this copy's lease lapsed.
+        the row after this copy's lease lapsed. A sub-agent was never announced, so neither is
+        its end.
         """
         emitter = self._event_emitter
-        if emitter is None:
+        if emitter is None or ws.is_sub_agent:
             return
         if not ours:
             log.info("session_mgr.unload_owned_elsewhere ws=%s", ws.id[:8])
@@ -2955,6 +3014,10 @@ class SessionManager:
         reconciled persistence-owned ``ERROR`` state was retired, plus hidden
         delete tombstones retired after a probe proved their durable
         incarnation missing or different.
+
+        The maintenance sweep also closes the sub-agents whose run is over, once everything of
+        theirs is saved. The one-shot caller doesn't wait for that: they take no place of a
+        chat's.
         """
         check_at = time.monotonic() if now is None else now
         with self._lock:
@@ -3081,7 +3144,38 @@ class SessionManager:
                 if disposition in {"missing", "different"}:
                     self._retire_failed_persisted_delete(tombstone)
                     repaired.append(tombstone.id)
+        if not blocking:
+            self._close_finished_sub_agents()
         return repaired
+
+    def _close_finished_sub_agents(self) -> None:
+        """Close every loaded sub-agent whose run is over.
+
+        A sub-agent closes itself at the end of its run. That is refused while its last messages
+        can't be saved, and nothing else would close it before the idle timeout, if there is one.
+        """
+        with self._lock:
+            sub_agents = [
+                ws
+                for ws in self._workstreams.values()
+                if ws.is_sub_agent and self._pending_creates.get(ws.id) is not ws
+            ]
+        for ws in sub_agents:
+            with ws._lock:
+                # A worker leaves its kind behind when it gives up the slot. Without one, the
+                # first turn hasn't started yet. While something is unsaved the close would be
+                # refused, with a warning each time: the next pass looks again.
+                over = (
+                    bool(ws.worker_kind)
+                    and not ws._worker_running
+                    and not _session_persistence_blocks_retirement(ws.session)
+                )
+            if not over:
+                continue
+            try:
+                self.close(ws.id)
+            except Exception:
+                log.warning("session_mgr.sub_agent_close_failed ws=%s", ws.id[:8], exc_info=True)
 
     def close_idle(self, max_age_seconds: float) -> list[str]:
         """Close IDLE workstreams inactive for more than ``max_age_seconds``.
@@ -3258,14 +3352,24 @@ class SessionManager:
                 return None
             return ws
 
-    def list_all(self) -> list[Workstream]:
-        """Return workstreams in creation order."""
+    def list_all(self, *, include_sub_agents: bool = False) -> list[Workstream]:
+        """Return workstreams in creation order, without the sub-agents, which no list shows.
+
+        Work that must reach every session asks for those as well.
+        """
         with self._lock:
-            return [
-                self._workstreams[wid]
-                for wid in self._order
-                if wid in self._workstreams and wid not in self._pending_creates
-            ]
+            visible = self._visible_ids_locked(include_sub_agents=include_sub_agents)
+            return [self._workstreams[ws_id] for ws_id in visible]
+
+    def _visible_ids_locked(self, *, include_sub_agents: bool = False) -> list[str]:
+        """The published workstreams of :meth:`list_all`. Holds ``self._lock``."""
+        return [
+            ws_id
+            for ws_id in self._order
+            if (ws := self._workstreams.get(ws_id)) is not None
+            and self._pending_creates.get(ws_id) is not ws
+            and (include_sub_agents or not ws.is_sub_agent)
+        ]
 
     # ------------------------------------------------------------------
     # Internal — slot reservation
@@ -3278,6 +3382,7 @@ class SessionManager:
         user_id: str,
         name: str,
         parent_ws_id: str | None = None,
+        parent_call_id: str | None = None,
         project_id: str | None = None,
         persona: str = "",
         pending: bool = False,
@@ -3290,8 +3395,12 @@ class SessionManager:
         a tombstone is claimed under ``ws._lock``. Worker admission uses that
         same lock, so an IDLE workstream whose turn/command was admitted cannot
         be evicted between the hint and the terminal claim.
+
+        Sub-agents and all others count apart, ``max_active`` each. A sub-agent without a place
+        is refused at once, and none is ever a victim.
         """
         max_active = self._max_active
+        sub_agent = parent_call_id is not None
         persistence_recovery_attempted = False
         while True:
             with self._lock:
@@ -3301,23 +3410,31 @@ class SessionManager:
                     raise WorkstreamAlreadyExistsError(
                         f"workstream {ws_id!r} already tracked by SessionManager"
                     )
-                if max_active is None or len(self._workstreams) < max_active:
+                if max_active is None or self._count_locked(sub_agents=sub_agent) < max_active:
                     ws = self._install_workstream_locked(
                         ws_id,
                         user_id=user_id,
                         name=name,
                         parent_ws_id=parent_ws_id,
+                        parent_call_id=parent_call_id,
                         project_id=project_id,
                         persona=persona,
                         pending=pending,
                         reservation_token=reservation_token,
                     )
                     return ws, None
+                if sub_agent:
+                    waiting = sum(
+                        ws.is_sub_agent and ws.state is WorkstreamState.ATTENTION
+                        for ws in self._workstreams.values()
+                    )
+                    raise SubAgentCapacityError(max_active, waiting)
                 candidates = sorted(
                     (
                         candidate
                         for candidate in self._workstreams.values()
                         if candidate.session is not None
+                        and not candidate.is_sub_agent
                         and self._pending_creates.get(candidate.id) is not candidate
                         and not candidate._lifecycle_terminal_active
                         and not candidate._closed
@@ -3373,7 +3490,7 @@ class SessionManager:
                         if self._workstreams.get(victim.id) is not victim:
                             victim._lifecycle_terminal_active = False
                             restore_victim = True
-                        elif len(self._workstreams) < max_active:
+                        elif self._count_locked(sub_agents=False) < max_active:
                             # Another terminal path freed a different slot while
                             # we acquired this candidate. Do not over-evict.
                             victim._lifecycle_terminal_active = False
@@ -3397,6 +3514,7 @@ class SessionManager:
                                     user_id=user_id,
                                     name=name,
                                     parent_ws_id=parent_ws_id,
+                                    parent_call_id=parent_call_id,
                                     project_id=project_id,
                                     persona=persona,
                                     pending=pending,
@@ -3450,6 +3568,7 @@ class SessionManager:
         user_id: str,
         name: str,
         parent_ws_id: str | None = None,
+        parent_call_id: str | None = None,
         project_id: str | None = None,
         persona: str = "",
         pending: bool = False,
@@ -3486,6 +3605,7 @@ class SessionManager:
         ws.kind = self.kind
         ws.user_id = user_id
         ws.parent_ws_id = parent_ws_id if parent_ws_id else None
+        ws.parent_call_id = parent_call_id
         ws.project_id = project_id if project_id else None
         ws.persona = persona
         try:
@@ -3517,13 +3637,10 @@ class SessionManager:
         """First advertised workstream id in creation order.
 
         Caller holds ``self._lock``. Pending creates occupy capacity and order
-        slots but must never become CLI focus before lifecycle birth.
+        slots but must never become CLI focus before lifecycle birth, and a
+        sub-agent never does.
         """
-        for ws_id in self._order:
-            ws = self._workstreams.get(ws_id)
-            if ws is not None and self._pending_creates.get(ws_id) is not ws:
-                return ws_id
-        return None
+        return next(iter(self._visible_ids_locked()), None)
 
     def _remove_locked(self, ws_id: str) -> None:
         """Drop a (possibly-placeholder) workstream from tracking.

@@ -873,7 +873,7 @@ class TestRefreshWorkstreamTitle:
         # The in-memory fast path on _require_ws_access checks ws.user_id
         # before falling back to storage, so the mock returned by
         # mgr.get must carry the expected owner.
-        mock_ws = MagicMock()
+        mock_ws = MagicMock(is_sub_agent=False)
         mock_ws.user_id = "test-user"
         mock_ws.session = MagicMock()
         mock_mgr.get.return_value = mock_ws

@@ -523,7 +523,7 @@ class SessionManager:
         self, max_age_seconds: float = 2 * 60 * 60
     ) -> list[str]: ...  # hard-delete crash-abandoned hidden reservations
     def get(self, ws_id: str) -> Workstream | None: ...
-    def list_all(self) -> list[Workstream]: ...
+    def list_all(self, *, include_sub_agents: bool = False) -> list[Workstream]: ...
     def switch(self, ws_id: str) -> Workstream | None: ...
     def switch_by_index(self, index: int) -> Workstream | None: ...
     def set_state(self, ws_id, state, error_msg=""): ...
@@ -794,6 +794,14 @@ capacity slot. A command, queued send, claimed send drain, or turn admitted
 before that claim makes the candidate ineligible. The
 `turnstone_workstreams_evicted_total` counter increments only after a successful
 claim; if no safe candidate remains, creation fails at capacity.
+
+**Room for sub-agents:** A sub-agent is a workstream whose row names the call that
+started it (`parent_call_id`). Sub-agents count apart from all others, up to
+`max_workstreams` of them. One evicts nobody and is never evicted: when no place
+is free, the call that asks for it fails at once. They are in no list or count,
+and only their own `recall` finds their messages. They are deleted with their
+conversation, and can't be opened again once they have finished. `/health` and
+`/metrics` show how many run.
 
 ### CLI Workstreams
 
@@ -1964,6 +1972,7 @@ workstreams
   state       TEXT NOT NULL           -- creating | live states | closed/deleted
   kind        TEXT NOT NULL           -- interactive | coordinator
   parent_ws_id, project_id, persona, skill_id, skill_version
+  parent_call_id    TEXT              -- the parent's call that started this sub-agent
   created, updated
   lease_holder      TEXT              -- owner-lease holder (manager instance + boot)
   lease_node_id     TEXT              -- holder's node; routing hint
@@ -2187,6 +2196,7 @@ reservations, which belong to the crash-recovery path above. It removes:
 - Unnamed workstreams (`alias IS NULL`) whose conversation last changed more than
   `retention_days` days ago (default 90)
 
+A sub-agent is in neither category: it goes when its conversation does.
 Named (aliased) workstreams are never pruned by either category, nor is a row
 with a live owner lease or one last held within the category's window (the
 grace, or `retention_days`), whether its lease expired then (a holder whose

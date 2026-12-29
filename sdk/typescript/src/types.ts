@@ -521,6 +521,11 @@ export interface WorkstreamCounts {
   error?: number;
 }
 
+export interface SubAgentLoad {
+  running: number;
+  max: number;
+}
+
 export interface McpStatus {
   servers: number;
   resources: number;
@@ -533,6 +538,8 @@ export interface HealthResponse {
   uptime_seconds?: number;
   model?: string;
   workstreams?: WorkstreamCounts;
+  /** The load of sub-agents, which `workstreams` doesn't count. */
+  sub_agents?: SubAgentLoad | null;
   backend?: BackendStatus | null;
   mcp?: McpStatus | null;
 }

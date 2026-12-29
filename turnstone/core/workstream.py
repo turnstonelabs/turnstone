@@ -302,8 +302,12 @@ class Workstream:
     # Classifier reused by both interactive and coordinator managers —
     # no parallel type hierarchy.
     kind: WorkstreamKind = WorkstreamKind.INTERACTIVE
-    # Non-None for children spawned by a coordinator.
+    # Non-None for children spawned by a coordinator and for sub-agents.
     parent_ws_id: str | None = None
+    # The id of the call that started this sub-agent, in the parent's
+    # conversation; None for every other workstream. Only
+    # ``SessionManager.create`` sets it.
+    parent_call_id: str | None = None
     # The project this workstream is attached to (None = none).  Children
     # inherit the parent's project_id at spawn.
     project_id: str | None = None
@@ -435,6 +439,11 @@ class Workstream:
     def __post_init__(self) -> None:
         if not self.name:
             self.name = f"ws-{self.id[:4]}"
+
+    @property
+    def is_sub_agent(self) -> bool:
+        """Whether a call in another conversation started this one, to do a part of its work."""
+        return self.parent_call_id is not None
 
     def note_client(self) -> None:
         """A client attached to or started work in this workstream (#988).

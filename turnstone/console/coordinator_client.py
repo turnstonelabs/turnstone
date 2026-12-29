@@ -2539,8 +2539,13 @@ class CoordinatorClient:
         # in the result below.  Verdict history remains queryable
         # through the admin / audit surfaces.
         result: dict[str, Any] = {
-            # ``lease_node_id`` is an internal routing hint, not child state.
-            **{key: value for key, value in full.items() if key != "lease_node_id"},
+            # ``lease_node_id`` is an internal routing hint, not child state, and
+            # ``parent_call_id`` marks sub-agents, which a coordinator's children aren't.
+            **{
+                key: value
+                for key, value in full.items()
+                if key not in ("lease_node_id", "parent_call_id")
+            },
             "messages": _serialize_messages(
                 messages, include_provider_content=include_provider_content
             ),
