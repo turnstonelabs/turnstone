@@ -72,7 +72,9 @@ blocks only explicit danger verdicts — it is **not** a general "never lower th
 heuristic" rule. The heuristic's default for an unmatched tool is `review`, and
 letting a confident LLM upgrade that default is the feature's purpose.
 
-With `judge.model` empty, the session's own model judges its own tool calls.
+With `judge.model` empty, the session's own model judges its own tool calls. A
+sub-agent's calls are then judged by the model of the conversation at the top,
+because the calling model picks the sub-agent's.
 Setting `judge.model` keeps the judge apart from the model it judges only while
 the workstream runs on a different alias.
 
@@ -240,9 +242,10 @@ The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
      was made (in reply to the assistant, right after a tool call, while the
      assistant was working) in fixed words, so nothing but the user's own words
      stands in the list. A condition such as "don't push until I say so" holds
-     wherever it stands. A task agent's judge gets the same list.
+     wherever it stands. A sub-agent's judge gets the same list, with what the
+     user wrote or answered in the sub-agent itself behind it.
    - *Everything else*: the current turn from the newest message back, a
-     compaction's summary, a task agent's task, the tool call itself (name,
+     compaction's summary, a sub-agent's task, the tool call itself (name,
      approval label, full arguments) and what the judge looks up. It stands
      indented in a fence with a random code, and the judge is told that nothing
      in there is from the user, so a line "USER:" in a web page is not a
@@ -260,7 +263,7 @@ The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
    missing from what the judge reads. What the assistant wrote before the user
    last spoke or decided is not shown at all (its calls and their results are),
    so that a bare "yes" can't take its meaning from it. A compaction's summary
-   is cut to its share like a result, and a task agent's task only when the room
+   is cut to its share like a result, and a sub-agent's task only when the room
    is short. A reason for not approving a call is read from the stored result,
    which is cut like any tool result when it is very long. What the judge looks
    up itself is apart from this budget: each lookup gets up to a fifth of the
@@ -274,7 +277,8 @@ The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
    the cut mark ("…") in it counts. An approval of the judge's model doesn't
    stand either in a shared workstream (one in which someone besides its owner
    has spoken), or when a message was queued for the workstream or taken back
-   since the judge started. The verdict then reads "review" and says why, and it
+   since the judge started. For a sub-agent's call, both hold for the
+   conversations above it as well. The verdict then reads "review" and says why, and it
    is stored that way. With Smart Approvals the wait for the judge still runs
    in a shared workstream, and always ends with a person asked.
 
@@ -287,13 +291,14 @@ The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
    of 2,000 characters or more as a document. With Smart Approvals, keep a
    condition in a typed message, and repeat it after a compaction.
 
-   What the user types at
-   the approval prompt of a task agent's call is not in the session's list
-   either: a comment there isn't stored, and a reason for not approving reaches
-   only that agent's own judge. A comment typed when approving the call that
-   starts an agent reaches the agent's judge only when the agent is done. An
-   approval that nobody answered in time is listed like a call that the user
-   didn't approve, with a text that says so.
+   What the user types at the approval prompt of a sub-agent's call is stored in
+   the sub-agent. It reaches the judge of that one and of those below it, not of
+   the conversation above. A comment typed when approving the call that starts a
+   sub-agent goes to the sub-agent with its task, whole and as the user's words,
+   so its model and its judge know it from the first step, also when a copy of
+   the sub-agent retries the task. One comment on several such
+   calls goes to each of them. An approval that nobody answered in time is listed
+   like a call that the user didn't approve, with a text that says so.
 
    The judge's model may belong to another provider than the session's. It then
    receives what the user typed, also a message that still waits and that the
@@ -405,28 +410,26 @@ are withheld from the live surfaces (a reused call_id must never ride a stale
 `approve` into Smart Approvals) but still persist with
 `user_decision = "superseded"` so the audit trail records the judge's answer.
 
-Sub-agent (task agent) tool calls are judge-gated too. Each runs the same
-intent pipeline as its own `agent_gate` generation. Its judge reads what the
-user said in the main session, and the sub-agent's own trajectory with its task
-as the assistant's words, so a condition of the user's holds for the agent too.
-Agent-gate generations never occupy the main loop's supersede slot (parallel
-siblings would otherwise make each other's verdicts look stale); per-cycle
-generation checks enforce staleness instead, and `judge.cancel_on_approval`
-fires per gate exactly like the main loop.
+A sub-agent's tool calls are judged as well. It is a workstream of its own, so
+they go through the same intent pipeline there. Its judge reads what the user
+said in the conversation at the top, and to every sub-agent on the way down to
+it, so a condition of the user's holds for its calls too. Its task, which another
+model wrote, stands apart from that as the assistant's words, so a task that puts
+words into the user's mouth is not taken for their request, neither there nor in a
+copy of the sub-agent.
 
-Several parallel task agents can therefore leave several approval cycles live
-on one workstream. Each cycle owns its event, result, verdict set, and
-`cycle_id`; a decision targets exactly one cycle by `cycle_id` or member
-`call_id` (selector-less legacy clients resolve the oldest). Workstream Stop or
-close performs a workstream-wide denial sweep over all cycles belonging to the
-cancelled operation. A force-cancel successor's newly registered cycle carries
-a fresh operation witness and is not accidentally denied by the predecessor's
-late sweep.
+Its question also shows in every workstream above it, so several approval cycles
+can be live in one conversation. Each cycle owns its event, result, verdict set,
+and `cycle_id`; a decision targets exactly one cycle by `cycle_id` or member
+`call_id` (selector-less legacy clients resolve the oldest). Stop or close denies
+every cycle belonging to the cancelled operation, those of the sub-agents below
+included. A force-cancel successor's newly registered cycle carries a fresh
+operation witness and is not accidentally denied by the predecessor's late sweep.
 
-A task agent's gate moves the workstream state as the main loop's does. With
-several gates open, the workstream is in `attention` while any of them waits
-on a person, else in `evaluation` while any waits on the judge, and back in
-`running` once the last one closes.
+While a sub-agent waits, the workstreams above it show that. With several open
+questions, a workstream is in `attention` while any of them waits on a person,
+else in `evaluation` while any waits on the judge, and back in `running` once the
+last one closes.
 
 ---
 
@@ -713,11 +716,11 @@ of Anthropic's do, a resolved effort turns thinking on for every judged result.
 The request carries no temperature, whatever the alias sets: the Anthropic API
 version Turnstone uses refuses one. The judge reads untrusted output, so that
 output can push each verdict toward the cap, and each judged result can take up
-to `judge.output_guard_llm_timeout`. The main loop judges up to four results of
-a batch at once; a task agent judges its results one at a time. To bound the
-cost and the wait, give the guard alias a smaller `max_tokens` and a low effort;
-`none` turns thinking off on a model that takes a fixed budget, but an adaptive
-model still thinks under `none`, at its own default effort.
+to `judge.output_guard_llm_timeout`. Up to four results of a batch are judged at
+once, a sub-agent's like a conversation's. To bound the cost and the wait, give
+the guard alias a smaller `max_tokens` and a low effort; `none` turns thinking
+off on a model that takes a fixed budget, but an adaptive model still thinks
+under `none`, at its own default effort.
 
 ### Merge semantics (heuristic + LLM judge)
 

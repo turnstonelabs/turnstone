@@ -70,6 +70,10 @@ class SubAgentLink:
         """End the link: the run is over, or was given up.  Its questions are closed by then."""
         self._above = None
 
+    def say_started(self, context_window: int) -> None:
+        """Let the stream above name this sub-agent before its first reply does.  A terminal has
+        nothing to show for it."""
+
     def _tell_above(self, what: str, tell: Callable[[Any], object]) -> None:
         """Run *tell* with the UI above; a failure is logged and goes no further."""
         above = self._above
@@ -118,6 +122,10 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
         if above is not None:
             above.remove_sub_agent(self)
             above.clear_agent_transients(self._task_call_id, generation=self._generation)
+
+    def say_started(self, context_window: int) -> None:
+        reading = {"type": "status", "prompt_tokens": 0, "context_window": context_window}
+        self._tell_above("start", lambda above: self._repeat(above, reading))
 
     # -- what the stream above shows -----------------------------------------
 

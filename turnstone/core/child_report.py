@@ -8,6 +8,7 @@ list can't either: a compaction puts a summary where the answer was.
 from __future__ import annotations
 
 import collections
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -34,6 +35,11 @@ _RESUME_SOURCE = "compaction_resume"
 
 # The tool whose result can say more about its own actions than its name does.
 _AGENT_TOOL = "task_agent"
+
+# What the report on a sub-agent quotes of its model begins with one of these, and comes last.
+_LAST_WORDS = "Its last words: "
+EARLIER_ANSWERS = "What it had answered: "
+_QUOTED = re.compile(f"\n(?:{_LAST_WORDS}|{EARLIER_ANSWERS}).*", re.DOTALL)
 
 # A model can put a whole call where a tool's name belongs, and make up a new name for every call.
 _TOOL_NAME_CAP = 128
@@ -73,13 +79,17 @@ class ChildReport:
 
     ``outcome`` says how it ended, as in "it did not finish: it was stopped".  ``account`` says what
     it completed, what failed, what had no effect and what is UNKNOWN, and ends with its last words,
-    if any.
+    if any.  ``effects`` is the account without what a model wrote, here or further down.
+    ``effect_status`` sums it up for the call that a sub-agent ran for: UNKNOWN if anything is in
+    doubt, else PARTIAL if it did anything.
     """
 
     answers: tuple[str, ...]
     finished: bool
     outcome: str = ""
     account: str = ""
+    effects: str = ""
+    effect_status: EffectStatus | None = None
 
 
 # No rows mean that nobody can say what the child did, not that it did nothing.
@@ -88,6 +98,8 @@ NO_RECORD = ChildReport(
     False,
     outcome="did not finish: no messages are stored for it",
     account="What it did, if anything, is UNKNOWN.",
+    effects="What it did, if anything, is UNKNOWN.",
+    effect_status=EffectStatus.UNKNOWN,
 )
 
 
@@ -207,9 +219,19 @@ def _unfinished(turns: Sequence[Turn], answers: tuple[str, ...]) -> ChildReport:
         # No proof that it did nothing: a Retry removes the rows of what it did before.
         since = " since it last answered" if answers else ""
         lines.append(f"Its record shows no tool call{since}.")
-    if last_words:
-        lines.append(f"Its last words: {last_words}")
-    return ChildReport(answers, False, outcome=outcome, account="\n".join(lines))
+    account = "\n".join(lines)
+    in_doubt = effects[EffectStatus.UNKNOWN] or effects[None]
+    # What it did before an answer isn't in the account.
+    did_something = answers or effects[EffectStatus.COMMITTED] or effects[EffectStatus.PARTIAL]
+    status = EffectStatus.PARTIAL if did_something else EffectStatus.NONE
+    return ChildReport(
+        answers,
+        False,
+        outcome=outcome,
+        account=f"{account}\n{_LAST_WORDS}{last_words}" if last_words else account,
+        effects="\n".join(_QUOTED.sub("", line) for line in lines),
+        effect_status=EffectStatus.UNKNOWN if in_doubt else status,
+    )
 
 
 def _tool_name(call: ToolCall | None) -> str:

@@ -19,7 +19,13 @@ from tests._session_helpers import mock_completion_result as _mock_result
 from tests.test_turn_clock import _preparer
 from turnstone.core.admission import ModelAdmission
 from turnstone.core.deadline import DeadlineExceededError
-from turnstone.core.judge import IntentJudge, IntentVerdict, JudgeConfig, evaluate_heuristic
+from turnstone.core.judge import (
+    TASK_SOURCE,
+    IntentJudge,
+    IntentVerdict,
+    JudgeConfig,
+    evaluate_heuristic,
+)
 from turnstone.core.model_backend_auth import BackendAuthUnavailableError
 from turnstone.core.model_registry import ModelConfig
 from turnstone.core.model_turn import ModelLane, ResolvedModelBinding
@@ -2607,6 +2613,17 @@ class TestWhatASessionGivesTheJudge:
         assert "every push" not in read[1].context
         assert "SUMMARY OF THIS AGENT'S WORK SO FAR, written by the agent:" in read[1].context
         assert "[Conversation summary]" not in read[1].context
+
+    def test_an_agent_that_another_one_started_has_its_own_task_and_no_summary_yet(self) -> None:
+        def task(text: str) -> dict[str, Any]:
+            return _user(text, _source=TASK_SOURCE)
+
+        started = [_user(ASK), task("Port it all."), *_summary("Half done."), _says("Now a part.")]
+        read = _read_by_judge([*started, task("Port one file."), _says("Reading.")])
+        assert read.entries == [f"1.\n{ASK}"]
+        assert read.fenced[0].startswith("TASK OF THIS AGENT") and "Port one file." in read.context
+        for other in ("Port it all.", "Half done.", "Now a part."):
+            assert other not in read.context
 
 
 class TestArgBudget:

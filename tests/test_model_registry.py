@@ -5471,13 +5471,15 @@ def _make_manager(
         ui_factory=lambda ws: MagicMock(),
         session_factory=session_factory,
     )
-    return SessionManager(
+    manager = SessionManager(
         adapter,
         storage=storage if storage is not None else MagicMock(),
         max_active=10,
         event_emitter=adapter,
         model_validator=model_validator,
     )
+    adapter.attach(manager)
+    return manager
 
 
 class TestWorkstreamModelParam:

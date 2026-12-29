@@ -328,8 +328,9 @@ class TurnMeta:
     ASSISTANT turns, ``"native_tokens"`` (the provider-native lane's replay cost, see
     :data:`NATIVE_TOKENS_META_KEY`).
     Two keys live in memory only, for the compactions of one run: ``"said"`` (what the user said, as
-    turns: all that a summary quotes, or on an ASSISTANT turn that they refused its calls) and
-    ``"comment"`` (a USER turn typed with an approval, which adds to the message before it).
+    turns: all that a summary quotes, a sub-agent's task in front, or on an ASSISTANT turn that they
+    refused its calls) and ``"comment"`` (a USER turn typed with an approval, which adds to the
+    message before it).
     Storage-backed canonical loads also carry ``"storage_attachment_ids"`` (the
     raw ordered row ref-list used only to make fork retention fail-closed) and,
     on TOOL turns, ``"acting_principal"`` (the principal whose turn executed

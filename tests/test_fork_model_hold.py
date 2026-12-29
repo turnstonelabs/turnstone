@@ -126,6 +126,7 @@ def fork_app(tmp_db: str) -> Iterator[tuple[TestClient, SessionManager, ModelReg
         model_validator=registry.has_alias,
         default_alias_reader=lambda: registry.default,
     )
+    adapter.attach(mgr)
     handler = make_create_handler(
         SessionEndpointConfig(
             permission_gate=None,

@@ -107,7 +107,9 @@ human approval decision. The default `0` disables passive timeout denial: the
 workstream waits until an authorized user approves or rejects the request, or
 until the workstream is cancelled or closed. Set `3600` to restore the previous
 one-hour behavior. When the time is up, the call doesn't run, and the model
-reads that nobody answered.
+reads that nobody answered. A sub-agent's question waits by the same rule, and
+the sub-agent keeps its place on the node meanwhile (see
+[task_agent](tools.md#task_agent)).
 
 The value is captured when each approval batch begins. A hot reload therefore
 affects the next approval without changing the deadline of a request already
@@ -394,18 +396,28 @@ provider-side mechanics (Anthropic `thinking`, OpenAI Responses
 `reasoning` + `include=["reasoning.encrypted_content"]`, synthetic
 `reasoning_text` for Chat Completions / vLLM / llama.cpp / Gemini-compat).
 
-### Task agent overrides
+### Sub-agents
 
-`task_agent` sub-sessions resolve independently from the conversation model
-so operators can pick a cheaper/faster model for autonomous loops:
+A `task_agent` call starts a sub-agent, a workstream of its own. Its model is
+resolved apart from the conversation's, so operators can pick a cheaper or
+faster one for such work:
 
 | Setting | Purpose |
 |---------|---------|
-| `model.task_alias` | Alias used for `task_agent` sub-sessions. Falls back to `[model].task_model` in config.toml, then `[model].agent_model`, then the session's active model. When the alias isn't loaded, `task_agent` refuses the call before asking for approval instead of using another model. |
+| `model.task_alias` | Alias used for sub-agents. Falls back to `[model].task_model` in config.toml, then `[model].agent_model`, then the session's active model. When the alias isn't loaded, `task_agent` refuses the call before asking for approval instead of using another model. |
 | `model.task_effort` | Reasoning effort for `task_agent`. Empty string means "inherit from the session". |
+| `tools.agent_max_turns` | How many rounds of tool calls a sub-agent may take, `-1` (the default) for no limit. One that wants more ends there as unfinished, and the model that started it reads what it did up to then. |
 
-Both are live-editable from the Settings tab and take effect on the
-next sub-agent invocation — no restart required.
+All are live-editable from the Settings tab and take effect on the next
+sub-agent invocation — no restart required.
+
+A conversation's sub-agents can start their own, and those can't start any, so
+one conversation can have 4 + 16 of them at work. A node runs at most
+`server.max_workstreams` sub-agents at a time, counted apart from its other
+workstreams. A call without room fails at once with a message to the model;
+nothing waits and no other workstream makes room. With a low
+`server.max_workstreams`, a turn that starts many at once gets refusals: with 3,
+the fourth call fails. `/health` and the metrics show how many are running.
 
 ### web_fetch model
 

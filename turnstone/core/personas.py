@@ -16,12 +16,11 @@ The five keys (all-or-none — a partial stamp is corruption, not a fallback):
   decides soft vs hard; a set that names ``bash`` holds ``bash_output`` and
   ``kill_shell`` too, see :func:`with_companion_tools`)
 - ``persona_mcp``      — ``"1"``/``"0"``: whether the workstream talks to MCP
-  at all (session-wide, including task-agent merges)
+  at all (session-wide)
 - ``persona_memory``   — ``"1"``/``"0"``: whether the persona's own hands get
   memory (immutable index, live pointers, nudges, and the memory tool).
-  Production task agents are memory-disabled in 1.8 regardless of a child
-  persona's flag; their persona can only narrow the final production lane
-  (follow-up: #1017).
+
+A sub-agent has the persona that its call names, whole, or else its parent's.
 
 Workstreams with none of the keys predate personas (or were created against a
 pre-seed database) and keep legacy behaviour — byte-identical to the

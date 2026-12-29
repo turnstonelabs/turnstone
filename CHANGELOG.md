@@ -13,6 +13,65 @@ retired. See [the release process](docs/releasing.md).
 
 ## [2026-12-29]
 
+### Changed
+
+- **Sub-agents are workstreams of their own.** A `task_agent` call starts one next
+  to the conversation, waits for it and returns its last message. [Its
+  documentation](docs/tools.md#task_agent) has the details. Before you upgrade:
+  - **Upgrade all processes that share a database together.** An older node lists
+    sub-agents as conversations, and when it deletes a conversation, they stay
+    behind in no list.
+  - **Allow `web_fetch` and `web_search` with a tool policy where nobody
+    watches**, if you haven't yet. Sub-agents ask for both, as task agents have
+    since 2026-12-25, except in a run that approves everything. Tool policies and
+    both judges treat their calls like a conversation's. A sub-agent that nobody
+    answers keeps its place on the node, for ever while
+    `tools.approval_timeout_seconds` is 0.
+  - **Look at your personas.** One that a call names brings its own tools, MCP and
+    memory settings, also those that the conversation lacks. It used to narrow the
+    conversation's tools.
+  - **Look at runs that approve everything and that a narrow persona keeps
+    harmless.** They run with `--skip-permissions`, `tools.skip_permissions`, a
+    schedule's or workstream's `auto_approve`, or a gateway's `--auto-approve`, or
+    a watch reopened the conversation and nobody is in it. If the persona has
+    `task_agent`, a call can name another persona for its sub-agent and so reach
+    that persona's tools, `bash` for example, and nobody is asked. Leave
+    `task_agent` out of such a persona, or deny it with a tool policy, which then
+    holds for every conversation.
+  - **Check the limits.** A node runs as many sub-agents at a time as
+    `server.max_workstreams` says, counted apart from its other workstreams, and
+    refuses the next one. A conversation's sub-agents can start their own, and
+    those can't start any.
+  - **Plan for a larger database.** It keeps all that a sub-agent did, as long as
+    the conversation: about 50 KB for a small job, 0.4 MB for a long one, and up
+    to 4 MB for each picture. It used to keep 3 KB.
+  - **Let programs read the steps elsewhere.** `/history` has no `agent_steps` any
+    more. The result of the call names the sub-agent as `agent_ws_id`, and that
+    one's `/history` has them. Its audit, verdict and usage rows carry its own id
+    too.
+
+  What else changes:
+  - **open** on its card shows a sub-agent in a tab beside the conversation. While
+    it works you can read along, write to it and answer its questions, which show
+    in the conversation too. Afterwards **Go on in a copy** makes a conversation
+    of it. Its steps outlast a reload and a restart, and a fork shows them as long
+    as the original keeps the call.
+  - Without a named persona it has the conversation's, text included. The
+    conversation's skill comes along only when the call names it.
+  - It has `memory`, `skills`, `watch` and more where its persona has them, and
+    may start sub-agents itself.
+  - The same work costs more tokens: a sub-agent with every tool is offered 19
+    instead of 13, with twice the text, and a prompt cache saves less.
+  - Calls made in one reply run side by side, and one question covers them.
+  - A comment typed when approving the start of a sub-agent, "yes, but don't push"
+    for example, reaches its model with the task, and its judge. Both used to
+    learn nothing of it.
+  - At `tools.agent_max_turns`, or when its last reply is cut short, it ends as
+    unfinished. That used to pass for an answer.
+  - When it is stopped, the call says what was done, what failed and what is
+    UNKNOWN. Ctrl-C in the terminal now stops a single one too.
+  - The tool calls of a conversation no longer include those of its sub-agents.
+
 ### Fixed
 
 - **A deleted conversation takes its watches along (#1649).** Their commands ran

@@ -33,6 +33,12 @@ Action-name conventions (non-exhaustive — grep
                         ``prompt_policy``, ``setting``, ``token``,
                         ``conversation``, ``memory``, ``org``.
 
+    workstream.*        lifecycle of a node's workstreams
+                        (``workstream.opened`` / ``.closed`` /
+                        ``.deleted``), and
+                        ``workstream.sub_agent_started`` on the one that
+                        started it, with the sub-agent's ``ws_id``.
+
     mcp_server.oauth.*  OAuth-MCP delegated authorization events
                         (``mcp_server.oauth.client_secret_set`` from
                         admin handlers when the operator stores or

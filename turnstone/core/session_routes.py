@@ -1523,7 +1523,7 @@ def make_cancel_handler(
         # attributed sweep; an incompatible custom UI is logged without
         # weakening the workstream cancel itself.
         try:
-            session.cancel()
+            session.cancel(auth_user_id(request))
         except Exception:
             log.debug("ws.cancel.session_failed ws=%s", ws_id[:8], exc_info=True)
         try:
@@ -6453,9 +6453,10 @@ def make_send_handler(cfg: SessionEndpointConfig) -> Handler:
             )
 
         if not ok:
-            if ws._closed:
+            if ws._closed or getattr(session_now, "_queue_closed", False) is True:
                 # ``send`` refused because the workstream closed between our
-                # resolution and the dispatch — a ``queue_full`` here would
+                # resolution and the dispatch, or is a sub-agent that closes
+                # now that its work is done — a ``queue_full`` here would
                 # tell the client to retry a workstream whose very next
                 # resolution 404s.  Mirror the resolution miss instead.
                 return JSONResponse({"error": cfg.not_found_label}, status_code=404)

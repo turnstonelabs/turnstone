@@ -1241,6 +1241,19 @@ class TestTaskAgentStreamAbort:
         provider.create_streaming.assert_not_called()
         assert session._parallel_model_cancel_scopes == {}
 
+    def test_a_stopped_batchs_late_call_starts_no_sub_agent(self, tmp_db):
+        """The same through the real ``_exec_sub_agent``."""
+        session = _make_session()
+        session._sub_agents = runner = MagicMock()
+        item = {
+            **session._prepare_task("late-agent", {"prompt": "inspect"}),
+            **self._stopped_batch(session),
+        }
+        with contextlib.suppress(GenerationCancelled):
+            session._exec_sub_agent(item)
+        runner.start.assert_not_called()
+        assert session._parallel_model_cancel_scopes == {}
+
     def test_a_stopped_batchs_late_web_fetch_never_fetches(self, tmp_db):
         """The same through the real ``_exec_web_fetch``: a fetch of a stopped
         batch that starts late fetches nothing."""
@@ -3357,7 +3370,7 @@ class TestSendGenerationInitializationPublication:
         prior_messages = tuple(session.messages)
         prior_cache = {("successor", (False, False, False)): {"content": "live"}}
         prior_partial = {"role": "assistant", "content": "successor partial"}
-        session._notify_count = 7
+        prior_budget = session._notify_budget
         session._generation_abandoned = True
         session._compaction_advised = True
         session._cancelled_partial_msg = prior_partial
@@ -3389,7 +3402,7 @@ class TestSendGenerationInitializationPublication:
             )
 
         assert tuple(session.messages) == prior_messages
-        assert session._notify_count == 7
+        assert session._notify_budget is prior_budget
         assert session._generation_abandoned is True
         assert session._compaction_advised is True
         assert session._cancelled_partial_msg is prior_partial

@@ -390,7 +390,8 @@ class WorkstreamProjectVisibility:
       link behind by design — no row, no privacy to enforce).
     * Non-private visibility → visible (trusted-team default).
     * Private → the workstream's own creator, the project owner, or a
-      project member; anonymous callers fail closed.
+      project member; anonymous callers fail closed. A sub-agent has its
+      conversation's creator, which :meth:`row_visible` looks up.
     * A storage failure while resolving a project fails closed (treated
       as private-and-not-a-member) rather than leaking on a blip.
 
@@ -522,6 +523,31 @@ class WorkstreamProjectVisibility:
         than leaking on a blip.
         """
         return self.ws_visibility(project_id, ws_owner=ws_owner) is True
+
+    def row_visible(self, row: dict[str, Any]) -> bool:
+        """:meth:`ws_visible` for one stored row; every check that takes any id goes by it.
+
+        A sub-agent's own row names the person whose turn started it, who may have left the
+        project since. The creator that counts is that of its conversation.
+        """
+        project_id = row.get("project_id") or ""
+        if project_id and row.get("parent_call_id") is not None and not self._bypass:
+            try:
+                row = conversation_row(self._resolve_storage(), row)
+            except Exception:
+                log.warning("a sub-agent's conversation could not be read", exc_info=True)
+                return False
+        return self.ws_visible(project_id, ws_owner=row.get("user_id") or "")
+
+
+def conversation_row(storage: Any, row: dict[str, Any]) -> dict[str, Any]:
+    """The conversation that *row* belongs to: the one a sub-agent works for, else *row* itself.
+
+    Empty when a row on the way up is gone, so that nobody counts as its creator.
+    """
+    while row.get("parent_call_id") is not None:
+        row = storage.get_workstream(row["parent_ws_id"]) or {}
+    return row
 
 
 def ensure_project_attachable(

@@ -151,21 +151,25 @@ SSE events are deserialized into typed dataclasses. Use `event.type` to discrimi
 | `user_turn` | `UserTurnEvent` | `ws_id`, `content`, `attachments`, `sender`, `source`, `client_send_ids`, `_event_id` |
 | `content` | `ContentEvent` | `text` |
 | `reasoning` | `ReasoningEvent` | `text` |
-| `tool_info` | `ToolInfoEvent` | `items` |
-| `approve_request` | `ApproveRequestEvent` | `cycle_id`, `items` |
-| `tool_result` | `ToolResultEvent` | `call_id`, `name`, `output`, `is_error`, `preview`, `accepted`, `effect_status`, `_event_id` |
-| `tool_output_chunk` | `ToolOutputChunkEvent` | `call_id`, `chunk` |
+| `tool_info` | `ToolInfoEvent` | `items`, `agent_ws_id` |
+| `approve_request` | `ApproveRequestEvent` | `cycle_id`, `items`, `agent_ws_id` |
+| `tool_result` | `ToolResultEvent` | `call_id`, `name`, `output`, `is_error`, `preview`, `accepted`, `effect_status`, `agent_ws_id`, `_event_id` |
+| `tool_output_chunk` | `ToolOutputChunkEvent` | `call_id`, `chunk`, `agent_ws_id` |
 | `status` | `StatusEvent` | `prompt_tokens`, `total_tokens`, `pct`, `effort`, `cache_creation_tokens`, `cache_read_tokens` |
 | `error` | `ErrorEvent` | `message` |
 | `info` | `InfoEvent` | `message` |
 | `stream_end` | `StreamEndEvent` | — |
 | `state_change` | `StateChangeEvent` | `state` ∈ `running`/`thinking`/`attention`/`evaluation`/`idle`/`error` |
 | `in_progress_snapshot` | `InProgressSnapshotEvent` | `content`, `reasoning` (one-shot mid-stream refresh resume) |
-| `agent_context` | `AgentContextEvent` | `parent_call_id`, `prompt_tokens`, `context_window` (replace the latest reading for a running task agent; discard it on the matching `tool_result`) |
-| `compaction` | `CompactionEvent` | `target`, `parent_call_id`, `compaction_id`, `phase`, `ok`, `notice`; events without `target` are workstream events, while `task_agent` is transient nested progress and omits its private `summary` |
-| `approval_resolved` | `ApprovalResolvedEvent` | `cycle_id`, `call_ids`, `approved`, `feedback`, `always` |
+| `agent_context` | `AgentContextEvent` | `parent_call_id`, `agent_ws_id`, `prompt_tokens`, `context_window` (replace the latest reading for a running sub-agent; discard it on the matching `tool_result`) |
+| `compaction` | `CompactionEvent` | `target`, `parent_call_id`, `agent_ws_id`, `compaction_id`, `phase`, `ok`, `notice`; events without `target` are workstream events, while `task_agent` is that of a sub-agent and omits the `summary` |
+| `approval_resolved` | `ApprovalResolvedEvent` | `cycle_id`, `call_ids`, `approved`, `feedback`, `always`, `agent_ws_id` |
 | `cancelled` | `CancelledEvent` | — |
 | `history_resync` | `HistoryResyncEvent` | `reason`, optional `ws_id` |
+
+`agent_ws_id` names the sub-agent that an event is about: on the events of one
+that works for this workstream, and on the accepted result of a `task_agent`
+call. It is empty (Python) or absent (TypeScript) on everything else.
 
 The Python server `send()` and console `coordinator_send()` methods accept an
 optional `client_send_id`; TypeScript `send()` accepts the equivalent

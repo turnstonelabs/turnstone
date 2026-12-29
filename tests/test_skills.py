@@ -1918,6 +1918,7 @@ class TestSkillConfigAppliedToWorkstream:
             session_factory=_session_factory,
         )
         mgr = SessionManager(adapter, storage=storage, max_active=10, event_emitter=adapter)
+        adapter.attach(mgr)
 
         # Build the same lifted create handler the production app
         # mounts so this fixture exercises the make_create_handler

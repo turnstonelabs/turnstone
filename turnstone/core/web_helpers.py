@@ -550,8 +550,8 @@ def resolve_workstream_owner(
     is still not enforced here. The one row-level check this performs
     is PROJECT tenancy: a workstream attached to a *private* project is
     only reachable by the project's owner/members, the workstream's own
-    creator, and service-scope callers — everyone else, admins included,
-    gets a 403 (see
+    creator (for a sub-agent: its conversation's), and service-scope
+    callers — everyone else, admins included, gets a 403 (see
     :class:`turnstone.core.auth.WorkstreamProjectVisibility`). Returns
     ``(owner_user_id, None)`` on success — the persisted owner id,
     which attachments should be filed under so existing storage shape
@@ -586,23 +586,19 @@ def resolve_workstream_owner(
 
     from turnstone.core.auth import WorkstreamProjectVisibility
 
-    caller = auth_user_id(request)
-    owner: str | None = None
-    project_id = ""
-
-    if resolved_row is not None:
-        if resolved_row.get("state") == "creating":
-            return "", _JSONResponse({"error": not_found_label}, status_code=404)
-        owner = resolved_row.get("user_id") or ""
-        project_id = resolved_row.get("project_id") or ""
-    elif mgr is not None:
+    row = resolved_row
+    if row is None and mgr is not None:
         ws_mem = mgr.get(ws_id)
         if ws_mem is not None:
-            owner = ws_mem.user_id or ""
             raw_pid = getattr(ws_mem, "project_id", "")
-            project_id = raw_pid if isinstance(raw_pid, str) else ""
+            row = {
+                "user_id": ws_mem.user_id,
+                "project_id": raw_pid if isinstance(raw_pid, str) else "",
+                "parent_ws_id": getattr(ws_mem, "parent_ws_id", None),
+                "parent_call_id": getattr(ws_mem, "parent_call_id", None),
+            }
 
-    if owner is None:
+    if row is None:
         # Not in memory — storage resolves persisted-but-not-loaded rows.
         from turnstone.core.storage import get_storage
 
@@ -618,20 +614,16 @@ def resolve_workstream_owner(
                 {"error": "workstream could not be read", "code": WORKSTREAM_UNREADABLE_CODE},
                 status_code=503,
             )
-        if row is None or row.get("state") == "creating":
-            return "", _JSONResponse({"error": not_found_label}, status_code=404)
-        owner = row.get("user_id") or ""
-        project_id = row.get("project_id") or ""
+    if row is None or row.get("state") == "creating":
+        return "", _JSONResponse({"error": not_found_label}, status_code=404)
 
-    if project_id:
-        visibility = WorkstreamProjectVisibility.for_request(request)
-        if not visibility.ws_visible(project_id, ws_owner=owner):
-            return "", _JSONResponse(
-                {"error": "Forbidden: workstream belongs to a private project"},
-                status_code=403,
-            )
+    if not WorkstreamProjectVisibility.for_request(request).row_visible(row):
+        return "", _JSONResponse(
+            {"error": "Forbidden: workstream belongs to a private project"},
+            status_code=403,
+        )
 
-    return owner or caller, None
+    return row.get("user_id") or auth_user_id(request), None
 
 
 def parse_cors_origins() -> list[str] | None:

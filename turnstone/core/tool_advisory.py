@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 # Priority constants
 PRIORITY_IMPORTANT: Final = "important"
 PRIORITY_NOTICE: Final = "notice"
+# A comment typed when approving the start of a sub-agent.  No prefix gives it.
+PRIORITY_APPROVAL: Final = "approval"
 
 
 def parse_priority(text: str) -> tuple[str, str]:
@@ -57,6 +59,15 @@ _USER_INTERJECTION_NOTICE_PREAMBLE: Final = (
 _USER_INTERJECTION_IMPORTANT_PREAMBLE: Final = (
     "The user sent a message while you were working. You MUST address this before continuing."
 )
+# A condition holds for all of the work.  "Address this" could end it with a text reply.
+_USER_INTERJECTION_APPROVAL_PREAMBLE: Final = (
+    "The user approved this task with a comment. Keep to it while you work."
+)
+_USER_INTERJECTION_PREAMBLES: Final = {
+    PRIORITY_NOTICE: _USER_INTERJECTION_NOTICE_PREAMBLE,
+    PRIORITY_IMPORTANT: _USER_INTERJECTION_IMPORTANT_PREAMBLE,
+    PRIORITY_APPROVAL: _USER_INTERJECTION_APPROVAL_PREAMBLE,
+}
 _USER_INTERJECTION_BODY_MARKER: Final = "\n\nUser message: "
 
 
@@ -187,15 +198,11 @@ def render_user_interjection(message: str, priority: str) -> str:
     """Frame a queued user *message* as user-authored operator context.
 
     Returns ``"{preamble}\\n\\nUser message: {message}"`` — the preamble varies
-    by *priority* (``important`` → must-address; otherwise → incorporate-if-
-    relevant).  Used by ``ChatSession._collect_advisories`` when turning a
+    by *priority* (``important`` → must-address; ``approval`` → keep to it;
+    otherwise → incorporate-if-relevant).  Used by ``ChatSession._collect_advisories`` when turning a
     drained queued message into a ``user_interjection`` system turn.
     """
-    preamble = (
-        _USER_INTERJECTION_IMPORTANT_PREAMBLE
-        if priority == PRIORITY_IMPORTANT
-        else _USER_INTERJECTION_NOTICE_PREAMBLE
-    )
+    preamble = _USER_INTERJECTION_PREAMBLES.get(priority, _USER_INTERJECTION_NOTICE_PREAMBLE)
     return f"{preamble}{_USER_INTERJECTION_BODY_MARKER}{message}"
 
 

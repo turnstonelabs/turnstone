@@ -1,20 +1,20 @@
 {
   "name": "task_agent",
-  "description": "Delegate a general-purpose task to an autonomous sub-agent and get its final answer back. All context must be in the prompt: it sees none of this conversation. By default it can read, write, edit and search files, run commands and use the web; it has no memory or conversation history, cannot set up watches or change skills, and cannot delegate further. skill adds a procedure for the task; persona sets its identity and limits it to that persona's tools. Both are optional.",
+  "description": "Hand a self-contained piece of work to a sub-agent and get its final message back. It sees none of this conversation, so put everything it needs in the prompt, and say what its last message must contain. It works on the same files, with your persona and tools unless you name a persona, and it asks for approval by the same rules. If you were given a task yourself, hand on parts of it, never the whole. skill adds a procedure; model runs it on another model.",
   "parameters": {
     "type": "object",
     "properties": {
       "prompt": {
         "type": "string",
-        "description": "Complete task description for the sub-agent."
+        "description": "The task, complete in itself: what to do, where to look, what you already know, and what its last message must contain."
       },
       "skill": {
         "type": "string",
-        "description": "Optional skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity."
+        "description": "Optional skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. It has your own skill, and the scripts that come with that, only if you name it here."
       },
       "persona": {
         "type": "string",
-        "description": "Optional persona name: sets the sub-agent's identity (base system prompt) and limits it to that persona's tools. Omit for the default autonomous task-agent identity."
+        "description": "Optional persona name. Gives the sub-agent that persona's role and that persona's own tools, which can be more or fewer than yours. Omit it to give the sub-agent yours."
       },
       "model": {
         "type": "string",

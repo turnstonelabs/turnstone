@@ -156,6 +156,20 @@ def test_a_step_that_asks_nobody_does_not_wait_behind_an_open_prompt(
     assert "  - ⚙ read_file: r1" in shown
 
 
+def test_one_call_that_needs_approval_makes_the_batch_ask(
+    make_terminal: Callable[..., _Terminal],
+) -> None:
+    """A reading that needs none stands beside a command in the same reply."""
+    terminal = make_terminal()
+    batch = [{**_call("r1", "read_file"), "needs_approval": False}, _call("c1")]
+
+    with patch("builtins.input", return_value="n") as prompt:
+        assert terminal.g.approve_tools(batch) == (False, None)
+
+    prompt.assert_called_once()
+    assert "Allow bash?" in prompt.call_args.args[0]
+
+
 def test_a_stopped_step_does_not_run(make_terminal: Callable[..., _Terminal]) -> None:
     """Whether it would have asked somebody or not."""
     terminal = make_terminal()

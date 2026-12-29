@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Receive, Scope, Send
 
     from turnstone.core.personas import PersonaSnapshot
+    from turnstone.core.sub_agents import SubAgentRunner
     from turnstone.core.workstream_lease import WorkstreamLease
 
 # ---------------------------------------------------------------------------
@@ -574,6 +575,17 @@ class SubAgentWebUI(SubAgentUI, WebUI):
         include_content: bool,
     ) -> None:
         """Nothing on the node's stream: the workstream above shows that this one waits."""
+
+
+def workstream_ui(ws: Workstream) -> WebUI:
+    """The web UI of *ws*, which for a sub-agent is one that shows in the workstream above it."""
+    kind_of_ui = SubAgentWebUI if ws.is_sub_agent else WebUI
+    return kind_of_ui(
+        ws_id=ws.id,
+        user_id=ws.user_id,
+        kind=ws.kind,
+        parent_ws_id=ws.parent_ws_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2825,8 +2837,7 @@ async def _interactive_create_validate_request(
             storage=_rstorage,
         )
         source_project = str(_src_row.get("project_id") or "")
-        source_owner = str(_src_row.get("user_id") or "")
-        if not visibility.ws_visible(source_project, ws_owner=source_owner):
+        if not visibility.row_visible(_src_row):
             # Match the ordinary missing-row shape so a guessed id is not a
             # private-project existence oracle.
             return JSONResponse({"error": "Workstream not found"}, status_code=404)
@@ -3747,7 +3758,11 @@ def _resolve_workstream_memory_scope_id(
     request: Request,
     scope_id: str,
 ) -> tuple[str, JSONResponse | None]:
-    """Bind REST workstream-memory access to the authenticated owner."""
+    """Bind REST workstream-memory access to the authenticated owner.
+
+    What a sub-agent saved belongs to its conversation, whoever's turn started it.
+    """
+    from turnstone.core.auth import conversation_row
     from turnstone.core.storage._registry import get_storage
 
     resolved = scope_id.strip()
@@ -3756,9 +3771,11 @@ def _resolve_workstream_memory_scope_id(
             {"error": "scope_id is required for workstream scope"},
             status_code=400,
         )
-    owner = get_storage().get_workstream_owner(resolved)
-    if owner is None:
+    storage = get_storage()
+    row = storage.get_workstream(resolved)
+    if row is None:
         return "", JSONResponse({"error": "Workstream not found"}, status_code=404)
+    owner = conversation_row(storage, row).get("user_id") or ""
     caller = _auth_user_id(request)
     if "service" not in _auth_scopes(request) and (not caller or owner != caller):
         return "", JSONResponse(
@@ -6533,6 +6550,7 @@ def main() -> None:
         persona_snapshot: PersonaSnapshot | None = None,
         fork_reservation_token: str = "",
         workstream_lease: WorkstreamLease | None = None,
+        sub_agents: SubAgentRunner | None = None,
     ) -> ChatSession:
         assert ui is not None
         # Resolve the effective alias once and use it consistently
@@ -6635,6 +6653,7 @@ def main() -> None:
             persona_snapshot=persona_snapshot,
             fork_reservation_token=fork_reservation_token,
             workstream_lease=workstream_lease,
+            sub_agents=sub_agents,
         )
 
     # Create WatchRunner (periodic command polling, server-level)
@@ -6644,12 +6663,7 @@ def main() -> None:
     # Create session manager first (watch restore_fn captures it).
     interactive_adapter = InteractiveAdapter(
         global_queue=global_queue,
-        ui_factory=lambda ws: WebUI(
-            ws_id=ws.id,
-            user_id=ws.user_id,
-            kind=ws.kind,
-            parent_ws_id=ws.parent_ws_id,
-        ),
+        ui_factory=workstream_ui,
         session_factory=session_factory,
     )
     from turnstone.core.state_writer import StateWriter

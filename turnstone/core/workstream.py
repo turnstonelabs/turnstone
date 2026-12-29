@@ -384,6 +384,10 @@ class Workstream:
     # not reopen the slot until the mutation exits. Written and owner-cleared
     # atomically with the rest of the worker claim under ``_lock``.
     _worker_force_abandonable: bool = field(default=True, repr=False)
+    # Told once when the current worker slot is given up, however that
+    # happens. Claimed and cleared with the rest of the worker claim, and
+    # called under ``_lock``, so it may only wake somebody.
+    _worker_on_release: Callable[[], None] | None = field(default=None, repr=False)
     # Sends deferred while the order barrier holds (full-fidelity
     # pending entries — see :class:`_PendingSend` above), dispatched in
     # arrival order by the per-workstream drain thread when the slot

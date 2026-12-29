@@ -273,18 +273,20 @@ Correlation data (`ws_id`, `correlation_id`) is stored in the embed footer.
 
 **Auto-approval:** When `auto_approve` is true (via `--auto-approve`), or when
 all tools in the request match the `auto_approve_tools` list in the adapter
-config, the bot auto-responds with approval and posts a
-"*Tool auto-approved.*" notice to the thread instead of showing buttons. The
+config, the bot auto-responds with approval and posts a "*Tool auto-approved.*"
+notice to the thread instead of showing buttons. With `--auto-approve` that
+includes the questions of sub-agents, also about tools that the conversation
+doesn't have (see [Sub-agents](personas.md#choosing-a-persona)). The
 `auto_approve_tools` list is set via the `ChannelConfig.auto_approve_tools`
-field (useful for allowing specific tools like `bash` or `read_file` while
-still requiring manual approval for others).
+field (useful for allowing specific tools like `bash` or `read_file` while still
+requiring manual approval for others).
 
-**Task agents** ask in the same place as the conversation they belong to, one
-message per call, also before each page they fetch and each web search. The
-agent waits until somebody answers. In Discord, **Always Approve** covers that
-tool in the conversation and its agents until the node unloads the conversation:
+**Sub-agents** ask in the same place as the conversation they belong to, also
+before each page they fetch and each web search. A sub-agent waits until
+somebody answers. In Discord, **Always Approve** covers that tool in the
+conversation and its sub-agents until the node unloads the conversation:
 after two idle hours by default, to make room for another one, or on a restart.
-Slack has no such button, so for agents that read the web, an admin can add an
+Slack has no such button, so for sub-agents that read the web, an admin can add an
 `allow` [tool policy](governance.md#tool-policies) for `web_fetch` and
 `web_search`. A policy covers every user's conversations. With
 `tools.allow_private_network` on, approving `web_fetch` beforehand also covers
@@ -306,7 +308,7 @@ addresses inside your network.
 | `--server-url` | `TURNSTONE_SERVER_URL` | `http://localhost:8080` | Server URL (single-node) |
 | `--console-url` | `TURNSTONE_CONSOLE_URL` | — | Console URL (multi-node routing proxy) |
 | `--model` | — | server default | Discord's model for new workstreams when the `channels.default_model_alias` setting is empty (Slack uses only the setting). A model that isn't loaded, or a setting the bot can't fetch, fails the conversation instead of using another |
-| `--auto-approve` | — | `false` | Auto-approve ALL tool calls (skips approval buttons entirely) |
+| `--auto-approve` | — | `false` | Auto-approve ALL tool calls (skips approval buttons entirely), also those of sub-agents for tools that the conversation doesn't have |
 | `--http-host` | — | `127.0.0.1` | HTTP server bind address for notify endpoint |
 | `--http-port` | `TURNSTONE_CHANNEL_PORT` | `8091` | HTTP server port |
 | `--log-level` | `TURNSTONE_LOG_LEVEL` | `INFO` | Log level |
@@ -456,8 +458,8 @@ The `services` table schema:
   `TURNSTONE_CONFIG`. The server automatically mints JWTs with `aud: turnstone-channel`. If the
   gateway's secret is not set, it fails closed and rejects all requests with 401. Server JWTs
   (`aud: turnstone-server`) are rejected.
-- **Rate limit** — maximum 5 notifications per turn. The counter only
-  increments on successful delivery, so failures don't consume the
+- **Rate limit** — maximum 5 notifications per turn, those of its sub-agents
+  included. Only a delivered one counts, so failures don't consume the
   budget.
 - **SSRF protection** — only `http://` and `https://` service URLs are allowed. Other schemes are
   skipped with a warning.

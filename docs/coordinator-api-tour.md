@@ -372,7 +372,9 @@ Key properties:
   and a return the change alone caused carries `message` only for the
   changed children that finished.  An unchanged child already in a
   real terminal state still meets the mode condition.  `wait_ended`
-  carries the same `changed` field.
+  carries the same `changed` field.  While a child's own sub-agents work,
+  its `tokens` and `updated` stand still, so the wait doesn't return for
+  them.
 - **A user message ends the wait** — when the user sends the
   coordinator a message while it waits, the wait returns at once with
   `complete=false`, `interrupted="user_message"` and states only, and

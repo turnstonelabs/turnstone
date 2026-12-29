@@ -2917,19 +2917,22 @@ class SessionManager:
         with self._state_subscribers_lock, contextlib.suppress(ValueError):
             self._state_subscribers.remove(callback)
 
-    def cancel(self, ws_id: str) -> bool:
+    def cancel(self, ws_id: str, *, principal_id: str = "") -> bool:
         """Cancel in-flight generation and unblock any pending approval.
 
         Does NOT unload the workstream — use ``close`` for that. The
         session stays live and can receive further messages. Returns
         ``False`` if the workstream isn't tracked.
+
+        ``principal_id`` is the person who stopped it, where one is known: the
+        calls that were still waiting for an answer are stored as denied by them.
         """
         ws = self.get(ws_id)
         if ws is None:
             return False
         if ws.session is not None and hasattr(ws.session, "cancel"):
             try:
-                ws.session.cancel()
+                ws.session.cancel(principal_id)
             except Exception:
                 log.debug("session_mgr.cancel_failed ws=%s", ws_id[:8], exc_info=True)
         if ws.ui is not None:
@@ -2937,10 +2940,12 @@ class SessionManager:
             resolve_one = getattr(ws.ui, "resolve_approval", None)
             with contextlib.suppress(Exception):
                 if callable(resolve_all):
-                    resolve_all(False, "cancelled")
+                    resolve_all(
+                        False, "Cancelled by user", resolver_principal_id=principal_id or None
+                    )
                 elif callable(resolve_one):
                     # Compatibility for older/minimal UI implementations.
-                    resolve_one(False, "cancelled")
+                    resolve_one(False, "Cancelled by user")
         return True
 
     def reap_stale_creating_reservations(

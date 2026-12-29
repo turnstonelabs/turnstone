@@ -1220,6 +1220,7 @@ class TestForkAdoptsStamp:
             session_factory=_session_factory,
         )
         mgr = SessionManager(adapter, storage=get_storage(), max_active=10, event_emitter=adapter)
+        adapter.attach(mgr)
         handler = make_create_handler(
             SessionEndpointConfig(
                 permission_gate=None,
@@ -1692,6 +1693,7 @@ class TestCreateStampsPersona:
             session_factory=_session_factory,
         )
         mgr = SessionManager(adapter, storage=get_storage(), max_active=10, event_emitter=adapter)
+        adapter.attach(mgr)
         handler = make_create_handler(
             SessionEndpointConfig(
                 permission_gate=None,
@@ -2056,7 +2058,9 @@ class TestTaskCardNamesAddedTools:
         # ``bash_output`` and ``kill_shell`` come with ``bash``, as every list of a set says.
         added = "bash, write_file, mcp__docs__read"
         assert header == f"\u2699 task_agent (autonomous agent, persona: helper, adds: {added})"
-        assert preview == f"    Adds tools this conversation doesn't have: {added}\n    go"
+        # A sub-agent can make the call, and the conversation above it may have them.
+        said = "Adds tools that the agent making this call doesn't have"
+        assert preview == f"    {said}: {added}\n    go"
 
     @pytest.mark.parametrize(
         "persona",

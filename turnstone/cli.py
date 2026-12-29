@@ -19,6 +19,7 @@ import sys
 import termios
 import textwrap
 import threading
+import time
 import tty
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -66,10 +67,14 @@ _VERDICT_COLORS: dict[str, str] = {
     "critical": f"{BOLD}{RED}",
 }
 
+# How often a prompt that doesn't run on the main thread looks whether a Stop has ended it.
+_PROMPT_POLL_SECONDS = 0.05
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from turnstone.core.personas import PersonaSnapshot
+    from turnstone.core.sub_agents import SubAgentRunner
     from turnstone.core.workstream_lease import WorkstreamLease
 
 # ─── Readline ─────────────────────────────────────────────────────────────
@@ -323,6 +328,50 @@ class TerminalUI(SessionUI):
             bool(getattr(item.get("_approval_cancel_witness"), "aborted", False)) for item in items
         )
 
+    def _ask(self, prompt_text: str, items: list[dict[str, Any]]) -> str:
+        """The line typed at *prompt_text*, ``""`` once a Stop retired the batch of *items*.
+
+        A sub-agent asks on its own thread, while the main thread waits for it.  A Ctrl-C reaches
+        only the main thread, so ``input`` would go on waiting here and take the line that the
+        person types next, at another prompt.
+        """
+        if sys.stdin.isatty():
+            # Typed before the question was there, so it is no answer to it.
+            # Somebody who is still typing gets half a second of quiet to stop.
+            # After a Stop, what comes is for the conversation.
+            fd, early = sys.stdin.fileno(), False
+            mode = termios.tcgetattr(fd)
+            try:
+                tty.setcbreak(fd, termios.TCSANOW)
+                quiet_from = time.monotonic()
+                while time.monotonic() - quiet_from < 0.5:
+                    typed = select.select([fd], [], [], _PROMPT_POLL_SECONDS)[0]
+                    if self._approval_was_cancelled(items):
+                        return ""
+                    if typed:
+                        if not os.read(fd, 4096):
+                            break
+                        early, quiet_from = True, time.monotonic()
+            finally:
+                termios.tcsetattr(fd, termios.TCSANOW, mode)
+            if early:
+                self._write_terminal(
+                    f"  {DIM}What you typed before this question was not used.{RESET}\n"
+                )
+        if threading.current_thread() is threading.main_thread() or not sys.stdin.isatty():
+            return input(prompt_text)
+        # The two markers tell readline which characters take no room.
+        self._write_terminal(prompt_text.replace("\001", "").replace("\002", ""))
+        while True:
+            typed = select.select([sys.stdin], [], [], _PROMPT_POLL_SECONDS)[0]
+            if self._approval_was_cancelled(items):
+                self._write_terminal("\n")
+                return ""
+            if typed:
+                if line := sys.stdin.readline():
+                    return line
+                raise EOFError
+
     def approve_tools(self, items: list[dict[str, Any]]) -> tuple[bool, str | None]:
         """Display tool previews and prompt for batch approval.
 
@@ -466,22 +515,7 @@ class TerminalUI(SessionUI):
                         f"    \001{BOLD}\002Allow {len(pending)} tools ({labels})?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
                     )
-                if sys.stdin.isatty():
-                    # Typed before the question was there, so it is no answer to it.
-                    # Somebody who is still typing gets half a second of quiet to stop.
-                    fd, early = sys.stdin.fileno(), False
-                    mode = termios.tcgetattr(fd)
-                    try:
-                        tty.setcbreak(fd, termios.TCSANOW)
-                        while select.select([fd], [], [], 0.5)[0] and os.read(fd, 4096):
-                            early = True
-                    finally:
-                        termios.tcsetattr(fd, termios.TCSANOW, mode)
-                    if early:
-                        self._write_terminal(
-                            f"  {DIM}What you typed before this question was not used.{RESET}\n"
-                        )
-                resp = input(prompt_text).strip()
+                resp = self._ask(prompt_text, items).strip()
             except (EOFError, KeyboardInterrupt) as exc:
                 self._write_terminal("\n")
                 resp = "n"
@@ -493,9 +527,10 @@ class TerminalUI(SessionUI):
             # A Stop (Ctrl-C, a close) can retire the batch while its prompt
             # waits, and the line typed next then lands here: use none of it.
             if self._approval_was_cancelled(items):
-                self._write_terminal(
-                    f"  {DIM}The batch was stopped; that answer was not used.{RESET}\n"
-                )
+                if resp:
+                    self._write_terminal(
+                        f"  {DIM}The batch was stopped; that answer was not used.{RESET}\n"
+                    )
                 return False, "Cancelled by user"
 
             # Only these words, alone or before a comma, let the batch run:
@@ -1755,7 +1790,9 @@ def _build_cli_manager(
         # The CLI consumes no SSE events: a tiny queue, and emit_* drops
         # silently on Full (the adapter already suppresses).
         global_queue=queue.Queue(maxsize=1),
-        ui_factory=lambda ws: WorkstreamTerminalUI(ws.id, adapter.manager),
+        ui_factory=lambda ws: (SubAgentTerminalUI if ws.is_sub_agent else WorkstreamTerminalUI)(
+            ws.id, adapter.manager
+        ),
         session_factory=session_factory,
     )
     manager = SessionManager(
@@ -1891,7 +1928,7 @@ def main() -> None:
         "--agent-max-turns",
         type=int,
         default=-1,
-        help="Max tool turns for agent sub-sessions, -1 for unlimited (default: -1)",
+        help="Max tool turns of a sub-agent, -1 for unlimited (default: -1)",
     )
     parser.add_argument(
         "--tool-truncation",
@@ -2177,6 +2214,7 @@ def main() -> None:
         persona_snapshot: PersonaSnapshot | None = None,
         fork_reservation_token: str = "",
         workstream_lease: WorkstreamLease | None = None,
+        sub_agents: SubAgentRunner | None = None,
     ) -> ChatSession:
         assert ui is not None, "session_factory requires a non-None UI"
         del project_id
@@ -2198,15 +2236,18 @@ def main() -> None:
         if r_cfg is None:
             raise RuntimeError(f"model binding for alias {effective_alias!r} has no config")
         registry_generation = model_binding.registry_generation
+        # The flags are for a conversation.  A sub-agent gets its skill and
+        # settings from the call that starts it.
+        for_call = isinstance(ui, SubAgentTerminalUI)
         # An explicit CLI flag is the user speaking; otherwise the knobs
         # ride the shared assignment scheme (the CLI has no ConfigStore,
         # so the rungs are the model config, then unset = wire omission).
         eff_temperature = (
             args.temperature
-            if args.temperature is not None
+            if args.temperature is not None and not for_call
             else resolve_temperature_setting(r_cfg, None)
         )
-        eff_effort = args.reasoning_effort or resolve_effort_setting(r_cfg, None)
+        eff_effort = (not for_call and args.reasoning_effort) or resolve_effort_setting(r_cfg, None)
         return ChatSession(
             client=r_client,
             model=r_model,
@@ -2232,17 +2273,22 @@ def main() -> None:
             tool_search_threshold=args.tool_search_threshold,
             tool_search_max_results=args.tool_search_max_results,
             web_search_backend=args.web_search_backend,
-            skill=skill or args.skill or None,
+            skill=skill or (None if for_call else args.skill) or None,
             judge_config=judge_config,
             kind=kind,
             parent_ws_id=parent_ws_id,
             persona_snapshot=persona_snapshot,
             fork_reservation_token=fork_reservation_token,
             workstream_lease=workstream_lease,
+            sub_agents=sub_agents,
         )
 
     # The factory builds ``model_alias or registry.default``; the reader names the same.
-    manager = _build_cli_manager(session_factory, registry.has_alias, lambda: registry.default)
+    manager = _build_cli_manager(
+        session_factory,
+        registry.has_alias,
+        lambda: registry.default,
+    )
     # Renew the owner leases of the workstreams this REPL has open (#988).
     manager.start_lease_keeper()
     # CLI has no background maintenance lifespan. Recover crash-abandoned
