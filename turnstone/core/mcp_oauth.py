@@ -1928,6 +1928,10 @@ async def _refresh_user_operation(
             if not oauth_tokens._token_needs_refresh(plain.get("expires_at")):
                 if not force_refresh:
                     return _token_result(plain["access_token"])
+                if not revoke_on_failure and not plain.get("refresh_token"):
+                    # The sweep forces a refresh to keep the refresh token in use. Without one
+                    # there is nothing to keep, and the access token has not expired.
+                    return _token_result(plain["access_token"])
                 refreshed = oauth_tokens._parse_iso_to_utc(plain.get("last_refreshed") or "")
                 if refreshed is not None and refreshed >= started:
                     return _token_result(plain["access_token"])
@@ -2479,6 +2483,8 @@ async def get_user_access_token_classified(
 
     Observe-only sweep failures never change grant/backoff state. Priming may
     revoke permanent failures but defers ambiguous escalation to dispatch.
+    A forced refresh of an unexpired token that has no refresh token fails for a
+    dispatch, whose token the MCP server refused; the sweep gets the token back.
     Both the initial lookup and returned disposition hold the MCP server lock;
     durable refresh/revocation independently holds the runtime server/advisory key.
     """
