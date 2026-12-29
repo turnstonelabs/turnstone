@@ -202,6 +202,7 @@ from turnstone.core.storage._utils import (
     stamp_conversation_change,
     structured_memory_exact_scope_predicate,
     structured_memory_filter_scope_predicate,
+    tool_call_ids_on_connection,
 )
 from turnstone.core.storage._utils import (
     assert_single_default_persona as _assert_single_default_persona,
@@ -608,6 +609,10 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 )
             ).fetchall()
         return senders_from_user_meta(meta for (meta,) in rows)
+
+    def list_tool_call_ids(self, ws_id: str) -> set[str]:
+        with self._conn() as conn:
+            return tool_call_ids_on_connection(conn, ws_id)
 
     def save_messages_bulk(self, rows: list[dict[str, Any]]) -> None:
         if not rows:

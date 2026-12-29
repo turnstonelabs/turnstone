@@ -1221,7 +1221,8 @@ def test_blank_id_repair_never_rewrites_nonblank_ids() -> None:
     assert blocks[1]["id"].startswith("call_")
 
 
-def test_blank_id_pairing_mismatch_falls_back_to_reasoning_text_drop() -> None:
+@pytest.mark.parametrize("call_id", ["", "call_0"], ids=["blank", "repeated"])
+def test_id_pairing_mismatch_falls_back_to_reasoning_text_drop(call_id: str) -> None:
     # Two mirror calls but only one client block: no trustworthy pairing —
     # the total drop rule (the #825-converged fallback) keeps only the
     # loose-text reasoning synth.
@@ -1230,15 +1231,15 @@ def test_blank_id_pairing_mismatch_falls_back_to_reasoning_text_drop() -> None:
             CompletionResult(
                 content="",
                 tool_calls=[
-                    {"id": "", "type": "function", "function": {"name": "a"}},
-                    {"id": "", "type": "function", "function": {"name": "b"}},
+                    {"id": call_id, "type": "function", "function": {"name": "a"}},
+                    {"id": call_id, "type": "function", "function": {"name": "b"}},
                 ],
-                provider_blocks=[{"type": "function", "id": "", "function": {"name": "a"}}],
+                provider_blocks=[{"type": "function", "id": call_id, "function": {"name": "a"}}],
                 reasoning="thought",
             )
         ]
     )
-    result = model_turn(_lane(provider), [Turn.user("x")])
+    result = model_turn(_lane(provider), [Turn.user("x")], taken_call_ids=set)
     assert result.tool_calls[0]["id"].startswith("call_")
     assert result.turn.native is not None
     assert [b["type"] for b in result.turn.native.blocks] == ["reasoning_text"]

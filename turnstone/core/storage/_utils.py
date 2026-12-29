@@ -36,10 +36,12 @@ from turnstone.core.storage._protocol import (
 )
 from turnstone.core.storage._schema import (
     conversations,
+    intent_verdicts,
     mcp_oauth_pending,
     mcp_servers,
     memory_index_snapshots,
     oauth_tokens,
+    output_assessments,
     project_members,
     projects,
     role_permission_overrides,
@@ -3393,6 +3395,19 @@ def senders_from_user_meta(metas: Iterable[str | None]) -> list[str]:
         if isinstance(sender, str) and sender.strip():
             senders.add(sender.strip())
     return sorted(senders)
+
+
+def tool_call_ids_on_connection(conn: Any, ws_id: str) -> set[str]:
+    """Shared body of the backends' ``list_tool_call_ids`` (see the protocol)."""
+    replies = conn.scalars(
+        sa.select(conversations.c.tool_calls).where(
+            conversations.c.ws_id == ws_id, conversations.c.tool_calls.is_not(None)
+        )
+    )
+    call_ids = {call.id for reply in replies for call in _tool_calls_from_json(reply)}
+    for table in (intent_verdicts, output_assessments):
+        call_ids.update(conn.scalars(sa.select(table.c.call_id).where(table.c.ws_id == ws_id)))
+    return call_ids
 
 
 def consented_server_clause(

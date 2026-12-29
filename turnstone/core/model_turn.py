@@ -953,6 +953,15 @@ def ensure_tool_call_ids(tool_calls: list[dict[str, Any]] | dict[int, dict[str, 
             tc["id"] = f"call_{uuid.uuid4().hex}"
 
 
+def _client_tool_blocks(provider_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The native blocks of the calls that run here, in the order of the ``tool_calls`` mirror."""
+    return [
+        b
+        for b in provider_blocks
+        if isinstance(b, dict) and b.get("type") in _CLIENT_TOOL_CALL_BLOCK_TYPES
+    ]
+
+
 def backfill_blank_native_tool_ids(
     provider_blocks: list[dict[str, Any]],
     mirror_calls: list[dict[str, Any]],
@@ -978,17 +987,60 @@ def backfill_blank_native_tool_ids(
     the total reasoning_text-only drop, which remains the safe fallback the
     #825 review converged on.
     """
-    client_blocks = [
-        b
-        for b in provider_blocks
-        if isinstance(b, dict) and b.get("type") in _CLIENT_TOOL_CALL_BLOCK_TYPES
-    ]
+    client_blocks = _client_tool_blocks(provider_blocks)
     if len(client_blocks) != len(mirror_calls):
         return False
     for block, tc in zip(client_blocks, mirror_calls, strict=True):
         if not block.get("id"):
             block["id"] = tc["id"]
     return all(b.get("id") for b in client_blocks)
+
+
+def renumber_repeated_calls(
+    mirror_calls: list[dict[str, Any]], provider_blocks: list[dict[str, Any]], taken: set[str]
+) -> bool:
+    """Give each call whose id is in *taken* an id of its own, for good, and add them all to it.
+
+    Some servers number the calls of every reply from the start (``call_0``), and a model that
+    writes its ids itself can write one twice.  Everything stored and shown about a call goes by
+    its id: a second ``call_0`` would get the verdict and the output of the first.
+
+    Every later request sends the new id, so the call's native block takes it as well, and a
+    conversation that is loaded again needs no record of the server's own.  It has the form of
+    the server's: some templates print the id into the prompt, where the model goes on from it
+    (``functions.bash:0``), and some refuse any but nine letters and digits.
+
+    Returns ``False`` when a call got a new id and its native block can't be told: that lane has
+    to go, as one with blank ids does.
+    """
+    given = [tc["id"] for tc in mirror_calls]
+    for tc in mirror_calls:
+        tc["id"] = _next_free_id(tc["id"], taken)
+        taken.add(tc["id"])
+    client_blocks = _client_tool_blocks(provider_blocks)
+    if not client_blocks or given == [tc["id"] for tc in mirror_calls]:
+        return True
+    if len(client_blocks) != len(mirror_calls):
+        return False
+    for block, tc in zip(client_blocks, mirror_calls, strict=True):
+        block["call_id" if block["type"] == "function_call" else "id"] = tc["id"]
+    return True
+
+
+def _next_free_id(call_id: str, taken: set[str]) -> str:
+    """*call_id*, or if that is *taken*, the next free one: the number at its end counts on.
+
+    An id without a number gives up its last character for one.  A longer number makes the id longer.
+    """
+    stem = call_id.rstrip("0123456789")
+    digits = call_id[len(stem) :]
+    if not digits:
+        stem, digits = stem[:-1], "0"
+    number = int(digits)
+    while call_id in taken:
+        number += 1
+        call_id = f"{stem}{number:0{len(digits)}d}"
+    return call_id
 
 
 def synth_reasoning_block(
@@ -1404,6 +1456,7 @@ def _ingest_completion(
     request_metrics: ProviderRequestMetrics | None,
     tools: list[dict[str, Any]] | None,
     deferred_names: frozenset[str] | None = None,
+    taken_call_ids: Callable[[], set[str]] | None = None,
 ) -> ModelTurnResult:
     """Build the canonical turn from a completed provider attempt."""
     raw_calls: list[dict[str, Any]] = list(result.tool_calls or [])
@@ -1418,6 +1471,9 @@ def _ingest_completion(
         # survives on Google's blank-id compat responses instead of the
         # turn degrading to loose reasoning text.
         had_blank_ids = False
+    if raw_calls and taken_call_ids is not None:
+        paired = renumber_repeated_calls(raw_calls, result.provider_blocks, taken_call_ids())
+        had_blank_ids = had_blank_ids or not paired
     if mint is not None:
         if wire_id_map is None:
             raise ModelLaneInvariantError("tool-call id minting requires an id recovery map")
@@ -1510,6 +1566,7 @@ def model_turn(
     reasoning_effort: str | None = None,
     mint: Callable[[str], str] | None = None,
     wire_id_map: dict[str, str] | None = None,
+    taken_call_ids: Callable[[], set[str]] | None = None,
     resolve_attachments: Callable[[list[str]], dict[str, Any]] | None = None,
     cancel_ref: list[Any] | None = None,
     backend_auth_token: str | None = None,
@@ -1573,6 +1630,11 @@ def model_turn(
     repairs the native lane's blank ids pairwise; only when that repair
     can't pair does the finalize gate drop the lane to its
     ``reasoning_text`` synth (see :func:`finalize_provider_blocks`).
+
+    *taken_call_ids* gives the ids that the conversation's calls have had, and
+    is asked when a reply has calls.  A call that repeats one is renumbered for
+    good, its native block included, and the reply's ids join the set (see
+    :func:`renumber_repeated_calls`).
 
     *cancel_ref* is the abort seam: the provider appends the live SDK
     stream object (which has ``.close()``) before the first chunk, so a
@@ -1882,6 +1944,7 @@ def model_turn(
                     request_metrics=request_metrics[-1] if request_metrics else None,
                     tools=tools,
                     deferred_names=deferred_names,
+                    taken_call_ids=taken_call_ids,
                 )
             if not product_recovery:
                 return completed

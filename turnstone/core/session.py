@@ -3479,6 +3479,9 @@ class ChatSession:
         self._shared_workstream: bool = False
         self._known_senders: set[str] = set()
         self._db_senders_loaded: bool = False
+        # The ids that this workstream's tool calls have had, read at the
+        # first reply with a call (see ``_taken_call_ids``).
+        self._call_ids: set[str] | None = None
         # user_id -> display username cache for shared-workstream labels / join
         # notes, so senders read as usernames (like the owner banner) not raw
         # id hashes. Resolved lazily via storage; a handful of entries per ws.
@@ -10408,6 +10411,17 @@ class ChatSession:
             return None
         return self._health_registry.get_tracker_for_alias(self._registry, self._model_alias)
 
+    def _taken_call_ids(self) -> set[str]:
+        """Every id that a tool call of this workstream has had, for telling a repeated one.
+
+        Not from ``messages``: a compaction, ``/clear`` and a crash leave calls out of them that
+        ``/history`` still shows, and a rewind leaves the verdicts of the calls it takes back.
+        A failed read ends the turn: the reply would be saved with an id that is another call's.
+        """
+        if self._call_ids is None:
+            self._call_ids = get_storage().list_tool_call_ids(self._ws_id)
+        return self._call_ids
+
     def _primary_model_turn(
         self,
         consumer: _StreamTurnConsumer,
@@ -10559,6 +10573,7 @@ class ChatSession:
                     max_tokens=self.max_tokens,
                     deferred_names=deferred_names,
                     prepare_wire=prepare_wire,
+                    taken_call_ids=self._taken_call_ids,
                     admit_request=functools.partial(
                         self._admit_memory_index_request,
                         my_generation=my_generation,
