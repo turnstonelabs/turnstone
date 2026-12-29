@@ -1806,6 +1806,27 @@ def test_redact_credentials_runtime_smoke() -> None:
     )
 
 
+def test_the_browser_redacts_an_env_run_as_the_guard_does() -> None:
+    """A secret behind a harmless name, with no whitespace between them, in each of its shapes."""
+    from tests.test_output_guard import CODE_CONSTANTS, ENV_RUNS
+
+    proc = run_node_source(
+        "import { redactCredentials } from "
+        f"{json.dumps(str(_REDACT_CREDENTIALS_JS.resolve()))};\n"
+        f"const texts = {json.dumps([text for text, _ in ENV_RUNS.values()])};\n"
+        "console.log(JSON.stringify(texts.map((text) => redactCredentials(text))));\n"
+        f"const code = {json.dumps(CODE_CONSTANTS)};\n"
+        "if (redactCredentials(code) !== code) throw new Error('a constant altered');\n"
+        "const slow = 'LANG=C' + ',API_KEY=[REDACTED:secret]'.repeat(10000);\n"
+        "const start = Date.now();\n"
+        "if (redactCredentials(slow) !== slow) throw new Error('markers altered');\n"
+        "if (Date.now() - start > 2000) throw new Error('not linear');\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+    shown = dict(zip(ENV_RUNS, json.loads(proc.stdout), strict=True))
+    assert shown == {name: redacted for name, (_, redacted) in ENV_RUNS.items()}
+
+
 def test_beforeunload_closes_global_sse() -> None:
     """The ``beforeunload`` handler closes ``globalEvtSource`` before navigation.
     In the L-shell the per-pane streams are owned by PaneManager/interactive.js,

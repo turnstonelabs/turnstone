@@ -190,6 +190,7 @@ const _RE_SECRET_NAME = new RegExp("^(?:" + _SECRET_NAMES + ")$", "i");
 //   SECRET_KEY=abc123           →   SECRET_KEY=[REDACTED:secret]
 //   DATABASE_URL=postgres://…   →   DATABASE_URL=[REDACTED:secret]
 //   FOO=bar                     →   not redacted (no secret-bearing key name)
+//   FOO=bar;SECRET_KEY=abc123   →   FOO=bar;SECRET_KEY=[REDACTED:secret]
 // ---------------------------------------------------------------------------
 // A match takes a whole run of key characters at once (group 1), never one
 // starting inside another: the lookbehind lets a match start only where a run
@@ -200,8 +201,35 @@ const _RE_SECRET_NAME = new RegExp("^(?:" + _SECRET_NAMES + ")$", "i");
 // skips, so my_TOKEN= and 9KEY= match as they did.
 const _RE_ENV_SECRET_LINE =
   /([A-Z_0-9](?<![A-Z_0-9]{2})(?:(?<=[A-Z])[A-Z_0-9]+|(?<=[_0-9])[_0-9]*[A-Z][A-Z_0-9]+))=\S+/g;
-const _RE_ENV_SECRET_KEY =
-  /(?:^|_)(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|DSN)(?:_|$)|(?:^|_)KEY(?:_|$)|^(?:DATABASE_URL|TURNSTONE_DB_URL|DB_URL)$/i;
+const _ENV_SECRET_WORDS = "(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|DSN|KEY)";
+const _ENV_SECRET_URLS = "(?:DATABASE_URL|TURNSTONE_DB_URL|DB_URL)";
+const _RE_ENV_SECRET_KEY = new RegExp(
+  `(?:^|_)${_ENV_SECRET_WORDS}(?:_|$)|^${_ENV_SECRET_URLS}$`,
+  "i",
+);
+// A secret inside a harmless key's value.  With no whitespace between two
+// assignments, as in a compact JSON list of them or a NUL-separated
+// environment, the line rule above takes the second for part of the first
+// one's value.  $1 is a key that _RE_ENV_SECRET_KEY accepts, its "=" and an
+// opening quote.  A "." in front makes it a constant in code instead:
+// S.KEY_LOADING="loading".  The value behind it also ends at a quote, a NUL, an
+// escaped line break or tab, a closing tag, or a separator with another
+// assignment right behind it, and one of over 300 characters at its first
+// delimiter.  A quote after the "=" opens a value only when a character that
+// can't follow a closing quote comes next.  The lookahead for the "=" keeps a
+// long run of keywords with none linear.
+const _ENV_VALUE_PART =
+  String.raw`(?:[^\s"'\\\0<,;&|]|<(?!\/)|[,;&|](?![A-Z_][A-Z_0-9]+=)` +
+  String.raw`|\\+(?![\\"'nrt0]|u00[01]))`;
+const _RE_ENV_SECRET_IN_VALUE = new RegExp(
+  String.raw`((?<![A-Z_0-9.])(?=[A-Z_0-9]+=)` +
+    `(?:(?:[A-Z_0-9]*_|[_0-9]*)${_ENV_SECRET_WORDS}(?:_[A-Z_0-9]*)?` +
+    `|[_0-9]*${_ENV_SECRET_URLS})=` +
+    String.raw`(?:\\*["'](?=[^\s"'\\\0,;:&|<>)\]}]))?)` +
+    `(?:${_ENV_VALUE_PART}{1,300}(?!${_ENV_VALUE_PART})` +
+    String.raw`|[^\s"'\\\0<>,;&|]+)`,
+  "g",
+);
 
 function _redactEnvLine(match) {
   const eqIdx = match.indexOf("=");
@@ -210,7 +238,7 @@ function _redactEnvLine(match) {
   if (_RE_ENV_SECRET_KEY.test(key.replace(/^[_0-9]+/, ""))) {
     return key + "=[REDACTED:secret]";
   }
-  return match;
+  return match.replace(_RE_ENV_SECRET_IN_VALUE, "$1[REDACTED:secret]");
 }
 
 // ---------------------------------------------------------------------------
