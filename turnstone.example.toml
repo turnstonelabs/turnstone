@@ -153,10 +153,17 @@
 # timeout = 120.0              # Per-turn LLM judge timeout in seconds
 # parallel_evaluations = 1     # Concurrent LLM evaluations per tool-call batch (1-16)
 
-# --- MCP (turnstone, node) ---
+# --- MCP (turnstone, node, console) ---
 
 [mcp]
 # config_path = ""             # Path to MCP servers config file (JSON)
+#
+# Health checks and keepalive: see docs/tools.md#health-checks-and-keepalive.
+# static_health_check_seconds = 30             # Ping shared connections this often; 0 = off
+# user_token_sweep_seconds = 240               # Check oauth_user consents this often; 0 = off
+# user_token_refresh_keepalive_seconds = 1800  # Refresh a consent idle this long; 0 = off
+# user_session_idle_ttl_seconds = 600          # Idle limit of per-user connections; 0 = at once
+# user_session_lru_max = 200                   # Per-user connections open per process; 0 = none
 
 # --- Shared authentication (console and every server node) ---
 # See docs/docker.md#shared-bootstrap-config for OAuth, SSO, and delegation.
