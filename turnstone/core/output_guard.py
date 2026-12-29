@@ -1710,6 +1710,28 @@ def _beside_redaction(text: str, cut: int, *, keeps_tail: bool = False) -> int:
     return cut
 
 
+def redact_at_end(
+    text: str, end: int, patterns: _Patterns = None
+) -> tuple[str, list[OutputAssessment]]:
+    """At most ``end`` characters of ``text`` with a credential that this cut runs through redacted,
+    and what the guard says of that credential.
+
+    For a message inside a JSON document that the guard reads as text.  A value on the message's
+    last line would run on there, into what follows the message, up to the next space.  So the name
+    in front of the credential goes as well, and a space ends what is left.
+    """
+    if end <= 0:
+        return "", []
+    cut = end - 1
+    at_cut = _credential_at(text, cut, patterns)
+    if at_cut is None:
+        return text[: _beside_redaction(text, cut)] + " ", []
+    kept = text[: at_cut.start]
+    if len(kept) + len(at_cut.redaction) <= cut:
+        kept += at_cut.redaction
+    return kept + " ", _findings(text, at_cut, patterns)
+
+
 def without_split_redactions(head: str, tail: str, truncation: TruncationResult) -> str:
     """The text of ``truncation``, a cut of ``head`` and ``tail``, without the redactions that its
     cuts run through."""

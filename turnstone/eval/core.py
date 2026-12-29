@@ -556,9 +556,8 @@ class HeadlessSession(ChatSession):
                 # grants one result.
                 refit = _ADMISSION_REFITS.get(tc["function"]["name"])
                 if refit is not None and isinstance(raw_output, str):
-                    raw_output = refit(
-                        raw_output, self._result_limit_chars(floor_chars=_TRUNCATION_FLOOR_CHARS)
-                    )
+                    limit = self._result_limit_chars(floor_chars=_TRUNCATION_FLOOR_CHARS)
+                    raw_output = refit(raw_output, limit, None)
                 # Flatten list content (image tool results) to text for logging
                 if isinstance(raw_output, list):
                     output = " ".join(

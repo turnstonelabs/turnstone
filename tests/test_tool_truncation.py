@@ -24,6 +24,7 @@ from turnstone.core.session import (
     ChatSession,
     _active_task_agent_cancel_scope,
     _bash_output_truncation_marker,
+    _refit_wait_result,
 )
 from turnstone.core.trajectory import AttachmentRef, Role, TextBlock, turns_from_dicts
 from turnstone.core.truncation import BoundedTextBuffer, ProjectedText, truncate_text
@@ -1549,6 +1550,81 @@ class TestCredentialAtTheFoldsCut:
             assert _BASH_OUTPUT_CONSUMED_NOTICE in text
             left = text.replace("[REDACTED:secret]", "").replace(_BASH_OUTPUT_CONSUMED_NOTICE, "")
             assert left.count("[") == left.count("]") == 1, "the omission marker's own"
+
+    def _wait(self, session, message, answer="a short answer", **config):
+        """What the model gets of two children's messages in a wait result, and the advisories."""
+        whole = _wait_output({"ws-1": message, "ws-2": answer})
+        (text,), _, advisories = self._fold(session, [whole], name="wait_for_workstream", **config)
+        session.messages.clear()
+        assert len(text) <= session.tool_truncation
+        entries = json.loads(text)["results"]
+        assert entries["ws-1"]["truncated"] is True and entries["ws-2"]["truncated"] is False
+        assert entries["ws-1"]["message_chars"] == len(message)
+        return entries["ws-1"]["message"], entries["ws-2"]["message"], advisories
+
+    @pytest.mark.parametrize(
+        ("credential", "kept", "left", "flag"),
+        [
+            (_PRIVATE_KEY, 200, "[REDACTED:private_key] ", "private_key_leak"),
+            ("DB_PASSWORD=" + "zq4" * 9, 25, "[REDACTED:secret] ", "env_file_leak"),
+            ("DB_PASSWORD=" + "zq4" * 9, 15, " ", "env_file_leak"),
+            ("acme-" + "zq4" * 12, 20, "[REDACTED:acme] ", "acme_leak"),
+        ],
+    )
+    def test_a_waited_message_ends_with_the_redaction_of_a_credential_at_its_cut(
+        self, session, credential, kept, left, flag
+    ):
+        """Without the redaction if that doesn't fit, and reported in either case."""
+        session._rule_registry = _operators_patterns(r"acme-[a-z0-9]{30,}")
+        self._cap(session, 3200)
+        words = "plain words only\n" * 4000
+        room = len(self._wait(session, words)[0])
+        before = words[: room - kept - 1] + "\n"
+        message = before + credential + "\n" + words
+
+        received, answer, (advisory,) = self._wait(session, message)
+
+        assert (received, answer) == (before + left, "a short answer")
+        assert flag in advisory
+
+        # Where nothing is to be redacted, the piece is a part of the message like any other.
+        for config in ({"redact_secrets": False}, {"output_guard": False}):
+            as_cut, _, _ = self._wait(session, message, **config)
+            assert message.startswith(as_cut) and len(as_cut) > len(before) + 10
+
+    def test_a_secret_on_a_waited_messages_last_line_leaves_the_next_answer(self, session):
+        """In the JSON the line break behind it is a ``\\n`` that ends no value."""
+        self._cap(session, 8000)
+        words = "plain words only\n" * 4000
+        room = len(self._wait(session, words)[0])
+        before = words[: room - 200] + "\n"
+        message = before + "DB_PASSWORD=swordfish-91\n" + "=" * 20_000
+
+        received, answer, _ = self._wait(session, message)
+
+        assert received == before + "DB_PASSWORD=[REDACTED:secret] "
+        assert answer == "a short answer"
+
+    def test_a_waited_message_without_any_room_stays_empty(self, session):
+        """So the children's entries keep the room that they need."""
+        whole = _wait_output({f"ws-{i}": "plain words only\n" * 30 for i in range(30)})
+        self._cap(session, len(_refit_wait_result(whole, 0)))
+
+        (text,), _, _ = self._fold(session, [whole], name="wait_for_workstream")
+
+        entries = json.loads(text)["results"].values()
+        assert [entry["message"] for entry in entries] == [""] * 30
+
+    @pytest.mark.parametrize("secret", ["A_KEY=x ", "/cb?token=swordfish "])
+    def test_a_wait_result_fitted_again_breaks_no_redaction(self, session, secret):
+        """Redaction lengthens the messages past the limit, and they are cut again."""
+        self._cap(session, 8000)
+        for shift in range(24):
+            received, answer, _ = self._wait(session, "." * shift + " " + secret * 4000)
+
+            assert answer == "a short answer"
+            assert len(received) > 6000
+            assert not set("[]") & set(received.replace("[REDACTED:secret]", "")), shift
 
 
 _SPAWN_CALL = [

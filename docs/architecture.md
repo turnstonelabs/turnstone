@@ -1784,7 +1784,11 @@ puts the redaction marker in place of such a piece (`redact_at_cuts`). The guard
 and its judge then read exactly what the model gets, and the text carries the
 finding to them (`CutText`). Some rules take all text up to a quote, a space, an
 `@` or a key's END line, however far away that is. At a cut, narrower ones stand
-in for them (`_RULES_AT_A_CUT`), so that ordinary text stays.
+in for them (`_RULES_AT_A_CUT`), so that ordinary text stays. A child's message
+inside a `wait_for_workstream` result ends with the marker, without the name in
+front of the credential and with a space behind it (`redact_at_end`): the guard
+reads that JSON as text, where a value on a message's last line would run on
+into the next child's.
 
 Two more rules keep the cap honest end to end. Secret redaction can lengthen a
 cut result past its cap, so such a result is cut again at the drain's limit

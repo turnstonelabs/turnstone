@@ -236,6 +236,7 @@ from turnstone.core.output_guard import (
     ControllerText,
     CutText,
     redact_at_cuts,
+    redact_at_end,
     without_split_redactions,
 )
 from turnstone.core.pdf import PDF_TEXT_CHAR_CAP
@@ -1954,7 +1955,9 @@ _CONSUMED_RESULT_TOOLS: frozenset[str] = frozenset({"bash_output"})
 _WAIT_ERROR_PREFIX = "Error: "
 
 
-def _refit_wait_result(output: str, limit: int) -> str:
+def _refit_wait_result(
+    output: str, limit: int, clip: Callable[[str, int], str] | None = None
+) -> str:
     """Fit a serialized wait_for_workstream result into ``limit`` characters.
 
     The executor returns the result whole: the room it gets is known when the batch admits it,
@@ -1963,7 +1966,8 @@ def _refit_wait_result(output: str, limit: int) -> str:
     (:func:`~turnstone.console.coordinator_client._fit_wait_result`), so the fold need not split
     the JSON while the room holds every child's entry with its message cut to nothing.  The
     post-guard re-cut fits a result again when redaction lengthened it.  A result that doesn't
-    parse as one passes unchanged, and the fold's own cut applies.
+    parse as one passes unchanged, and the fold's own cut applies.  ``clip`` cuts a message
+    (:meth:`ChatSession._message_clip`).
     """
     from turnstone.console.coordinator_client import _fit_wait_result
 
@@ -1974,13 +1978,13 @@ def _refit_wait_result(output: str, limit: int) -> str:
         return output
     if not isinstance(result, dict):
         return output
-    return prefix + _fit_wait_result(result, budget=limit - len(prefix))
+    return prefix + _fit_wait_result(result, budget=limit - len(prefix), clip=clip)
 
 
 # Tools whose result admission fits to the cap it applies, instead of the fold cutting the
 # rendering, and the post-guard re-cut fits again: each maps to how the result shrinks into a
-# given number of characters.
-_ADMISSION_REFITS: dict[str, Callable[[str, int], str]] = {
+# given number of characters, with how to cut a text that it holds.
+_ADMISSION_REFITS: dict[str, Callable[[str, int, Callable[[str, int], str] | None], str]] = {
     "wait_for_workstream": _refit_wait_result,
 }
 
@@ -7016,6 +7020,7 @@ class ChatSession:
         then the cut.  A credential that the cut runs through is redacted here,
         since the output guard can't recognise what is left of it."""
 
+        findings: list[OutputAssessment] = []
         exhausted = self._allowance_is_exhausted(
             output, budget_tokens=budget_tokens, maximum_chars=maximum_chars
         )
@@ -7031,7 +7036,7 @@ class ChatSession:
                 exhausted=exhausted,
             )
             if source_chars(output) > limit:
-                output = refit(output, limit)
+                output = refit(output, limit, self._message_clip(findings))
         truncation = self._truncate_output_result(
             output,
             remaining_budget_tokens=budget_tokens,
@@ -7042,13 +7047,14 @@ class ChatSession:
         )
         jc = self._judge_cfg
         if truncation.marker and jc and jc.output_guard and not isinstance(output, ControllerText):
-            redacted, findings = redact_at_cuts(truncation, output, self._output_guard_patterns())
+            redacted, at_cuts = redact_at_cuts(truncation, output, self._output_guard_patterns())
+            findings += at_cuts
             if jc.redact_secrets:
                 truncation = redacted
-            if findings:
-                text = CutText(truncation.text)
-                text.findings = findings
-                truncation = dataclasses.replace(truncation, text=text)
+        if findings:
+            text = CutText(truncation.text)
+            text.findings = findings
+            truncation = dataclasses.replace(truncation, text=text)
         return truncation, verbatim_pool
 
     def _allowance_is_exhausted(
@@ -14198,7 +14204,7 @@ class ChatSession:
                         and rendered.limit_chars > 0
                         and len(text) > rendered.limit_chars
                     ):
-                        text = refit(text, rendered.limit_chars)
+                        text = refit(text, rendered.limit_chars, self._message_clip([]))
                         if len(text) > rendered.limit_chars:
                             text = truncate_text(
                                 text,
@@ -18299,6 +18305,21 @@ class ChatSession:
         """The rule registry's output-guard patterns, or ``None`` for the built-in ones."""
         registry = self._rule_registry
         return registry.output_patterns if registry is not None else None
+
+    def _message_clip(self, findings: list[OutputAssessment]) -> Callable[[str, int], str] | None:
+        """How a message inside a JSON result is cut, or ``None`` with the output guard off.  What
+        the guard says of the credentials at these cuts is added to ``findings``."""
+        jc = self._judge_cfg
+        if jc is None or not jc.output_guard:
+            return None
+        patterns, redacts = self._output_guard_patterns(), jc.redact_secrets
+
+        def clip(text: str, end: int) -> str:
+            redacted, at_cut = redact_at_end(text, end, patterns)
+            findings.extend(at_cut)
+            return redacted if redacts else text[:end]
+
+        return clip
 
     def _evaluate_output(
         self,

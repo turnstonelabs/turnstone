@@ -21,6 +21,7 @@ from turnstone.core.output_guard import (
     merge_guard_display_payload,
     project_model_finding,
     redact_at_cuts,
+    redact_at_end,
     redact_credentials,
     surviving_line_ranges,
 )
@@ -1324,6 +1325,25 @@ def test_a_value_redacted_before_is_no_new_finding_at_a_cut() -> None:
         redacted, findings = redact_at_cuts(cut, source)
         assert findings == [], place
         assert evaluate_output(redacted.text).flags == [], place
+
+
+@pytest.mark.parametrize(
+    "text", [text for text, _ in FILES_WITH_SECRETS.values()], ids=FILES_WITH_SECRETS
+)
+def test_no_place_of_a_messages_cut_leaves_a_piece_of_a_secret(text) -> None:
+    """The guard reads a child's message inside a JSON document as text.  Nothing that it redacts
+    in one may run on into the next child's."""
+    answer = 'it\'s "done" now'
+    for end in range(len(text)):
+        message, findings = redact_at_end(text, end)
+
+        received, _ = _guarded(message, None, findings)
+        document, _ = _guarded(_compact([message, answer]), None)
+
+        place = text[:end][-30:]
+        assert not any(piece in received for piece in _PIECES), place
+        assert len(message) <= end, place
+        assert json.loads(document)[1] == answer, place
 
 
 class TestEncodedPayloads:
