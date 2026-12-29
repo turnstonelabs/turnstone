@@ -16903,8 +16903,8 @@ class ChatSession:
         most-recent messages are no longer silently dropped.
 
         When auto=True (triggered by context limit), appends a continuation
-        hint quoting the last user message, with what the user sent while tools
-        ran after it — verbatim up to
+        hint quoting the last user message, with what the user added to it while
+        the model worked — verbatim up to
         :meth:`CompactionEngine.carry_budget_chars
         <turnstone.core.compaction.CompactionEngine.carry_budget_chars>` — so the model
         can resume seamlessly.
@@ -16964,27 +16964,42 @@ class ChatSession:
         # a second time.
         last_user_content = None
         last_user_came = ""
+        said: list[Turn] = []
         if auto:
             split = len(to_summarize)  # preserved == self.messages[split:]
-            real_users = self._find_turn_boundaries()
+            # A comment typed with an approval adds to the message before it.
+            real_users = [
+                i
+                for i in self._find_turn_boundaries()
+                if not self.messages[i].meta.extra.get("comment")
+            ]
             first = real_users[-1] if real_users else 0
             if first < split:  # summarized, not preserved
                 # What the user sends while tools run is an operator turn that keeps
                 # their words in its metadata.  A "stop" is one of those: quoting only
                 # the request it stopped would undo it.  A compaction that kept nothing leaves
-                # no typed turn, so the next one quotes all that was sent since.
-                said = [m for m in to_summarize[first:] if _words_of_user(m)]
+                # no typed turn, but its summary holds the turns that it quoted.
+                for m in to_summarize[first:]:
+                    said += m.meta.extra.get("said") or ([m] if _words_of_user(m) else [])
+                # The model's answer settles all of it, unless the message that it answers is
+                # still here: a reply that asks something back looks like an answer.
+                last = to_summarize[-1]
+                answered = last.role is Role.ASSISTANT and not last.tool_calls and not carry_spill
+                if answered and not _words_of_user(to_summarize[first]):
+                    said = []
+                # "In 20 minutes" means nothing without a time.  It is when the model received
+                # the message: for a comment typed with an approval, the end of the run.  What
+                # was sent while tools ran is stored without one, and so is a refusal.
+                if said and (came := said[0].time) is not None:
+                    last_user_came = f", {received(came)},"
+                quoted = [_words_of_user(m) for m in said[:1]]
+                for m in said[1:]:
+                    at = f" ({received(m.time)})" if m.time else ""
+                    quoted.append(f"Then the user sent{at}: {_words_of_user(m)}")
                 # Quoted into the summary's assistant turn, which the wire
                 # passes leave as written: cleaned here, as the fold cleans it
                 # in its own turn.
-                last_user_content = self._clean_incoming_text(
-                    "\nThen the user sent: ".join(map(_words_of_user, said))
-                )
-                # "In 20 minutes" means nothing without a time.  It is when the model received
-                # the message: for a comment typed with an approval, the end of the run.  Only
-                # the first can have one, since an operator turn is stored without.
-                if said and (came := said[0].time) is not None:
-                    last_user_came = f", {received(came)},"
+                last_user_content = self._clean_incoming_text("\n".join(quoted))
 
         # Build summary blocks from ALL of to_summarize (per-message), then
         # summarize via chunked/hierarchical compaction.  Sizing by the actual
@@ -17213,6 +17228,7 @@ class ChatSession:
             max(1, int(self._msg_char_count(m) / self._chars_per_token)) for m in preserved
         ]
         compacted_messages = turns_from_dicts([summary_user, summary_asst]) + list(preserved)
+        compacted_messages[1].meta.extra["said"] = said
         compacted_tokens = [su_tok, sa_tok, *tail_toks]
         after_tokens = (
             self._system_tokens + sum(compacted_tokens) + self._tool_def_tokens(compaction_caps)
@@ -19290,6 +19306,7 @@ class ChatSession:
             return False
 
         pointer = plan.turn.memory_pointer if exact and content == plan.turn.content else ""
+        at = len(self.messages)
         self._append_genuine_user_turn(
             dataclasses.replace(
                 plan.turn,
@@ -19300,6 +19317,8 @@ class ChatSession:
             deferred_persistence=deferred_persistence,
             client_send_ids=self._client_send_ids_from_queued(matched),
         )
+        if plan.comment:
+            self.messages[at].meta.extra["comment"] = True
         return True
 
     def _pop_queued_messages(
@@ -19934,10 +19953,16 @@ class ChatSession:
                     # The nudge says the user rejected a call: only when a person did, not when
                     # tool policies refused it, nobody answered in time, or a CLI prompt had no
                     # input left to answer with (``_refused_by``).
-                    person_rejected = any(
-                        item.get("denied") and not item.get("_refused_by") for item in items
+                    rejected = next(
+                        (i for i in items if i.get("denied") and not i.get("_refused_by")), None
                     )
-                    if person_rejected and self._nudges_enabled("denial"):
+                    if rejected and self.messages:
+                        # A compaction quotes it behind the request, which alone would ask for
+                        # the refused call again.  The last turn is the one that made the calls.
+                        reason = rejected["denial_msg"].removeprefix("Denied by user")
+                        refusal = Turn.user(f"a refusal of a call{reason}")
+                        self.messages[-1].meta.extra["said"] = [refusal]
+                    if rejected and self._nudges_enabled("denial"):
                         # Tool channel, not user: the denial is a response to THIS batch, so the
                         # nudge rides ``_collect_advisories`` with the denied tool results rather
                         # than reaching a later user-message seam. No cooldown (#924): each nudge

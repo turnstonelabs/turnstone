@@ -61,6 +61,20 @@ retired. See [the release process](docs/releasing.md).
 - **A reload shows the judge's verdict, also from a quick judge.** Where the judge
   answered within a second, the page could go back to the verdict of the built-in
   rules after a reload.
+- **A long job keeps your request word for word.** When a conversation outgrows
+  the model's context window, a summary takes the place of the messages and
+  quotes your last one. When that happened again before the job was done, the
+  next summary no longer quoted it, so a rule like "never touch legacy.txt" held
+  only if the model had written it down. While the agent works on your message,
+  every automatic compaction now quotes it. A comment typed with an approval is
+  quoted along with it, where it used to take its place, and so is a call that
+  you refused, with the reason you gave. A quote that gets very long is shortened
+  in the middle.
+- **An answered message no longer comes back without its request.** What you sent
+  while the agent worked, "also delete the temp branch" for example, could be
+  quoted by itself in a compaction right after the answer, for instance when an
+  earlier compaction had already replaced your request. When a watch or another
+  notice woke the agent later, it read that message as still to do.
 
 ## [2026-12-26]
 
