@@ -92,6 +92,13 @@ retired. See [the release process](docs/releasing.md).
     Approve, and only if nobody has it. Enter approves there, D and Esc deny, and
     anything else you type goes into the input line. Shift+A counts on the two
     buttons that approve.
+- **In the terminal, only a clear yes lets a tool call run.** That is `y`, `yes`,
+  `a` or `always`, alone or in front of a comma and a message. The first word used
+  to count, so an answer that merely began with one of them approved the call. Any
+  other line refuses it, and the model reads the line; it used to miss the
+  beginning. Only an `n` or `no` in front is left out. What you type before the
+  question is there is no answer any more: the terminal throws it away, half a line
+  too, says so, and asks once you have stopped typing for half a second.
 
 ## [2026-12-26]
 
