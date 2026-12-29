@@ -143,7 +143,12 @@ def redacted(item: dict[str, Any]) -> dict[str, Any]:
     """*item* without the credentials in its texts: a chat's servers and its other members read a
     question too."""
     texts = {key: item[key] for key in ("approval_label", "header", "preview") if item.get(key)}
-    return {**item, **{key: redact_credentials(str(text)) for key, text in texts.items()}}
+    shown = {key: redact_credentials(str(text)) for key, text in texts.items()}
+    # A header is "tool: text", and a "password: ..." in the text counts from the text's start on.
+    tool, colon, text = shown.get("header", "").partition(": ")
+    if colon:
+        shown["header"] = tool + colon + redact_credentials(text)
+    return {**item, **shown}
 
 
 # A Discord embed's text takes 4,096 characters, and one Approve runs every call of a question.

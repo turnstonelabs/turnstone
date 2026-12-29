@@ -16,6 +16,7 @@ from turnstone.core.output_guard import (
     MAX_CITED_RANGES,
     MAX_JUDGE_SYMBOLS,
     CutText,
+    _redact_credentials,
     evaluate_output,
     judge_symbol,
     merge_guard_display_payload,
@@ -338,6 +339,148 @@ class TestCredentialLeakage:
             out = redact_credentials(f"{prefix}={secret}")
             assert secret not in out, (prefix, out)
             assert out == "[REDACTED:api_key]", (prefix, out)
+
+
+# A made-up password in no form that a rule knows, so only the name in front of it tells.
+_PASSWORD = "hunter2-Zebra-Lamp-99"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "    user: bob\n    password: {}\n    page: 2",
+        "    client_secret: {}",
+        "    authorization: Basic {}",
+        "    db_password: {}\n    clientSecret: {}",
+        "    session_token: {}\n    api-token: {}",
+        "    aws_secret_access_key: {}\n    idToken: {}",
+        "    user_id_token: {}\n    id-token: {}",
+        "x --bearer-token={} --session-key={}",
+        '{{"secret_token": "{}", "auth_key": "{}"}}',
+        "+   token: {}",
+        "  1. password: {}",
+        "    password: {}\n        and {}\n    user: bob",
+        "    password: \n        {}\n    user: bob",
+        "password: ghp_" + "a1B2" * 9 + "-{}",
+        "authorization=Bearer q7Rk2mXw9LpT4vBn8sZd3HfY-{}",
+        '{{"password": "line one\n{}"}}',
+        "mysql -u root --password={} -e 'select 1'",
+        "mysql --password='{} and more' -e 'select 1'",
+        'x --client-secret="a\\" {}" y',
+        "x --password='it'\\''s-{}' y",
+        "--token=abcdefghij0123456789-{}",
+        "curl -H 'X-Api-Key: {}' -d 'user=x&password={}' https://x.example",
+        'curl -d "{{\\"password\\": \\"a {}\\"}}" https://x.example',
+        "{{'token': '{}', 'page': 2}}",
+        "private_key: -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+    ],
+)
+def test_the_helper_hides_a_value_by_its_name(text: str) -> None:
+    shown = redact_credentials(text.format(*[_PASSWORD] * 2))
+
+    assert _PASSWORD not in shown
+    assert "[REDACTED:" in shown
+    # What stands beside it stays, and a text redacted once doesn't change again.
+    for beside in ("user: bob", "page: 2", " -e 'select 1'", " y", " https://x.example"):
+        assert (beside in shown) is (beside in text)
+    assert redact_credentials(shown) == shown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Error: Invalid token: the signature has expired",
+        "ValidationError: 1 validation error\npassword\n  Field required",
+        "next_page_token: abc\nmax_tokens: 5\nTurkey=5 monkey=6",
+        "    access_key_id: AKIDEXAMPLE7\n    csrf_token: abc\n    public_key: ssh-ed25519 AAAA",
+        "invalid_token: The access token expired\nInvalidToken: signature",
+        '{"invalid_token": "expired"}',
+        "Token::new()",
+        "'secret://PROD_KEY' is not set",
+        "password='' token: ",
+        "x --require-auth=false --reset-password=true",
+        "Client(api_key=None, token=None)",
+        "    secret: false\n    token: null",
+        "    password: [REDACTED:password]",
+        "password=[REDACTED:password] 'token: [REDACTED:api_key]'",
+    ],
+)
+def test_the_helper_leaves_what_only_mentions_a_name(text: str) -> None:
+    assert redact_credentials(text) == text
+
+
+def test_the_helper_hides_all_that_the_guard_hides() -> None:
+    """The rules for names add to the guard's, and take nothing that one of those needs."""
+    rng = random.Random(1627)
+    names = [
+        "password",
+        "PASSWORD",
+        "DB_TOKEN",
+        "token",
+        "api_key",
+        "authorization",
+        "auth",
+        "note",
+    ]
+    separators = ["=", ": ", ":", '": "', "': '", '="', "='", '\\": \\"', ": \n        "]
+    alphabet = string.ascii_letters + string.digits
+    between = ["", "", " ", "\n", "\n    ", '"', "'", '\\"', "&", "@", ";", "-", "}"]
+
+    def secret() -> str:
+        run = "".join(rng.choices(alphabet, k=36))
+        form = rng.choice(
+            ["{}", "Bearer {}", "Basic {}", "ghp_{}", "sk-{}", "sk-proj-{}", "eyJ{0}.eyJ{0}.{0}"]
+            + ["postgres://bob:{}@db", "https://x.example/?token={}", "line one\n{}"]
+            + ["-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----"]
+        )
+        runs.append(run)
+        return form.format(run)
+
+    hidden = 0
+    for _ in range(20_000):
+        runs: list[str] = []
+        text = "".join(
+            rng.choice(between)
+            + rng.choice([rng.choice(names) + rng.choice(separators), "", '{"'])
+            + secret()
+            for _ in range(rng.randint(1, 3))
+        ) + rng.choice(between)
+        by_guard, shown = _redact_credentials(text), redact_credentials(text)
+        for run in runs:
+            # Pieces, since a rule can hide a part of a run.
+            pieces = [run[i : i + 6] for i in range(0, 36, 6)]
+            gone = [piece for piece in pieces if piece not in by_guard]
+            hidden += len(gone)
+            assert not [piece for piece in gone if piece in shown], text
+    assert hidden > 50_000
+
+
+def test_the_guard_leaves_code_that_names_a_secret() -> None:
+    """The model has to read the files it works on."""
+    code = "    password: str\n    token: str | None = None\n    login(password=password)\n"
+    assert evaluate_output(code).sanitized is None
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "token",
+        "token='",
+        'token"  ',
+        "password: x\n     ",
+        "a-",
+        "\"'",
+        " ",
+        "token=\\",
+        "password='a'",
+    ],
+)
+def test_the_name_rules_take_linear_time(part: str) -> None:
+    text = part * (300_000 // len(part))
+    start = time.monotonic()
+    redact_credentials(text)
+    redact_credentials("token=" + text)
+    assert time.monotonic() - start < 5
 
 
 _JWT = (

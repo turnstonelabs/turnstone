@@ -660,6 +660,14 @@ before the rules that recognise a key by its prefix, so a value or token that
 starts with such a key is still redacted whole. The browser's display redaction
 applies these rules too.
 
+Questions in a chat, audit details, stored error messages and the framework's
+own log previews go further: a value under one of the JSON-secret names, or
+under a token or key name such as `session_token`, `api_token` or `access_key`, is
+redacted whatever it looks like, except `true`, `false`, `none` and `null`, in a
+line `password: ...`, in `password=...` or `--password=...`, and in JSON at any
+length. The guard leaves these in tool output, which holds code that the model
+has to read.
+
 ### Configuration
 
 ```text

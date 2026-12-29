@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tests._channel_markup import CALLS_WITH_A_TOKEN, MADE_UP_TOKEN
+from tests._channel_markup import CALLS_WITH_A_TOKEN, MADE_UP_TOKEN, MCP_LOGIN, NAMED_SECRETS
 
 slack_bolt = pytest.importorskip("slack_bolt")
 
@@ -441,6 +441,14 @@ class TestMrkdwnFieldEscaping:
         assert "[REDACTED:" in text
         assert f"• `{item['func_name']}` (redacted)\n```" in text
         assert text.count("(redacted)") == 1
+
+    def test_the_values_of_an_mcp_call_are_hidden_by_their_names(self) -> None:
+        text = self._approval_card_text([MCP_LOGIN])["text"]
+
+        assert not [secret for secret in NAMED_SECRETS if secret in text]
+        assert "    user: admin\n    password: [REDACTED:secret]\n" in text
+        assert "• `mcp__crm__login` (redacted)\n```" in text
+        assert text.startswith("\U0001f7e0 Approve runs the unredacted call.\n")
 
     def test_a_hidden_part_warns_and_approve_is_not_green(self) -> None:
         from turnstone.channels.slack.routes import SlackRoute

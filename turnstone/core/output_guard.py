@@ -259,6 +259,69 @@ _RE_JSON_SECRET_SQ = re.compile(
 )
 
 
+# The same names in front of any other value, for :func:`redact_credentials`.  Each may have "-" or
+# nothing for its "_" and more words before it, as in --client-secret, clientSecret and db_password.
+# Bare "token" may not: a page_token is no credential.  Nor may "id_token" follow a letter: an
+# invalid_token is an error.  The tokens and keys that the guard's name=value rules know by their
+# first word are named here in full.
+_MORE_SECRET_NAMES = (
+    "api_token",
+    "session_token",
+    "bearer_token",
+    "secret_token",
+    "id_token",
+    "session_key",
+    "auth_key",
+    "access_key",
+)
+_NAME_NOT_AFTER = {"token": "A-Za-z0-9_", "id_token": "A-Za-z0-9"}
+_SECRET_NAME = "|".join(
+    (f"(?<![{_NAME_NOT_AFTER[name]}])" if name in _NAME_NOT_AFTER else "")
+    + name.replace("_", "[_-]?")
+    for name in (*_JSON_SECRET_KEYS, *_MORE_SECRET_NAMES)
+)
+# name=value, --name=value and "name": "value", at any length.  A value in quotes, escaped ones too,
+# ends with them, unless a shell reads on ('it'\''s').  Any other ends where the browser's rule for a
+# query parameter ends it.
+_RE_NAMED_VALUE = re.compile(
+    r"(?:(?:" + _SECRET_NAME + r"|auth)(?P<assigned>=)|"
+    r"(?:" + _SECRET_NAME + r")\\{0,8}[\"']\s*:\s*(?=\\{0,8}[\"']))"
+    r"(?:(?P<quote>\\{0,8}[\"'])"
+    r"(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\n]))*+"
+    r"(?(assigned)(?:(?P=quote)(?:(?<=')|(?=\w))[^&\s\"]+)?))"
+    r"(?P=quote)?|(?P<bare>[^&\s\"]+?)(?='?(?:[&\s\"]|$)))",
+    re.IGNORECASE,
+)
+# A line "name: value", also as a list item or in a diff, and a quoted "name: value", as curl takes
+# a header.  The value is the rest of the line, or of the quote, with the lines after it that stand
+# four or more spaces further in: so a question shows an argument of several lines, and one that
+# starts with a line break has only a space in the first.  Token::new() and secret://NAME, which is
+# a reference to a secret, hold none.
+_RE_NAMED_LINE = re.compile(
+    r"(?:^(?P<indent>[ \t]*+)(?:[-+*>]|\d+\.)?[ \t]*|(?P<quote>[\"']))"
+    r"[\w.-]*?(?:" + _SECRET_NAME + r")[ \t]*:(?!:|//)[ \t]*"
+    r"(?P<value>(?(quote)(?:(?!(?P=quote))[^\n])+"
+    r"|(?:\S[^\n]*|(?<=[ \t])(?=\n))(?:\n(?P=indent) {4}[^\n]*)*))"
+    r"(?P=quote)?",
+    re.IGNORECASE | re.MULTILINE,
+)
+# What a name may stand in front of that is no secret: nothing, a setting such as --require-auth=false,
+# or a redaction.
+_RE_NO_SECRET = re.compile(
+    r"(?:(?:none|null|true|false)[,;)\]}]*|" + _RE_REDACTION_MARKER.pattern + r")?", re.IGNORECASE
+)
+# The end of a longer token, of which a rule above knew only the start.
+_RE_TOKEN_REST = re.compile(r"(\[REDACTED:(?:api_key|secret)\])[.~+/=-]*\w[\w.~+/=-]*")
+
+
+def _redact_named(m: re.Match[str]) -> str:
+    """The match with its value redacted, if that can be a secret."""
+    start, end = m.span(m.lastgroup or 0)
+    if _RE_NO_SECRET.fullmatch(m.string, start, end):
+        return m.group()
+    return m.string[m.start() : start] + "[REDACTED:secret]" + (m["quote"] or "")
+
+
 def _has_json_secret(text: str) -> bool:
     """Whether ``text`` gives a secret-named key, quoted either way, a value not yet redacted."""
     return any(
@@ -1167,11 +1230,18 @@ def redact_credentials(text: str) -> str:
     """Public entry point — apply the credential-redaction pattern set
     to an arbitrary string and return the sanitized form.
 
-    Used by call sites (close_reason persistence, audit details) that
-    want the same secret-scrubbing the output guard applies to tool
-    output without paying for the full evaluate_output assessment.
+    Used by call sites (chat questions, close_reason persistence, audit
+    details) that want the secret-scrubbing the output guard applies to
+    tool output without paying for the full evaluate_output assessment.
+    It also hides a value by its name alone (``password: ...``).  The
+    guard doesn't: tool output holds code, which the model has to read.
     """
-    return _redact_credentials(text)
+    # The guard's rules read the text as it came, so nothing that they hide can show here: what the
+    # names take first might be a part that such a rule needs, like the "Bearer" of a token.
+    result = _redact_credentials(text)
+    result = _RE_TOKEN_REST.sub(r"\1", result)
+    result = _RE_NAMED_LINE.sub(_redact_named, result)
+    return _RE_NAMED_VALUE.sub(_redact_named, result)
 
 
 def _redact_credentials(text: str) -> str:

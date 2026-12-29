@@ -148,6 +148,11 @@ retired. See [the release process](docs/releasing.md).
   Credentials that Turnstone recognizes are redacted in a question and in its
   verdicts there, as in the web UI. A question with a hidden part warns in orange
   that Approve runs that part too, and its Approve button isn't green.
+- **A question in Discord or Slack hides a credential by its name too.** The value
+  behind `password`, `client_secret`, `authorization` and the other names that the
+  web UI's full call goes by is redacted whatever it looks like: among the values
+  given to an MCP tool, in `--password=...` and in a quoted header of a command.
+  Audit details, stored error messages and log previews hide such values as well.
 
 ## [2026-12-26]
 
