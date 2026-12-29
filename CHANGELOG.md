@@ -153,6 +153,8 @@ retired. See [the release process](docs/releasing.md).
   web UI's full call goes by is redacted whatever it looks like: among the values
   given to an MCP tool, in `--password=...` and in a quoted header of a command.
   Audit details, stored error messages and log previews hide such values as well.
+  A stored error keeps a line where several words follow such a name, since they
+  are its reason (`token: expired at 12:03`).
 - **The web UI warns when part of a question is hidden.** It shows a call with its
   credentials redacted, and a redaction can hide more than the secret, such as a
   command right behind a key. A question about such a call now warns that Approve

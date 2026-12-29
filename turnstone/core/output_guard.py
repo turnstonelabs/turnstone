@@ -292,18 +292,31 @@ _RE_NAMED_VALUE = re.compile(
     r"(?P=quote)?|(?P<bare>[^&\s\"]+?)(?='?(?:[&\s\"]|$)))",
     re.IGNORECASE,
 )
+
+
 # A line "name: value", also as a list item or in a diff, and a quoted "name: value", as curl takes
 # a header.  The value is the rest of the line, or of the quote, with the lines after it that stand
 # four or more spaces further in: so a question shows an argument of several lines, and one that
 # starts with a line break has only a space in the first.  Token::new() and secret://NAME, which is
 # a reference to a secret, hold none.
-_RE_NAMED_LINE = re.compile(
-    r"(?:^(?P<indent>[ \t]*+)(?:[-+*>]|\d+\.)?[ \t]*|(?P<quote>[\"']))"
-    r"[\w.-]*?(?:" + _SECRET_NAME + r")[ \t]*:(?!:|//)[ \t]*"
-    r"(?P<value>(?(quote)(?:(?!(?P=quote))[^\n])+"
-    r"|(?:\S[^\n]*|(?<=[ \t])(?=\n))(?:\n(?P=indent) {4}[^\n]*)*))"
-    r"(?P=quote)?",
-    re.IGNORECASE | re.MULTILINE,
+def _named_line(first_line: str) -> re.Pattern[str]:
+    """The rule for a line ``name: value``.  *first_line* is what may follow the name on its line."""
+    return re.compile(
+        r"(?:^(?P<indent>[ \t]*+)(?:[-+*>]|\d+\.)?[ \t]*|(?P<quote>[\"']))"
+        r"[\w.-]*?(?:" + _SECRET_NAME + r")[ \t]*:(?!:|//)[ \t]*"
+        r"(?P<value>(?(quote)(?:(?!(?P=quote))[^\n])+"
+        r"|(?:" + first_line + r"|(?<=[ \t])(?=\n))(?:\n(?P=indent) {4}[^\n]*)*))"
+        r"(?P=quote)?",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+
+_RE_NAMED_LINE = _named_line(r"\S[^\n]*")
+# The same for the text of an error.  There the name's line holds one value, with a scheme in front
+# at most, or it is no match: several words behind a name are the reason ("token: expired at
+# 12:03"), and the scan goes on behind them.  A quoted 'Name: value' is an argument either way.
+_RE_NAMED_LINE_OF_ONE_VALUE = _named_line(
+    r"(?:(?:Basic|Bearer|Digest|Token|ApiKey|Negotiate)\s+)?\S+[^\S\n]*(?=\n|\Z)"
 )
 # What a name may stand in front of that is no secret: nothing, a setting such as --require-auth=false,
 # or a redaction.
@@ -1226,7 +1239,7 @@ def _check_credentials(
     return risk, _redact_credentials(text) if found else None
 
 
-def redact_credentials(text: str) -> str:
+def redact_credentials(text: str, *, keep_reasons: bool = False) -> str:
     """Public entry point — apply the credential-redaction pattern set
     to an arbitrary string and return the sanitized form.
 
@@ -1235,12 +1248,16 @@ def redact_credentials(text: str) -> str:
     tool output without paying for the full evaluate_output assessment.
     It also hides a value by its name alone (``password: ...``).  The
     guard doesn't: tool output holds code, which the model has to read.
+    With *keep_reasons*, a line that begins with such a name keeps the
+    rest of that line when it is several words: in an error they are the
+    reason (``token: expired at 12:03``).  One value there is hidden as ever.
     """
     # The guard's rules read the text as it came, so nothing that they hide can show here: what the
     # names take first might be a part that such a rule needs, like the "Bearer" of a token.
     result = _redact_credentials(text)
     result = _RE_TOKEN_REST.sub(r"\1", result)
-    result = _RE_NAMED_LINE.sub(_redact_named, result)
+    lines = _RE_NAMED_LINE_OF_ONE_VALUE if keep_reasons else _RE_NAMED_LINE
+    result = lines.sub(_redact_named, result)
     return _RE_NAMED_VALUE.sub(_redact_named, result)
 
 

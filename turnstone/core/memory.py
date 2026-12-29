@@ -654,7 +654,9 @@ def sanitize_error_text(text: str, *, max_len: int = LAST_ERROR_MAX_LEN) -> str:
     # path is cold enough that import-on-first-call is fine.
     from turnstone.core.output_guard import redact_credentials
 
-    cleaned = redact_credentials(text)
+    # A line of an error may begin with the name of a credential ("token: expired at 12:03"),
+    # and the words that follow are the reason, which has to stay.
+    cleaned = redact_credentials(text, keep_reasons=True)
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 3] + "..."
     return cleaned
