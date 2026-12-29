@@ -13194,7 +13194,7 @@
         "type": "object"
       },
       "McpSkippedTool": {
-        "description": "A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema.\n\n``reason`` names the field of the input schema that is wrong and what is wrong with it.",
+        "description": "A tool a server lists that its catalog leaves out.\n\n``reason`` names the field of the input schema that is not valid JSON Schema and what is wrong\nwith it, or says why a question about a call couldn't show the tool's name.",
         "properties": {
           "name": {
             "title": "Name",

@@ -311,8 +311,8 @@ class TurnMeta:
     """Sidecar metadata: the object itself never reaches the wire.
 
     Lowering tells the model two of its values: a shared workstream's ``"sender"`` and the turn's
-    ``"time"`` (:data:`TURN_TIME_META_KEY`).  A compaction quotes a third in its summary, the words
-    of a ``user_interjection``.  Nothing else here is model-visible.
+    ``"time"`` (:data:`TURN_TIME_META_KEY`).  A compaction quotes two more in its summary, the words
+    of a ``user_interjection`` and the turns in ``"said"``.  Nothing else here is model-visible.
 
     ``event_id`` is the per-ws SSE ``Last-Event-ID`` resume cursor;
     ``commit_key`` is the storage idempotency identity used only to reconcile a
@@ -327,6 +327,9 @@ class TurnMeta:
     ``"finish"`` (what ended the turn early, see :class:`EarlyFinish`) and, on
     ASSISTANT turns, ``"native_tokens"`` (the provider-native lane's replay cost, see
     :data:`NATIVE_TOKENS_META_KEY`).
+    Two keys live in memory only, for the compactions of one run: ``"said"`` (what the user said, as
+    turns: all that a summary quotes, or on an ASSISTANT turn that they refused its calls) and
+    ``"comment"`` (a USER turn typed with an approval, which adds to the message before it).
     Storage-backed canonical loads also carry ``"storage_attachment_ids"`` (the
     raw ordered row ref-list used only to make fork retention fail-closed) and,
     on TOOL turns, ``"acting_principal"`` (the principal whose turn executed

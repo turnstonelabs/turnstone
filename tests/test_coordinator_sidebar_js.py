@@ -68,6 +68,7 @@ const _captureRowFocusKey = () => null;
 const _restoreRowFocus = () => {};
 const _getChildObserver = () => null;
 const _refreshChildrenCount = () => {};
+const _noteQuestions = () => {};
 const renderChildRow = (r) => ({ textContent: r.name });
 const renderChildren = () => _renderChildrenNow();
 const scheduleLiveFetch = () => {};

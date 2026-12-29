@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import time
 from types import SimpleNamespace
@@ -12,7 +13,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests._session_helpers import make_result, offer_for
+from tests.test_output_guard import cut_inside
 from turnstone.core.judge import JudgeConfig
+from turnstone.core.output_guard import ControllerText, OutputGuardPatternDef
 from turnstone.core.session import (
     _AGENT_TOOL_OUTPUT_CAP,
     _BASH_OUTPUT_CONSUMED_NOTICE,
@@ -21,6 +24,7 @@ from turnstone.core.session import (
     ChatSession,
     _active_task_agent_cancel_scope,
     _bash_output_truncation_marker,
+    _refit_wait_result,
 )
 from turnstone.core.trajectory import AttachmentRef, Role, TextBlock, turns_from_dicts
 from turnstone.core.truncation import BoundedTextBuffer, ProjectedText, truncate_text
@@ -1328,6 +1332,299 @@ class TestAutomaticBashDrain:
         match = re.search(r"\[(\d+) chars truncated", text)
         assert match is not None
         assert int(match.group(1)) >= 11_000 - cap
+
+
+_PRIVATE_KEY = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    + ("MIIEow7Q" * 8 + "\n") * 50
+    + "-----END RSA PRIVATE KEY-----"
+)
+
+
+def _operators_patterns(regex):
+    """The built-in patterns and an operator's own, for a key of its product."""
+    from turnstone.core.rule_registry import RuleRegistry
+
+    own = OutputGuardPatternDef(
+        name="acme",
+        category="info_disclosure",
+        risk_level="high",
+        compiled=re.compile(regex),
+        flag_name="acme_leak",
+        annotation="Output contains an Acme key.",
+        is_credential=True,
+        redact_label="acme",
+    )
+    patterns = dict(RuleRegistry(storage=None).output_patterns)
+    patterns["info_disclosure"] = (*patterns.get("info_disclosure", ()), own)
+    return SimpleNamespace(output_patterns=patterns)
+
+
+class TestCredentialAtTheFoldsCut:
+    """A credential that a cut runs through is redacted and reported like one inside the result."""
+
+    @staticmethod
+    def _fold(session, results, *, name="read_file", budget=100_000, judge=False, **config):
+        """Fold one batch of *results* through ``send()``.
+
+        Returns the texts the model gets, what the guard's judge read of each result, and the
+        advisories."""
+        session._judge_config = JudgeConfig(
+            **{"output_guard": True, "output_guard_llm": judge, **config}
+        )
+        session._chars_per_token = 4.0
+        ids = [f"tc_{i}" for i in range(len(results))]
+        judged = {}
+        with _send_with_tool_batch(
+            session,
+            [{"id": tc_id, "function": {"name": name, "arguments": "{}"}} for tc_id in ids],
+            list(zip(ids, results, strict=True)),
+            _remaining_token_budget=MagicMock(return_value=budget),
+            _compact_messages=MagicMock(return_value=False),
+            _invoke_output_guard_judge=MagicMock(
+                side_effect=lambda call_id, text, *_args, **_kwargs: judged.update({call_id: text})
+            ),
+        ):
+            session.send("go")
+        texts = [
+            "".join(block.text for block in turn.content if isinstance(block, TextBlock))
+            for turn in session.messages
+            if turn.role is Role.TOOL
+        ]
+        advisories = [m.text for m in session.messages if m.source == "output_guard"]
+        return texts, [judged.get(tc_id) for tc_id in ids], advisories
+
+    @staticmethod
+    def _cap(session, chars):
+        session.tool_truncation = chars
+        session._manual_tool_truncation = True
+        return chars
+
+    @pytest.mark.parametrize("shape", ["text", "list", "batch"])
+    @pytest.mark.parametrize("edge", ["head", "tail"])
+    def test_a_key_at_a_cut_is_redacted_and_reported(self, session, edge, shape):
+        """The rest of the text and the omitted count stay those of the cut, and the guard's judge
+        reads what the model gets."""
+        cap = self._cap(session, 3200)
+        source = cut_inside(edge, _PRIVATE_KEY, 1000, cap)
+        cut = truncate_text(source, cap)
+        head, tail = cut.text.split(cut.marker)
+        expected = {
+            "head": f"{head[:-1000]}[REDACTED:private_key]{cut.marker}{tail}",
+            "tail": f"{head}{cut.marker}[REDACTED:private_key]{tail[1000:]}",
+        }[edge]
+        clean = "all clean\n" * 20_000
+        results = {
+            "text": [source],
+            "list": [[{"type": "text", "text": source}]],
+            "batch": [clean, source, clean],
+        }[shape]
+
+        texts, judged, (advisory,) = self._fold(session, results, judge=True)
+
+        assert expected in texts
+        assert judged == texts
+        assert "credential_leak, private_key_leak (HIGH)" in advisory
+        assert "Credentials have been redacted." in advisory
+
+    @pytest.mark.parametrize("tool", ["bash", "diff_file"])
+    @pytest.mark.parametrize("edge", ["head", "tail"])
+    def test_a_long_capture_still_holds_the_rest_of_a_key(self, session, tmp_path, edge, tool):
+        """These two keep only the ends of a long output, and hand on as much as they did."""
+        cap = self._cap(session, 100_000)
+        parts = [f"{_PRIVATE_KEY}\n" * 40, "plain words only\n" * 20_000]
+        path = tmp_path / "output.txt"
+        path.write_text("".join(parts if edge == "head" else reversed(parts)))
+        if tool == "bash":
+            _, output = session._exec_bash({"call_id": "c", "command": f"cat {path}"})
+        else:
+            item = {"call_id": "c", "path_a": str(path), "path_b": None, "content_b": ""}
+            _, output = session._exec_diff(item | {"context_lines": 0})
+        assert len(output) == session._executor_capture_chars()
+
+        (text,), _, _ = self._fold(session, [output])
+
+        cut = truncate_text(output, cap)
+        head, tail = cut.text.split(cut.marker)
+        assert "MIIE" not in text
+        if edge == "head":
+            assert text.endswith(f"[REDACTED:private_key]{cut.marker}{tail}")
+        else:
+            assert text.startswith(f"{head}{cut.marker}[REDACTED:private_key]\n")
+
+    @pytest.mark.parametrize(
+        ("source", "head", "tail"),
+        [
+            (_PRIVATE_KEY, "[REDACTED:private_key]", "[REDACTED:private_key]"),
+            (
+                json.dumps({"password": "swordfish" * 400}),
+                '{"password": "[REDACTED:secret]"',
+                '[REDACTED:secret]"}',
+            ),
+        ],
+    )
+    def test_a_secret_through_both_cuts_still_shows_that_the_middle_is_missing(
+        self, session, source, head, tail
+    ):
+        """From an open quote or a BEGIN line the guard would read on over the omission."""
+        cap = self._cap(session, 500)
+
+        (text,), _, _ = self._fold(session, [source])
+
+        assert text == head + truncate_text(source, cap).marker + tail
+
+    @pytest.mark.parametrize("edge", ["head", "tail"])
+    def test_a_key_that_begins_or_ends_at_a_cut_changes_nothing(self, session, edge):
+        """The model gets none of it, so nothing speaks of it."""
+        cap = self._cap(session, 3200)
+        source = cut_inside(edge, _PRIVATE_KEY, 0, cap)
+
+        (text,), _, advisories = self._fold(session, [source])
+
+        assert text == truncate_text(source, cap).text
+        assert advisories == []
+
+    @pytest.mark.parametrize(
+        ("config", "reported"),
+        [({"redact_secrets": False}, True), ({"output_guard": False}, False)],
+    )
+    def test_the_piece_stays_where_redaction_is_off(self, session, config, reported):
+        cap = self._cap(session, 3200)
+        source = cut_inside("head", _PRIVATE_KEY, 1000, cap)
+
+        (text,), _, advisories = self._fold(session, [source], **config)
+
+        assert text == truncate_text(source, cap).text
+        assert ["private_key_leak" in advisory for advisory in advisories] == [True] * reported
+
+    def test_text_the_framework_wrote_itself_is_only_cut(self, session):
+        cap = self._cap(session, 3200)
+        source = cut_inside("head", _PRIVATE_KEY, 1000, cap)
+
+        (text,), _, advisories = self._fold(session, [ControllerText(source)])
+
+        assert text == truncate_text(source, cap).text
+        assert advisories == []
+
+    @pytest.mark.parametrize(
+        ("regex", "lead", "edge"),
+        [
+            (r"acme-[a-z0-9]{30,}", "acme-", "head"),
+            (r"acme-[a-z0-9]{30,}", "acme-", "tail"),
+            (r"(?<=acme key of mine: )[a-z0-9]+", "acme key of mine: ", "tail"),
+        ],
+    )
+    def test_an_operators_own_pattern_counts_at_a_cut(self, session, regex, lead, edge):
+        """Whatever category it is filed under, and also when it looks at the text in front."""
+        session._rule_registry = _operators_patterns(regex)
+        cap = self._cap(session, 3200)
+        source = cut_inside(edge, lead + "zq4" * 12, 20, cap)
+
+        (text,), _, (advisory,) = self._fold(session, [source])
+
+        assert "zq4zq4" not in text and "[REDACTED:acme]" in text
+        assert "acme_leak" in advisory
+
+    def test_the_next_result_gets_the_room_that_the_redacted_text_leaves(self, session):
+        """A batch pays for the text it hands on, not for what stood at the cut."""
+        cap = self._cap(session, 3200)
+        source = cut_inside("head", _PRIVATE_KEY, 1000, cap)
+
+        (first, second), _, _ = self._fold(session, [source, "z" * 10_000], budget=1000)
+
+        assert len(first) < cap - 900
+        assert len(second) == 4 * (1000 - math.ceil(len(first) / 4))
+
+    def test_a_second_cut_leaves_no_broken_redaction(self, session):
+        """Short values grow when they are redacted, so the result is cut again.  What the marker
+        says of ``bash_output`` stays."""
+        cap = self._cap(session, 2000)
+        values = "A_KEY=x\n" * 100
+        for shift in range(24):
+            source = "." * shift + "\n" + values + "plain words only\n" * 4000 + values
+
+            (text,), _, _ = self._fold(session, [source], name="bash_output")
+            session.messages.clear()
+
+            assert "A_KEY=x" not in text and cap - 100 < len(text) <= cap
+            assert _BASH_OUTPUT_CONSUMED_NOTICE in text
+            left = text.replace("[REDACTED:secret]", "").replace(_BASH_OUTPUT_CONSUMED_NOTICE, "")
+            assert left.count("[") == left.count("]") == 1, "the omission marker's own"
+
+    def _wait(self, session, message, answer="a short answer", **config):
+        """What the model gets of two children's messages in a wait result, and the advisories."""
+        whole = _wait_output({"ws-1": message, "ws-2": answer})
+        (text,), _, advisories = self._fold(session, [whole], name="wait_for_workstream", **config)
+        session.messages.clear()
+        assert len(text) <= session.tool_truncation
+        entries = json.loads(text)["results"]
+        assert entries["ws-1"]["truncated"] is True and entries["ws-2"]["truncated"] is False
+        assert entries["ws-1"]["message_chars"] == len(message)
+        return entries["ws-1"]["message"], entries["ws-2"]["message"], advisories
+
+    @pytest.mark.parametrize(
+        ("credential", "kept", "left", "flag"),
+        [
+            (_PRIVATE_KEY, 200, "[REDACTED:private_key] ", "private_key_leak"),
+            ("DB_PASSWORD=" + "zq4" * 9, 25, "[REDACTED:secret] ", "env_file_leak"),
+            ("DB_PASSWORD=" + "zq4" * 9, 15, " ", "env_file_leak"),
+            ("acme-" + "zq4" * 12, 20, "[REDACTED:acme] ", "acme_leak"),
+        ],
+    )
+    def test_a_waited_message_ends_with_the_redaction_of_a_credential_at_its_cut(
+        self, session, credential, kept, left, flag
+    ):
+        """Without the redaction if that doesn't fit, and reported in either case."""
+        session._rule_registry = _operators_patterns(r"acme-[a-z0-9]{30,}")
+        self._cap(session, 3200)
+        words = "plain words only\n" * 4000
+        room = len(self._wait(session, words)[0])
+        before = words[: room - kept - 1] + "\n"
+        message = before + credential + "\n" + words
+
+        received, answer, (advisory,) = self._wait(session, message)
+
+        assert (received, answer) == (before + left, "a short answer")
+        assert flag in advisory
+
+        # Where nothing is to be redacted, the piece is a part of the message like any other.
+        for config in ({"redact_secrets": False}, {"output_guard": False}):
+            as_cut, _, _ = self._wait(session, message, **config)
+            assert message.startswith(as_cut) and len(as_cut) > len(before) + 10
+
+    def test_a_secret_on_a_waited_messages_last_line_leaves_the_next_answer(self, session):
+        """In the JSON the line break behind it is a ``\\n`` that ends no value."""
+        self._cap(session, 8000)
+        words = "plain words only\n" * 4000
+        room = len(self._wait(session, words)[0])
+        before = words[: room - 200] + "\n"
+        message = before + "DB_PASSWORD=swordfish-91\n" + "=" * 20_000
+
+        received, answer, _ = self._wait(session, message)
+
+        assert received == before + "DB_PASSWORD=[REDACTED:secret] "
+        assert answer == "a short answer"
+
+    def test_a_waited_message_without_any_room_stays_empty(self, session):
+        """So the children's entries keep the room that they need."""
+        whole = _wait_output({f"ws-{i}": "plain words only\n" * 30 for i in range(30)})
+        self._cap(session, len(_refit_wait_result(whole, 0)))
+
+        (text,), _, _ = self._fold(session, [whole], name="wait_for_workstream")
+
+        entries = json.loads(text)["results"].values()
+        assert [entry["message"] for entry in entries] == [""] * 30
+
+    @pytest.mark.parametrize("secret", ["A_KEY=x ", "/cb?token=swordfish "])
+    def test_a_wait_result_fitted_again_breaks_no_redaction(self, session, secret):
+        """Redaction lengthens the messages past the limit, and they are cut again."""
+        self._cap(session, 8000)
+        for shift in range(24):
+            received, answer, _ = self._wait(session, "." * shift + " " + secret * 4000)
+
+            assert answer == "a short answer"
+            assert len(received) > 6000
+            assert not set("[]") & set(received.replace("[REDACTED:secret]", "")), shift
 
 
 _SPAWN_CALL = [

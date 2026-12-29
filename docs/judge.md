@@ -459,8 +459,8 @@ This endpoint requires the `admin.judge` permission.
 
 ### `approve_request` (extended)
 
-When the judge is active, `approve_request` items include a `verdict` field
-with the heuristic verdict, and the event includes a `judge_pending` flag
+When the judge is active, `approve_request` items include a `heuristic_verdict`
+field with the heuristic verdict, and the event includes a `judge_pending` flag
 indicating that an LLM verdict is in flight:
 
 ```json
@@ -476,7 +476,7 @@ indicating that an LLM verdict is in flight:
       "approval_label": "bash",
       "needs_approval": true,
       "error": null,
-      "verdict": {
+      "heuristic_verdict": {
         "verdict_id": "a1b2c3d4e5f6",
         "call_id": "call_abc123",
         "func_name": "bash",
@@ -631,6 +631,13 @@ exactly one of these markers holds no secret, so text redacted once, such as a
 child's tool result that `inspect_workstream` reads back, is not reported as a
 credential leak again.
 
+The main loop cuts a long result to its share of the context before the guard
+reads it. No pattern matches what a cut leaves of a private key or a token, so
+the loop puts the marker in its place while the rest of the credential is still
+at hand, and the guard reports it like a whole one. With `redact_secrets` off
+the piece stays, and the finding still reports it. The same goes for a child's
+message that a `wait_for_workstream` result cuts to fit.
+
 A URL query or fragment parameter named `token`, `access_token`,
 `refresh_token`, `id_token`, `auth_token`, `api_token`, `session_token`,
 `bearer_token` or `secret_token` (also without the underscore, as in
@@ -652,6 +659,17 @@ or `\t` escape, as inside an encoded URL or an escaped string. Both rules run
 before the rules that recognise a key by its prefix, so a value or token that
 starts with such a key is still redacted whole. The browser's display redaction
 applies these rules too.
+
+Questions in a chat, audit details and the framework's own log previews go
+further: a value under one of the JSON-secret names, or
+under a token or key name such as `session_token`, `api_token` or `access_key`, is
+redacted whatever it looks like, except `true`, `false`, `none` and `null`, in a
+line `password: ...`, in `password=...` or `--password=...`, and in JSON at any
+length. The guard leaves these in tool output, which holds code that the model
+has to read. In the text of a stored error, a line that
+begins with such a name keeps what follows when that is several words, which
+is its reason (`token: expired at 12:03`). One value there is redacted like
+anywhere else.
 
 ### Configuration
 

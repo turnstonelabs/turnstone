@@ -317,6 +317,89 @@ assert(summary.querySelector('.conv-row-args').textContent === '⚙ bash: true '
     )
 
 
+def test_what_a_reader_could_not_see_is_spelled_out() -> None:
+    """Characters that turn the reading order, and those that are drawn as nothing: in the row, the
+    full call, the verdict and what is approved for good."""
+    _builders(
+        r"""
+const ch = code => String.fromCodePoint(code);
+const command = 'echo one ' + ch(0x2067) + 'two' + ch(0x2069);
+const seen = 'echo one [U+2067]two[U+2069]';
+const url = 'https://example.com/a.png' + ch(0xe0061) + ch(0x200b);
+const seenUrl = 'https://example.com/a.png[U+E0061][U+200B]';
+
+const holder = document.createElement('div');
+holder.appendChild(conv.buildConvCmd({func_name: 'bash', header: '⚙ bash: ' + command,
+  preview: '    ' + command + '\n    ' + url}));
+assert(text(holder.querySelector('.conv-row-cmd')) === '$ ' + seen,
+  'the command line: ' + JSON.stringify(text(holder.querySelector('.conv-row-cmd'))));
+assert(text(holder.querySelector('.conv-row-diff')) === '    ' + seen + '\n    ' + seenUrl,
+  'the preview: ' + JSON.stringify(text(holder.querySelector('.conv-row-diff'))));
+const summary = conv.buildConvRow({func_name: 'x' + ch(0x200b), call_id: 's'},
+  {argsText: '⚙ bash: ' + command});
+assert(summary.querySelector('.conv-row-args').textContent === '⚙ bash: ' + seen, 'a coordinator row');
+assert(text(summary.querySelector('.conv-row-name')) === 'x[U+200B]', 'a made-up name');
+const always = conv.buildConvActions({alwaysLabel: 'Always approve mcp_resource__' + url})
+  .querySelector('.conv-btn--always');
+assert(always.title === 'Always approve mcp_resource__' + seenUrl
+  && always.getAttribute('aria-label') === always.title, 'what is allowed for good: ' + always.title);
+
+const shown = args(open(row('mcp__web__post', JSON.stringify({
+  command, ['ur' + ch(0x200b) + 'l']: url, headers: {['x' + ch(0x202e) + 'y']: command}}))));
+assert(shown[0][1] === seen, 'the full call: ' + JSON.stringify(shown[0]));
+assert(shown[1][0] === 'ur[U+200B]l' && shown[1][1] === seenUrl, 'its names too: ' + JSON.stringify(shown[1]));
+assert(shown[2][1] === JSON.stringify({'x[U+202E]y': seen}, null, 2),
+  'and names further in: ' + JSON.stringify(shown[2]));
+
+// A rule's sentence quotes the command, and the judge may.
+const verdict = document.createElement('div');
+verdict.appendChild(conv.buildConvVerdict({risk_level: 'low', recommendation: 'approve',
+  intent_summary: 'Runs ' + command, reasoning: 'Only ' + command, evidence: ['Saw ' + command]}));
+for (const [part, words] of [['summary', 'Runs '], ['reasoning', 'Only '], ['evidence', '• Saw ']]) {
+  const el = verdict.querySelector('.conv-verdict-' + part);
+  assert(text(el) === words + seen, 'the verdict, ' + part + ': ' + JSON.stringify(text(el)));
+}
+"""
+    )
+
+
+def test_a_direction_mark_stays_in_a_task_and_shows_anywhere_else() -> None:
+    _builders(
+        r"""
+const mark = String.fromCodePoint(0x200f);
+const hello = 'שלום!' + mark;
+const card = item => {
+  const holder = document.createElement('div');
+  holder.appendChild(conv.buildConvCmd(item));
+  return [text(holder.querySelector('.conv-row-cmd')), text(holder.querySelector('.conv-row-diff'))];
+};
+const name = 'א' + mark;
+const cards = [
+  [{func_name: 'task_agent', header: '⚙ task_agent: ' + name, preview: hello}, ['א[U+200F]', hello]],
+  // The node's own line in a file change names where a link leads.
+  [{func_name: 'write_file', header: '⚙ write_file: ' + name, preview: 'Warning: symlink ' + hello},
+    ['א[U+200F]', 'Warning: symlink שלום![U+200F]']],
+  [{func_name: 'bash', header: '⚙ bash: echo ' + hello, preview: 'echo ' + hello},
+    ['$ echo שלום![U+200F]', 'echo שלום![U+200F]']],
+];
+for (const [item, shown] of cards) {
+  assert(JSON.stringify(card(item)) === JSON.stringify(shown),
+    'the row of ' + item.func_name + ': ' + JSON.stringify(card(item)));
+}
+const calls = [
+  ['task_agent', {prompt: hello, skill: name}, [hello, 'א[U+200F]']],
+  ['write_file', {path: name, content: hello}, ['א[U+200F]', 'שלום![U+200F]']],
+  ['bash', {command: hello}, ['שלום![U+200F]']],
+];
+for (const [tool, given, shown] of calls) {
+  const values = args(open(row(tool, JSON.stringify(given)))).map(([_name, value]) => value);
+  assert(JSON.stringify(values) === JSON.stringify(shown),
+    'the full call of ' + tool + ': ' + JSON.stringify(values));
+}
+"""
+    )
+
+
 def _child_approval_block(scenario: str) -> None:
     """Run *scenario* with the coordinator's children-tree approval block: its
     real renderers, beside the shared builders they import."""
@@ -331,7 +414,8 @@ def _child_approval_block(scenario: str) -> None:
     )
     _run(
         f"const conv = await import({_shared('conversation.js')});\n"
-        "const { maxSeverityItem, buildConvApprovalPreview, convShownText } = conv;\n"
+        "const { maxSeverityItem, buildConvApprovalPreview, buildConvHiddenWarning, convShownText,"
+        " wireConvAnswer } = conv;\n"
         "const submitChildApproval = () => {};\n" + renderers + "\n" + scenario
     )
 
@@ -429,6 +513,52 @@ block = blockFor([refused]);
 const banner = block.querySelector('.approval-policy-block').textContent;
 assert(!banner.includes(key) && !banner.includes(ESC) && banner.includes(ch(0x241b) + '[2J'),
   'the policy banner is redacted and shows its controls: ' + JSON.stringify(banner));
+"""
+    )
+
+
+def test_child_approval_block_warns_of_a_hidden_part() -> None:
+    """Approve in the children tree runs every call, the ones stacked under "more" too."""
+    _child_approval_block(
+        r"""
+const call = (id, preview) => ({call_id: id, func_name: 'write_file', needs_approval: true,
+  header: '⚙ write_file: .env', preview});
+const block = (...items) => renderApprovalBlock({ws_id: 'ws-1', name: 'child'}, {call_id: 'c1', items});
+const key = 'API_KEY=x;rm${IFS}-r${IFS}/srv';
+const more = el => !!el.querySelector('.approval-disclosure').open;
+const plain = block(call('c1', 'a'), call('c2', 'b'));
+assert(!plain.querySelector('.conv-hidden-warning') && !more(plain), 'nothing is hidden');
+const hidden = block(call('c1', 'a'), call('c2', key));
+const at = hidden.children.findIndex(el => el.classList.contains('conv-hidden-warning'));
+assert(at > 0 && hidden.children[at + 1].classList.contains('approval-actions'),
+  'the warning stands above the buttons');
+assert(more(hidden), 'and the call it is about is in view');
+assert(!more(block(call('c1', key), call('c2', 'b'))), 'which the first call always is');
+"""
+    )
+
+
+def test_child_approval_block_shows_a_calls_header_above_its_preview() -> None:
+    """The preview of a file change has no path, and that of a task no skill."""
+    _child_approval_block(
+        r"""
+const call = (id, name, header, preview) => ({call_id: id, func_name: name, needs_approval: true,
+  header, preview});
+const items = [
+  call('c1', 'write_file', '⚙ write_file: /srv/site/index.html', '    <p>hello</p>'),
+  call('c2', 'task_agent', '⚙ task_agent (autonomous agent, skill: deploy)', '    Ship it.'),
+  call('c3', 'bash', '⚙ bash: make', ''),
+];
+const block = renderApprovalBlock({ws_id: 'ws-1', name: 'child'}, {call_id: 'c1', items});
+const stacked = block.querySelectorAll('.approval-sub-item');
+const parts = el => ['.conv-row-cmd', '.approval-preview'].map(selector => el.querySelectorAll(selector)
+  .filter(part => el !== block || !stacked.some(sub => sub.contains(part))).map(text));
+const shown = [block, ...stacked].map(parts);
+assert(JSON.stringify(shown) === JSON.stringify([
+  [['⚙ write_file: /srv/site/index.html'], ['    <p>hello</p>']],
+  [['⚙ task_agent (autonomous agent, skill: deploy)'], ['    Ship it.']],
+  [[], ['⚙ bash: make']],
+]), JSON.stringify(shown));
 """
     )
 
@@ -660,6 +790,8 @@ InteractivePane.prototype._createDOM = function() {
   html.appendChild(this.el);
   this.inputEl = document.createElement('textarea');
   this.sendBtn = document.createElement('button');
+  this.el.append(this.inputEl, this.sendBtn);
+  this.composer = {setSendBlocked() {}};
 };
 const pane = new InteractivePane('ws-full', {base: ''});
 pane.isNearBottom = () => false;
@@ -821,99 +953,13 @@ def _handler(source: str, anchor: str) -> str:
     return body
 
 
-def test_keys_on_a_control_never_decide_the_call_in_the_interactive_pane() -> None:
-    """While a call awaits approval, Enter on a focused control runs that control
-    (on Deny it denies), and Escape on a full call or "show all" does nothing.
-    Enter on Deny used to approve."""
-    handler = _handler(
-        (_SHARED / "interactive.js").read_text(encoding="utf-8"),
-        'this.el.addEventListener("keydown", (e) => ',
-    )
-    _pane(
-        f"const {{convKeyBelongsToControl}} = await import({_shared('conversation.js')});\n"
-        + r"""
-FakeElement.prototype.value = '';
-const decisions = [];
-pane.resolveApproval = approved => decisions.push(approved);
-const item = {call_id: 'k1', func_name: 'bash', header: 'bash: rm -rf /tmp/x', preview: '',
-  needs_approval: true, arguments: '{"command": "rm -rf /tmp/x"}'};
-receive({type: 'approve_request', cycle_id: 'cy1', items: [item]});
-const summary = document.createElement('summary');
-root.appendChild(summary);
-const keydown = (function() { return (e) => """
-        + handler
-        + r"""; }).call(pane);
-const press = (target, key) => { target.focus(); keydown({key, target, shiftKey: false, preventDefault() {}}); };
-const toggle = root.querySelector('.conv-row-full-toggle');
-press(root.querySelector('.conv-btn--deny'), 'Enter');
-press(toggle, 'Enter');
-press(summary, 'Enter');
-assert(decisions.length === 0, 'Enter on a control must not approve: ' + JSON.stringify(decisions));
-press(toggle, 'y');
-press(rowFor('k1'), 'Enter');
-assert(JSON.stringify(decisions) === '[true,true]', 'letters, and Enter elsewhere, still approve');
-press(toggle, 'Escape');
-toggle.click();
-press(toggle, 'Escape');
-press(rowFor('k1').querySelector('.conv-row-full'), 'Escape');
-assert(decisions.length === 2, 'Escape on a full call, open or closed, decides nothing');
-assert(rowFor('k1').dataset.fullCall === 'open', 'and leaves it as it was');
-press(rowFor('k1'), 'Escape');
-assert(JSON.stringify(decisions) === '[true,true,false]', 'Escape elsewhere denies');
-press(root.querySelector('.conv-feedback'), 'Enter');
-assert(JSON.stringify(decisions) === '[true,true,false,true]', 'Enter in the feedback field approves');
-""",
-        browser=True,
-    )
-
-
-def test_keys_on_a_control_never_decide_the_call_in_the_coordinator() -> None:
-    handler = _handler(
-        _COORDINATOR.read_text(encoding="utf-8"),
-        'root.addEventListener(\n    "keydown",\n    function (e) ',
-    )
-    _run(
-        f"const {{convKeyBelongsToControl}} = await import({_shared('conversation.js')});\n"
-        + r"""
-const resolved = [];
-const batch = document.createElement('div');
-const sbApprovalEl = document.createElement('button');
-const _currentPendingBatch = () => batch;
-const _resolveBatchAction = (b, approved, always) => resolved.push([approved, always]);
-const keydown = function (e) """
-        + handler
-        + r""";
-const press = (target, key, extra = {}) => {
-  document.activeElement = target;
-  keydown({key, target, preventDefault() {}, ...extra});
-};
-const deny = document.createElement('button');
-const toggle = document.createElement('button');
-toggle.className = 'conv-row-full-toggle';
-const summary = document.createElement('summary');
-const row = document.createElement('div');
-batch.append(deny, toggle, summary, row);
-press(deny, 'Enter');
-press(toggle, 'Enter');
-press(summary, 'Enter');
-assert(resolved.length === 0, 'Enter on a control must not approve: ' + JSON.stringify(resolved));
-press(toggle, 'd');
-press(row, 'Enter');
-assert(JSON.stringify(resolved) === '[[false,false],[true,false]]', 'D and Enter elsewhere still resolve');
-press(toggle, 'Escape');
-assert(resolved.length === 2, 'Escape on a full call decides nothing');
-press(row, 'Escape');
-assert(JSON.stringify(resolved.at(-1)) === '[false,false]', 'Escape elsewhere denies');
-""",
-        browser=True,
-    )
-
-
 # The real interactive pane with its real keydown listener (the _PANE stub's
 # _createDOM registers none), keys dispatched as a browser does: at the focused
 # element, the page if nothing is, and Enter that no handler prevented clicks a
 # focused button.
 _KEYS = r"""
+let time = 0;
+performance.now = () => (time += 1000); // nobody here answers in a question's first moment
 FakeElement.prototype.value = '';
 const decisions = [];
 pane.resolveApproval = (approved, always) => decisions.push(always ? 'always' : approved);
@@ -937,8 +983,7 @@ const bash = {call_id: 'k1', func_name: 'bash', header: 'bash: rm -rf /srv', pre
 
 _FOCUS_SCENARIOS = {
     # The early-paint shell is rebuilt when approval is asked for; whoever was
-    # reading the call keeps it, focus included, and the feedback field does
-    # not take focus from them a frame later.
+    # reading the call keeps it, focus included.
     "upgrade-with-the-toggle-focused": r"""
 receive({type: 'tool_pending', items: [writeCall('u1')]});
 flushFrames();
@@ -971,8 +1016,8 @@ key('Enter');
 assert(decisions.length === 0, 'neither key decides the call: ' + JSON.stringify(decisions));
 assert(value.dataset.expanded === 'false', 'Enter collapses the value');
 """,
-    # Focus on anything else in the shell is lost when it is emptied; the
-    # feedback field does not pick it up.
+    # Focus on anything else in the shell is lost when it is emptied, and
+    # nothing picks it up.
     "upgrade-with-something-else-focused": r"""
 receive({type: 'tool_pending', items: [writeCall('u1')]});
 flushFrames();
@@ -1001,70 +1046,6 @@ key('Escape');
 key('Enter');
 assert(decisions.length === 0, 'neither key decides the new call: ' + JSON.stringify(decisions));
 """,
-    # With nothing in hand the new card takes focus, as it always has.
-    "a-new-card-with-nothing-focused": r"""
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-flushFrames();
-assert(document.activeElement === root.querySelector('.conv-feedback'),
-  'the feedback field takes focus: ' + describe(document.activeElement));
-key('Enter');
-assert(JSON.stringify(decisions) === '[true]', 'and Enter there approves: ' + JSON.stringify(decisions));
-""",
-    # Focus sits in the empty composer right after a message is sent; the card
-    # is what comes next.
-    "a-new-card-after-sending": r"""
-pane.el.appendChild(pane.inputEl);
-pane.inputEl.value = '';
-pane.inputEl.focus();
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-flushFrames();
-assert(document.activeElement === root.querySelector('.conv-feedback'),
-  'the feedback field takes focus: ' + describe(document.activeElement));
-""",
-    "a-new-card-after-clicking-send": r"""
-pane.el.appendChild(pane.inputEl);
-pane.el.appendChild(pane.sendBtn);
-pane.inputEl.value = '';
-pane.sendBtn.focus();
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-flushFrames();
-assert(document.activeElement === root.querySelector('.conv-feedback'),
-  'the feedback field takes focus: ' + describe(document.activeElement));
-""",
-    # In the console a click on transcript text focuses the pane's section.
-    "a-new-card-after-a-click-in-the-transcript": r"""
-const section = document.createElement('section');
-html.appendChild(section);
-section.appendChild(pane.el);
-section.focus();
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-flushFrames();
-assert(document.activeElement === root.querySelector('.conv-feedback'),
-  'the feedback field takes focus: ' + describe(document.activeElement));
-""",
-    # Someone typing the next message keeps the composer, whether the browser
-    # leaves focus on it once the card disables it or moves it to the page.
-    "a-new-card-while-typing": r"""
-pane.el.appendChild(pane.inputEl);
-pane.inputEl.value = 'and then update the';
-pane.inputEl.focus();
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-assert(pane.inputEl.disabled === true, 'the card disables the composer');
-flushFrames();
-assert(document.activeElement === pane.inputEl, 'focus stays: ' + describe(document.activeElement));
-key('y');
-key('Enter');
-assert(decisions.length === 0, 'keys in the composer decide nothing: ' + JSON.stringify(decisions));
-""",
-    "a-new-card-while-typing-focus-moved-to-the-page": r"""
-pane.el.appendChild(pane.inputEl);
-pane.inputEl.value = 'and then update the';
-pane.inputEl.focus();
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-document.activeElement = document.body;
-flushFrames();
-assert(document.activeElement === document.body, 'nothing takes focus: ' + describe(document.activeElement));
-""",
     "a-new-card-while-another-pane-has-focus": r"""
 const other = document.createElement('textarea');
 html.appendChild(other);
@@ -1072,14 +1053,6 @@ other.focus();
 receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
 flushFrames();
 assert(document.activeElement === other, 'focus stays there: ' + describe(document.activeElement));
-""",
-    # Focus someone takes between the card's paint and its frame stays theirs.
-    "focus-taken-before-the-frame": r"""
-receive({type: 'approve_request', cycle_id: 'cy1', items: [bash]});
-const toggle = rowFor('k1').querySelector('.conv-row-full-toggle');
-toggle.focus();
-flushFrames();
-assert(document.activeElement === toggle, 'focus stays: ' + describe(document.activeElement));
 """,
     "a-new-card-in-a-background-tab": r"""
 pane._host = {...pane._host, isFocused: () => false};
@@ -1102,10 +1075,10 @@ flushFrames();
 rowFor('k1').querySelector('.conv-row-full-toggle').focus();
 key('a', {ctrlKey: true});
 key('a', {metaKey: true});
-rowFor('k1').focus();
+root.querySelector('.conv-btn--deny').focus();
 key('y', {altKey: true});
 key('n', {altKey: true});
-key('Enter', {ctrlKey: true});
+key('a', {ctrlKey: true});
 assert(decisions.length === 0, 'no accelerator decides the call: ' + JSON.stringify(decisions));
 key('a');
 assert(JSON.stringify(decisions) === '["always"]', 'a bare a still approves always: ' + JSON.stringify(decisions));
@@ -1120,7 +1093,7 @@ def test_an_approval_card_leaves_focus_with_the_reader(scenario: str) -> None:
         'this.el.addEventListener("keydown", (e) => ',
     )
     _pane(
-        f"const {{convKeyBelongsToControl}} = await import({_shared('conversation.js')});\n"
+        f"const {{pressConvAnswer}} = await import({_shared('conversation.js')});\n"
         "pane.isNearBottom = () => true;\n"
         "pane.el.addEventListener('keydown', (function() { return (e) => "
         + handler
@@ -1153,6 +1126,8 @@ globalThis.Composer = class {
   }
   setBusy() {} setSendBlocked() {} destroy() {}
 };
+let time = 0;
+performance.now = () => (time += 1000); // nobody here answers in a question's first moment
 const posts = [];
 globalThis.fetch = async (url, init) => {
   if (init && init.method === 'POST' && String(url).endsWith('/approve')) {
@@ -1216,12 +1191,12 @@ assert(rowFor('c1').dataset.fullCall === 'open', 'the call opened');
     )
 
 
-def test_a_verdict_leaves_a_coordinator_scrolled_back_where_it_is(tmp_path: Path) -> None:
+def test_a_question_leaves_a_coordinator_scrolled_back_where_it_is(tmp_path: Path) -> None:
     _coordinator(
         r"""
+stopFollowing();
 receive({type: 'approve_request', cycle_id: 'cy1', items: [item]});
 flushFrames();
-root.querySelector('#coord-messages').dispatchEvent(new CustomEvent('conv-detail-open', {bubbles: true}));
 receive(verdict);
 flushFrames();
 assert(document.activeElement === null, 'nothing takes focus: ' + describe(document.activeElement));
@@ -1230,24 +1205,9 @@ assert(document.activeElement === null, 'nothing takes focus: ' + describe(docum
     )
 
 
-def test_a_verdict_focuses_approve_for_no_one_reading(tmp_path: Path) -> None:
-    _coordinator(
-        r"""
-receive({type: 'approve_request', cycle_id: 'cy1', items: [item]});
-flushFrames();
-receive(verdict);
-flushFrames();
-const approve = root.querySelector('.conv-actions button[data-role="approve"]');
-assert(approve && document.activeElement === approve,
-  'the verdict hands focus to Approve: ' + describe(document.activeElement));
-""",
-        tmp_path,
-    )
-
-
-# A verdict moves focus only from no one, with one protective exception: a deny
-# verdict moves it to Deny from the batch's own head or actions.  Nothing moves
-# focus onto Approve from where someone put it.
+# A question, and the verdict on it, move focus only from no one, to the head of
+# the batch.  One exception protects: a deny verdict moves it to Deny, also from
+# the batch's own head or actions.  Nothing moves focus onto Approve.
 _COORDINATOR_FOCUS = {
     "a-reader-on-deny-keeps-it": r"""
 receive({type: 'approve_request', cycle_id: 'cy1', items: [item], judge_pending: true});
@@ -1284,8 +1244,7 @@ assert(JSON.stringify(posts) === '[false]', 'and Enter denies: ' + JSON.stringif
 receive({type: 'approve_request', cycle_id: 'cy1', items: [call('c1'), call('c2')], judge_pending: true});
 flushFrames();
 receive(verdictFor('c1', 'approve'));
-flushFrames();
-assert(document.activeElement === btn('approve'), 'approve verdict: ' + describe(document.activeElement));
+btn('approve').focus();
 receive(verdictFor('c2', 'deny'));
 flushFrames();
 assert(document.activeElement === btn('deny'), 'a later deny moves it: ' + describe(document.activeElement));
@@ -1385,6 +1344,7 @@ flushFrames();
 const placeholder = document.createElement('span');
 placeholder.className = 'img-placeholder';
 placeholder.setAttribute('role', 'button');
+placeholder.setAttribute('tabindex', '0');
 messages.appendChild(placeholder);
 placeholder.focus();
 await key('Enter');

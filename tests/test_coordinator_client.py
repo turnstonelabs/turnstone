@@ -3840,6 +3840,27 @@ def test_fit_wait_result_cuts_a_lone_message_to_fill_the_budget():
     assert "message_chars" not in result["results"]["a"]
 
 
+def test_fit_wait_result_lets_the_caller_cut_a_message():
+    """``clip`` gets each message that is cut, whole, and the characters it has room for.  The ones
+    that stay whole pass it by."""
+    from turnstone.console.coordinator_client import _fit_wait_result
+
+    long = "word " * 2000
+    result = _wait_result_with({"a": long, "b": "a short answer"})
+    plain = json.loads(_fit_wait_result(result, budget=4000))["results"]
+    asked = []
+
+    def clip(message, end):
+        asked.append((message, end))
+        return message[: end - 100]
+
+    entries = json.loads(_fit_wait_result(result, budget=4000, clip=clip))["results"]
+
+    assert asked == [(long, len(plain["a"]["message"]))]
+    assert entries["a"] == {**plain["a"], "message": plain["a"]["message"][:-100]}
+    assert entries["b"] == plain["b"] == result["results"]["b"]
+
+
 def test_fit_wait_result_keeps_the_smallest_whole_so_the_fewest_are_cut():
     """As many messages as fit stay whole, smallest first, and only the rest are cut, sharing
     what is left evenly."""

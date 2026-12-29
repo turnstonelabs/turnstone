@@ -11,10 +11,14 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import readline
+import select
 import sys
+import termios
 import textwrap
 import threading
+import tty
 from typing import TYPE_CHECKING, Any, Literal
 
 from turnstone.core.adapters.interactive_adapter import InteractiveAdapter
@@ -36,6 +40,7 @@ from turnstone.ui.colors import (
     BOLD,
     DIM,
     GREEN,
+    PROSE_PREVIEWS,
     RED,
     RESET,
     YELLOW,
@@ -45,6 +50,7 @@ from turnstone.ui.colors import (
     green,
     red,
     show_controls,
+    visible,
     yellow,
 )
 from turnstone.ui.markdown import MarkdownRenderer
@@ -92,7 +98,7 @@ SLASH_COMMANDS = [
 ]
 
 
-def _style_preview(preview: str) -> str:
+def _style_preview(preview: str, *, prose: bool = False) -> str:
     """Colour an approval preview's lines as the session used to: removed lines
     red, added lines green, edit separators, warnings and notes yellow, the rest
     dim.  The session sends previews as plain text, so it no longer colours them
@@ -100,12 +106,12 @@ def _style_preview(preview: str) -> str:
 
     Takes the preview as the session sent it: each line's marker is read as
     written, where a form feed or another whitespace control still counts as
-    indentation, and the line is printed with its control characters shown.
+    indentation, and the line is printed ``visible``.
     """
     styled: list[str] = []
     for line in preview.split("\n"):
         text = line.strip()
-        shown = show_controls(line)
+        shown = visible(line, prose=prose)
         if text.startswith(("---", "Warning:", "(")):
             styled.append(yellow(shown))
         elif text.startswith("-"):
@@ -119,7 +125,7 @@ def _style_preview(preview: str) -> str:
 
 def _shown(values: dict[str, Any]) -> dict[str, Any]:
     """A copy of *values* to print from, each string in it, and each string in a
-    list in it, through ``show_controls``.
+    list in it, through ``visible``.
 
     For the dicts the session hands the UI (an approval item, a verdict, an output
     assessment, a sub-agent step), so a top-level field printed from one is shown
@@ -133,11 +139,27 @@ def _shown(values: dict[str, Any]) -> dict[str, Any]:
     copy: dict[str, Any] = {}
     for key, value in values.items():
         if isinstance(value, str):
-            value = show_controls(value)
+            value = visible(value)
         elif isinstance(value, list):
-            value = [show_controls(v) if isinstance(v, str) else v for v in value]
+            value = [visible(v) if isinstance(v, str) else v for v in value]
         copy[key] = value
     return copy
+
+
+_PLAIN_LABEL = re.compile(r"[\w.:/@%+~*-]{1,128}")
+
+
+def _plain_label(item: dict[str, Any]) -> str:
+    """What a sentence of the client calls *item*: its approval label, if that is a plain word.
+
+    A label can end in text that a model chose, such as the address of a resource, and an MCP
+    server chooses the names of its tools.
+    """
+    tool = visible(item.get("func_name") or "")
+    label = visible(item.get("approval_label") or tool)
+    if _PLAIN_LABEL.fullmatch(label):
+        return label
+    return f"{tool if _PLAIN_LABEL.fullmatch(tool) else 'tool'} call like this one"
 
 
 def _show_lines(text: str) -> str:
@@ -190,8 +212,9 @@ class TerminalUI(SessionUI):
     Text from a model or from outside (a tool, a server, the judge) goes through
     ``show_controls`` before the UI colours and prints it, so it can't move the
     cursor, rewrite a line, or leave the terminal in a mode (line wrap off,
-    hidden text) that changes how a later approval card reads.  ``on_info``
-    messages are composed by the session with its own colours and print as sent.
+    hidden text) that changes how a later approval card reads.  The card itself
+    goes through ``visible``, which shows more.  ``on_info`` messages are composed
+    by the session with its own colours and print as sent.
     """
 
     def __init__(self) -> None:
@@ -384,8 +407,10 @@ class TerminalUI(SessionUI):
                 item = _shown(raw)
                 header = item.get("header") or item.get("func_name", "")
                 if item.get("error"):
+                    # It can quote the call, so what follows a line break stands further in.
+                    error = item["error"].replace("\n", "\n      ")
                     lines.append(f"  {red(header)}\n")
-                    lines.append(f"  {red(item['error'])}\n")
+                    lines.append(f"  {red(error)}\n")
                 else:
                     lines.append(f"  {yellow(header)}\n")
                 if item.get("preview"):
@@ -394,7 +419,9 @@ class TerminalUI(SessionUI):
                     styled = (
                         red(item["preview"])
                         if item.get("error")
-                        else _style_preview(raw["preview"])
+                        else _style_preview(
+                            raw["preview"], prose=raw.get("func_name") in PROSE_PREVIEWS
+                        )
                     )
                     lines.append(styled + "\n")
                 verdict = item.get("_heuristic_verdict")
@@ -424,20 +451,34 @@ class TerminalUI(SessionUI):
 
             # Prompt
             no_input = False
-            asked = [_shown(it) for it in pending]
+            asked = [_plain_label(it) for it in pending]
             try:
                 if len(pending) == 1:
-                    label = asked[0].get("approval_label", asked[0]["func_name"])
                     prompt_text = (
-                        f"    \001{BOLD}\002Allow {label}?\001{RESET}\002 "
+                        f"    \001{BOLD}\002Allow {asked[0]}?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
                     )
                 else:
-                    labels = ", ".join(it.get("approval_label", it["func_name"]) for it in asked)
+                    labels = ", ".join(asked)
                     prompt_text = (
                         f"    \001{BOLD}\002Allow {len(pending)} tools ({labels})?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
                     )
+                if sys.stdin.isatty():
+                    # Typed before the question was there, so it is no answer to it.
+                    # Somebody who is still typing gets half a second of quiet to stop.
+                    fd, early = sys.stdin.fileno(), False
+                    mode = termios.tcgetattr(fd)
+                    try:
+                        tty.setcbreak(fd, termios.TCSANOW)
+                        while select.select([fd], [], [], 0.5)[0] and os.read(fd, 4096):
+                            early = True
+                    finally:
+                        termios.tcsetattr(fd, termios.TCSANOW, mode)
+                    if early:
+                        self._write_terminal(
+                            f"  {DIM}What you typed before this question was not used.{RESET}\n"
+                        )
                 resp = input(prompt_text).strip()
             except (EOFError, KeyboardInterrupt) as exc:
                 self._write_terminal("\n")
@@ -455,16 +496,10 @@ class TerminalUI(SessionUI):
                 )
                 return False, "Cancelled by user"
 
-            # Parse decision and optional feedback: "y, use absolute path"
-            decision = resp.lower()
-            feedback = None
-            for sep in (",", " "):
-                if sep in resp:
-                    decision = resp[: resp.index(sep)].strip().lower()
-                    feedback = resp[resp.index(sep) + 1 :].strip() or None
-                    break
-
-            if decision in ("a", "always"):
+            # Only these words, alone or before a comma, let the batch run:
+            # "y, use absolute path".
+            decision, _, feedback = (part.strip() for part in resp.partition(","))
+            if decision.lower() in ("a", "always"):
                 tool_names = {
                     it.get("approval_label", "") or it.get("func_name", "")
                     for it in pending
@@ -472,13 +507,17 @@ class TerminalUI(SessionUI):
                 }
                 tool_names.discard("")
                 self.auto_approve_tools.update(tool_names)
-                return True, feedback
-            elif decision in ("y", "yes"):
-                return True, feedback
+                return True, feedback or None
+            elif decision.lower() in ("y", "yes"):
+                return True, feedback or None
             else:
+                # Any other line says no, and the model reads all of it, but
+                # for a "n" or "no" in front.
+                word, _, rest = resp.replace(",", " ", 1).partition(" ")
+                reason = rest.strip() if word.lower() in ("n", "no") else resp
                 denial_msg = "Denied by user"
-                if feedback:
-                    denial_msg += f": {feedback}"
+                if reason:
+                    denial_msg += f": {reason}"
                 for item in pending:
                     item["denied"] = True
                     item["denial_msg"] = denial_msg
@@ -751,9 +790,7 @@ class WorkstreamTerminalUI(TerminalUI):
         """
         if self.is_foreground:
             return True
-        tool_names = ", ".join(
-            it.get("approval_label", it.get("func_name", "?")) for it in map(_shown, pending)
-        )
+        tool_names = ", ".join(map(_plain_label, pending))
         self._show(f"{YELLOW}Waiting for approval: {tool_names}{RESET}\n")
         # Foreground state is persistent, so close must not set this event
         # merely to wake us: a later durability refusal would leave a live

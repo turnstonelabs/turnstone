@@ -29,6 +29,7 @@ InteractivePane.prototype._createDOM = function() {
   html.appendChild(this.el);
   this.inputEl = document.createElement('textarea');
   this.sendBtn = document.createElement('button');
+  this.composer = {setSendBlocked() {}};
 };
 const pane = new InteractivePane('ws/2', {base: '/node/lab'});
 pane.isNearBottom = () => false;

@@ -106,7 +106,8 @@ more than 90 seconds without data on this route, or a long clip ends in an HTML
 human approval decision. The default `0` disables passive timeout denial: the
 workstream waits until an authorized user approves or rejects the request, or
 until the workstream is cancelled or closed. Set `3600` to restore the previous
-one-hour behavior.
+one-hour behavior. When the time is up, the call doesn't run, and the model
+reads that nobody answered.
 
 The value is captured when each approval batch begins. A hot reload therefore
 affects the next approval without changing the deadline of a request already
