@@ -459,8 +459,8 @@ This endpoint requires the `admin.judge` permission.
 
 ### `approve_request` (extended)
 
-When the judge is active, `approve_request` items include a `verdict` field
-with the heuristic verdict, and the event includes a `judge_pending` flag
+When the judge is active, `approve_request` items include a `heuristic_verdict`
+field with the heuristic verdict, and the event includes a `judge_pending` flag
 indicating that an LLM verdict is in flight:
 
 ```json
@@ -476,7 +476,7 @@ indicating that an LLM verdict is in flight:
       "approval_label": "bash",
       "needs_approval": true,
       "error": null,
-      "verdict": {
+      "heuristic_verdict": {
         "verdict_id": "a1b2c3d4e5f6",
         "call_id": "call_abc123",
         "func_name": "bash",

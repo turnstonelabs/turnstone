@@ -775,7 +775,7 @@ class TestApprovalVerdictDisplay:
         return bot
 
     def test_approval_with_heuristic_verdict(self):
-        """ApproveRequestEvent items with verdict dicts add embed fields."""
+        """What the rules say of a call comes with it, under the node's name for it."""
         from turnstone.sdk.events import ApproveRequestEvent
 
         bot = self._make_bot()
@@ -788,7 +788,7 @@ class TestApprovalVerdictDisplay:
                 "func_name": "bash",
                 "preview": "rm -rf /tmp",
                 "needs_approval": True,
-                "verdict": {
+                "heuristic_verdict": {
                     "risk_level": "high",
                     "recommendation": "deny",
                     "confidence": 0.85,
@@ -810,6 +810,7 @@ class TestApprovalVerdictDisplay:
         assert field.name == "Verdict: bash"
         assert "HIGH" in field.value
         assert "85%" in field.value
+        assert embed.color == discord.Color.red()
 
         # Pending approval message tracked under (ws_id, cycle_id).
         assert ("ws-1", "cyc-1") in bot._pending_approval_msgs
@@ -860,7 +861,7 @@ class TestApprovalVerdictDisplay:
         embed = MagicMock()
         msg.embeds = [embed]
         msg.edit = AsyncMock()
-        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (msg, frozenset({"c-1"}))
+        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (msg, {"c-1": 1})
 
         event = IntentVerdictEvent(
             ws_id="ws-1",
@@ -883,6 +884,74 @@ class TestApprovalVerdictDisplay:
 
         # Message should be edited
         msg.edit.assert_awaited_once()
+
+    def _question_with_verdicts(self, rules, judge):
+        """The card of a question about calls that the rules rate like *rules*, in this order (None:
+        no verdict), after the judge has rated some of them: *judge* holds (index, risk) pairs."""
+        from turnstone.sdk.events import ApproveRequestEvent, IntentVerdictEvent
+
+        bot = self._make_bot()
+        thread = AsyncMock()
+
+        async def _send(*, embed, view):
+            # Discord sends back what it stored: a copy of the embed.
+            return MagicMock(embeds=[embed.copy()], edit=AsyncMock())
+
+        thread.send = AsyncMock(side_effect=_send)
+        items = [
+            {
+                "call_id": f"c-{i}",
+                "func_name": "bash",
+                "header": f"⚙ bash: echo {i}",
+                "needs_approval": True,
+                **({"heuristic_verdict": {"risk_level": risk}} if risk else {}),
+            }
+            for i, risk in enumerate(rules)
+        ]
+        event = ApproveRequestEvent(ws_id="ws-1", cycle_id="cyc-1", items=items)
+        _run(bot._on_ws_event("ws-1", thread, event))
+        for index, risk in judge:
+            verdict = IntentVerdictEvent(
+                ws_id="ws-1", call_id=f"c-{index}", func_name="bash", risk_level=risk
+            )
+            _run(bot._on_ws_event("ws-1", thread, verdict))
+        (msg, _risks) = bot._pending_approval_msgs[("ws-1", "cyc-1")]
+        return msg.embeds[0]
+
+    @pytest.mark.parametrize(
+        ("rules", "judge", "color"),
+        [
+            # One Approve runs every call, so the strictest rating colours them all.
+            (["low", "high"], [], "red"),
+            (["low", "critical", "high"], [], "dark_red"),
+            (["low", "low"], [], "green"),
+            # The judge's LOW for one call says nothing about the others.
+            (["medium", "medium"], [(0, "high"), (1, "low")], "red"),
+            (["medium", "medium"], [(0, "low")], "orange"),
+            (["medium", "medium"], [(0, "low"), (1, "low")], "green"),
+            # A rule that rates a call HIGH counts to the end. MEDIUM is what the rules say of any
+            # call that they don't know, and the judge may know it better.
+            (["high"], [(0, "low")], "red"),
+            (["medium"], [(0, "low")], "green"),
+            (["low"], [(0, "critical")], "dark_red"),
+            # No verdict, or a risk of another name, counts as medium.
+            ([None, "low"], [], "orange"),
+            (["low"], [(0, "odd")], "orange"),
+        ],
+    )
+    def test_the_strictest_verdict_colours_the_question(self, rules, judge, color):
+        embed = self._question_with_verdicts(rules, judge)
+        assert embed.color == getattr(discord.Color, color)()
+
+    def test_verdicts_for_many_calls_fit_the_card(self):
+        """Discord refuses a card, buttons and all, with over 25 fields or 6,000 characters."""
+        rules = ["low"] * 30 + ["high"]
+        embed = self._question_with_verdicts(rules, [(i, "low") for i in range(31)])
+
+        assert len(embed.fields) <= 25
+        assert len(embed) <= 6000
+        assert "HIGH" in embed.fields[0].value
+        assert embed.color == discord.Color.red()
 
     @pytest.mark.parametrize("forged", FORGED_TEXT)
     def test_the_card_shows_a_command_as_written(self, forged):
@@ -909,7 +978,7 @@ class TestApprovalVerdictDisplay:
         embed = MagicMock()
         msg.embeds = [embed]
         msg.edit = AsyncMock()
-        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (msg, frozenset({"c-1"}))
+        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (msg, {"c-1": 1})
         event = IntentVerdictEvent(
             ws_id="ws-1",
             call_id="c-1",
@@ -2220,7 +2289,7 @@ class TestApprovalResolved:
         approval_msg.embeds = [MagicMock()]
         approval_msg.components = []
         approval_msg.edit = AsyncMock()
-        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (approval_msg, frozenset())
+        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (approval_msg, {})
 
         event = ApprovalResolvedEvent(ws_id="ws-1", approved=False, feedback="timeout")
         _run(bot._on_ws_event("ws-1", thread, event))
@@ -2239,7 +2308,7 @@ class TestApprovalResolved:
         approval_msg.embeds = [MagicMock()]
         approval_msg.components = []
         approval_msg.edit = AsyncMock()
-        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (approval_msg, frozenset())
+        bot._pending_approval_msgs[("ws-1", "cyc-1")] = (approval_msg, {})
 
         # Cycle-routed resolution: the event's cycle_id selects exactly
         # this tracked message.
