@@ -36,6 +36,16 @@ CALLS_WITH_A_TOKEN = [
         "needs_approval": True,
     },
 ]
+# A call whose values are credentials by their names alone.
+NAMED_SECRETS = ["hunter2-Zebra-Lamp-99", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "dXNlcjpodW50ZXIy"]
+MCP_LOGIN = {
+    "func_name": "mcp__crm__login",
+    "approval_label": "mcp__crm__login",
+    "header": "⚙ mcp:crm/login",
+    "preview": "    user: admin\n    password: {}\n    client_secret: {}\n"
+    "    authorization: Basic {}".format(*NAMED_SECRETS),
+    "needs_approval": True,
+}
 
 _MARKUP = frozenset("\\*_~`|<[]:@")
 

@@ -1827,6 +1827,41 @@ def test_the_browser_redacts_an_env_run_as_the_guard_does() -> None:
     assert shown == {name: redacted for name, (_, redacted) in ENV_RUNS.items()}
 
 
+def test_a_chat_hides_by_name_what_the_browser_hides() -> None:
+    """The browser and ``redact_credentials`` know a credential by the same names."""
+    from turnstone.core.output_guard import _JSON_SECRET_KEY_SET, redact_credentials
+
+    source = _REDACT_CREDENTIALS_JS.read_text(encoding="utf-8")
+    names = {}
+    for const in ("_MASKED_NAMES", "_SECRET_NAMES"):
+        found = re.search(const + r'\s*=\s*"([^"]+)"', source)
+        assert found, const
+        names[const] = set(found.group(1).split("|"))
+    assert names["_SECRET_NAMES"] == _JSON_SECRET_KEY_SET
+
+    value = "Zq9-lamp"
+    texts = [
+        form.format(name, value)
+        for name in sorted({*names["_MASKED_NAMES"], *names["_SECRET_NAMES"], "auth"})
+        for form in ("x --{}={} y", "x {}='{}'!tail' y", "{{'{}': '{}'}}", '{{"{}":"{}"}}')
+    ]
+    proc = run_node_source(
+        "import { redactCredentials, redactNamedValue } from "
+        f"{json.dumps(str(_REDACT_CREDENTIALS_JS.resolve()))};\n"
+        f"const names = {json.dumps(sorted(names['_MASKED_NAMES'] | names['_SECRET_NAMES']))};\n"
+        f"for (const name of names) if (redactNamedValue(name, {json.dumps(value)}) === "
+        f"{json.dumps(value)}) throw new Error(name + ' shown');\n"
+        f"console.log(JSON.stringify({json.dumps(texts)}.map(redactCredentials)));\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+    for text, page in zip(texts, json.loads(proc.stdout), strict=True):
+        shown = redact_credentials(text)
+        assert value in page or value not in shown, text
+        assert "tail" in page or "tail" not in shown, text
+    for name in names["_MASKED_NAMES"] | names["_SECRET_NAMES"]:
+        assert value not in redact_credentials(f"    {name}: {value}"), name
+
+
 def test_beforeunload_closes_global_sse() -> None:
     """The ``beforeunload`` handler closes ``globalEvtSource`` before navigation.
     In the L-shell the per-pane streams are owned by PaneManager/interactive.js,

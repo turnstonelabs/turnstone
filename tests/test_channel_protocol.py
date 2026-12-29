@@ -12,6 +12,8 @@ from tests._channel_markup import (
     CALLS_WITH_A_TOKEN,
     FORGED_TEXT,
     MADE_UP_TOKEN,
+    MCP_LOGIN,
+    NAMED_SECRETS,
     as_one_line,
     unescape,
     unescaped_markup,
@@ -316,6 +318,26 @@ class TestFormatApprovalRequest:
         assert shown.count("(redacted)") == 1
         # Cut to its share of a full card, the call still says so.
         assert "(redacted)" in format_approval_request([item, *[plain] * 200])
+
+    def test_the_values_of_an_mcp_call_are_hidden_by_their_names(self) -> None:
+        shown = format_approval_request([MCP_LOGIN])
+
+        assert not [secret for secret in NAMED_SECRETS if secret in shown]
+        assert "    user: admin\n    password: [REDACTED:secret]\n" in shown
+        assert "`mcp__crm__login` (redacted): " in shown
+        assert shown.startswith("\U0001f7e0 Approve runs the unredacted call.\n")
+
+    def test_a_header_hides_a_value_by_its_name(self) -> None:
+        """The header repeats the first line of a message to a child."""
+        message = f"password: {NAMED_SECRETS[0]}"
+        item = {
+            "func_name": "send_to_workstream",
+            "header": f"⚙ send_to_workstream ws-2: {message}",
+            "preview": f"    {message}",
+            "needs_approval": True,
+        }
+
+        assert NAMED_SECRETS[0] not in unescape(format_approval_request([item]))
 
     def test_a_hidden_part_that_does_not_run_gives_no_warning(self) -> None:
         """A refused call shows its note, but Approve doesn't run it."""

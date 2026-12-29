@@ -258,7 +258,8 @@ an embed with:
 - Each call's name, its header and the text below it, such as the command, the path or
   the values given to an MCP tool. What doesn't fit the card is counted there, and the
   web UI has all of it. Credentials that Turnstone recognizes are redacted, in Slack as
-  well. A secret of no known form, such as a plain password, still shows
+  well: by their form, or by a name such as `password`, `client_secret` or `authorization`
+  in `name: value`, `name=value` or JSON. A secret with neither still shows
 - A warning at the top when redaction hides part of a call, with a note beside that call's
   name. The call runs as it was written, and a rule can hide more than a secret, such as
   all of a quoted value. The embed is then orange at least, and **Approve** is gray. Slack
