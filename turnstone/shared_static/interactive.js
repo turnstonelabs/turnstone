@@ -34,7 +34,8 @@ import {
   attachConvFullCall,
   captureConvFullCalls,
   restoreConvFullCalls,
-  convKeyBelongsToControl,
+  convQuestionsMoved,
+  pressConvAnswer,
   convFocusIsFree,
   buildConvResultExpand,
   buildConvVerdict,
@@ -234,11 +235,11 @@ class Pane {
     // Live approval cycles, cycleId → {blockEls, callIds}.  Parallel task
     // agents gate concurrently, so several approve_request cards can be
     // outstanding at once; each resolves independently by its cycle_id.
-    // Insertion order = arrival order — keyboard shortcuts act on the
+    // Insertion order = arrival order — the status-bar chip leads to the
     // OLDEST (first) entry.  pendingApproval / approvalBlockEl are
     // DERIVED views maintained by _syncApprovalState(): the boolean for
     // the many "is anything pending" readers, the element pointing at
-    // the active (oldest) cycle's card for keyboard/feedback routing.
+    // the active (oldest) cycle's card.
     this.approvalCycles = new Map();
     this.pendingApproval = false;
     // Cross-user send gate (another participant's turn is in flight),
@@ -356,11 +357,10 @@ class Pane {
     this.approvalBlockEl = null;
     this.announcedBlocks = new Map();
     this._pendingEditSend = null;
-    this.inputEl.disabled = false;
     // setBusy(false) above reconciled sendBtn.disabled while
     // pendingApproval was still stale-true; re-reconcile now that the
     // cycle state is cleared so a reset-from-pending re-enables send.
-    this._reconcileSendDisabled();
+    this._reconcileSendBlock();
     this.attachments.clearChips();
     this._stopRecording(true);
     this._stopTTS();
@@ -420,14 +420,22 @@ class Pane {
     const blocked =
       !!this.busy && !!this._actingUserId && !!me && this._actingUserId !== me;
     this._crossUserBlocked = blocked;
+    let hint = "";
+    if (blocked) {
+      hint =
+        "Another participant's turn is in progress - wait for it to finish.";
+    } else if (this.pendingApproval) {
+      const keys =
+        this.approvalCycles.size === 1 &&
+        this.composer.enterSends &&
+        this.attachments.isEmpty();
+      hint = keys
+        ? "Answer first: Enter approves, Esc denies"
+        : "Answer first, with the buttons";
+    }
     // Still drive the Composer's placeholder / title hint — externalDisable
     // suppresses only its disabled write, not the hint.
-    this.composer.setSendBlocked(
-      blocked,
-      blocked
-        ? "Another participant's turn is in progress - wait for it to finish."
-        : "",
-    );
+    this.composer.setSendBlocked(!!hint, hint);
     this._reconcileSendDisabled();
   }
 
@@ -663,8 +671,7 @@ class Pane {
   // --- Approval-cycle bookkeeping -----------------------------------------
   // The backend registers one ApprovalCycle per human-gated batch; parallel
   // task agents make several live at once.  Cards register here on paint and
-  // deregister on resolution; the composer stays disabled while ANY cycle is
-  // live.
+  // deregister on resolution; Send stays disabled while ANY cycle is live.
 
   _syncApprovalState() {
     // Prune orphaned cycles whose block elements are no longer in the DOM.
@@ -684,8 +691,7 @@ class Pane {
     const active = first.done ? null : first.value;
     this.pendingApproval = this.approvalCycles.size > 0;
     this.approvalBlockEl = active ? active.blockEls[0] : null;
-    this.inputEl.disabled = this.pendingApproval;
-    this._reconcileSendDisabled();
+    this._reconcileSendBlock();
     StatusBar.paintApprovalChip(
       { approvalEl: this._sbApproval, focusFallbackEl: this.inputEl },
       this.approvalCycles.size,
@@ -697,10 +703,25 @@ class Pane {
     return first.done ? null : first.value;
   }
 
-  // Status-bar chip click: bring the card the keyboard shortcuts act on
-  // (the OLDEST live cycle — see the keydown handler) into view and hand
-  // focus to its feedback field, exactly as a freshly painted first cycle
-  // does.  The card may have scrolled far away or, for a task-agent
+  // The buttons that Enter and Escape press from the input line, or null: those
+  // of the only question there is, if they can be seen, and only while nothing
+  // is written or attached, so that neither key can be meant for a message.
+  _questionForInputLine() {
+    if (this.approvalCycles.size !== 1) return null;
+    if (this.inputEl.value.trim() || !this.attachments.isEmpty()) return null;
+    const [{ blockEls }] = this.approvalCycles.values();
+    const rows = blockEls.map((el) => el.querySelector(".conv-actions"));
+    const view = this.messagesEl.getBoundingClientRect();
+    const inView = (row) => {
+      const at = row.getBoundingClientRect();
+      return at.height && at.top >= view.top && at.bottom <= view.bottom;
+    };
+    return rows.every(inView) ? rows[0] : null;
+  }
+
+  // Status-bar chip click: bring the card of the OLDEST live cycle into view
+  // and hand focus to its feedback field, where Enter and Escape answer it.
+  // The card may have scrolled far away or, for a task-agent
   // sub-batch, sit inside an agent card the user re-collapsed after the
   // approve paint forced it open — unfold both layers first, otherwise
   // scrollIntoView on a display:none row is a no-op.
@@ -981,110 +1002,31 @@ class Pane {
     this.el.className = "pane pane--embedded";
     this.el.dataset.paneId = this.id;
 
-    // Approval keyboard shortcuts.  The converged card advertises y/n/a (+Enter/
-    // Esc) kbd hints, so route those keys to resolveApproval when this pane has a
-    // pending approval.  Pane-owned (on this.el) so it works for every embedded
-    // L-shell pane without a global handler — the old standalone wired this via
-    // the app.js global keydown + getFocusedPane, which the fork collapse retired.
-    // The composer is disabled while pending, so the only typing surface is the
-    // feedback field: there Enter approves (with feedback) / Esc denies and other
-    // keys type; elsewhere y|Enter approve, n|Esc deny, a = approve-all.
+    // Keys that answer a question.  They count only where they can be meant for
+    // it: y, n, a and Escape on its buttons (Enter there is the button's own),
+    // Enter and Escape in its feedback field and in an input line where nothing
+    // is written.  Anywhere else, on a "full call" opened to read for example, a
+    // letter may be the first one of a message.  Pane-owned (on this.el) so it
+    // works for every embedded L-shell pane without a global handler.
     this.el.addEventListener("keydown", (e) => {
-      if (!this.pendingApproval || !this.approvalBlockEl) return;
-      // Status-bar and content buttons keep their own keyboard activation;
-      // approval shortcuts must not swallow a click or approve another card.
-      if (e.target === this._sbApproval) return;
-      if (e.target === this._sbFiles) return;
-      if (e.target.closest(".conv-content-chip")) return;
-      // Enter on a focused control runs that control (on Deny it denies), and
-      // Escape on a full call or "show all" does nothing: neither approves or
-      // denies from there.  Letters still reach the shortcuts below.
-      if (convKeyBelongsToControl(e.key, e.target)) return;
-      // A key in any other text field (the composer, disabled while a call is
-      // pending but perhaps still focused) belongs to that field.
-      const t = e.target;
-      if (
-        (t.tagName === "TEXTAREA" ||
-          t.tagName === "INPUT" ||
-          t.isContentEditable) &&
-        !t.classList.contains("conv-feedback")
-      )
-        return;
-      // Keyboard acts on the OLDEST live cycle (the one approvalBlockEl
-      // tracks); sibling cards from parallel task agents resolve by
-      // their own buttons or become oldest in turn.  When the feedback
-      // field getting the keystroke belongs to a DIFFERENT cycle's
-      // card, route to THAT cycle instead — the user is clearly acting
-      // on the card they're typing into.
-      let targetId = this._oldestCycleId();
-      let targetBlock = this.approvalBlockEl;
-      const ae = document.activeElement;
-      if (ae && ae.classList && ae.classList.contains("conv-feedback")) {
-        for (const [cid, entry] of this.approvalCycles) {
-          if (entry.blockEls.some((el) => el.contains(ae))) {
-            targetId = cid;
-            targetBlock = entry.blockEls[0];
-            break;
-          }
-        }
+      const line = e.target === this.inputEl;
+      const actions = line
+        ? this._questionForInputLine()
+        : e.target.closest(".conv-actions");
+      if (!actions) return;
+      let roles = { y: "approve", n: "deny", a: "always", escape: "deny" };
+      if (line || e.target.classList.contains("conv-feedback")) {
+        // Enter is a yes only from an empty field: feedback may say "not this".
+        // In an input line where it doesn't send (touch), it is a new line.
+        const yes =
+          !e.shiftKey &&
+          !e.target.value.trim() &&
+          (!line || this.composer.enterSends);
+        roles = { enter: yes && "approve", escape: "deny" };
+      } else if (e.ctrlKey || e.metaKey || e.altKey) {
+        return; // Ctrl+A, Cmd+A or Alt+N is the browser's or the system's
       }
-      const fb = targetBlock
-        ? targetBlock.querySelector(".conv-feedback")
-        : null;
-      if (ae && fb && ae === fb) {
-        if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          this.resolveApproval(
-            true,
-            false,
-            this.getFeedback(targetBlock),
-            false,
-            targetId,
-          );
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          this.resolveApproval(
-            false,
-            false,
-            this.getFeedback(targetBlock),
-            false,
-            targetId,
-          );
-        }
-        return;
-      }
-      // Browser and OS accelerators (Ctrl+A select-all, Cmd+A, Alt+N) are not
-      // shortcuts, as in the coordinator.
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const k = e.key.toLowerCase();
-      if (k === "y" || e.key === "Enter") {
-        e.preventDefault();
-        this.resolveApproval(
-          true,
-          false,
-          this.getFeedback(targetBlock),
-          false,
-          targetId,
-        );
-      } else if (k === "n" || e.key === "Escape") {
-        e.preventDefault();
-        this.resolveApproval(
-          false,
-          false,
-          this.getFeedback(targetBlock),
-          false,
-          targetId,
-        );
-      } else if (k === "a") {
-        e.preventDefault();
-        this.resolveApproval(
-          true,
-          true,
-          this.getFeedback(targetBlock),
-          false,
-          targetId,
-        );
-      }
+      pressConvAnswer(e, actions, roles[e.key.toLowerCase()]);
     });
 
     // Click-to-play for media embeds.  Pane-owned (on this.el) and root-scoped
@@ -1155,7 +1097,7 @@ class Pane {
     // Pending-approval chip: sticky count of the live human gates in this
     // transcript, painted by _syncApprovalState (the one approval-state
     // chokepoint) and hidden at zero.  A button, so it tabs and clicks:
-    // the click brings the card the keyboard shortcuts act on into view.
+    // the click brings the oldest card into view.
     this._sbApproval = document.createElement("button");
     this._sbApproval.type = "button";
     this._sbApproval.className = "warn-chip ws-sb-approval";
@@ -1210,6 +1152,11 @@ class Pane {
       onSend: () => {
         this.sendMessage();
       },
+      onSendRefused: () => {
+        // The placeholder says it only while nothing is written.
+        if (this.pendingApproval && this.inputEl.value.trim())
+          showToast("Answer the question first, then send your message");
+      },
       onStop: () => {
         this.cancelGeneration();
       },
@@ -1230,6 +1177,9 @@ class Pane {
       },
       onError: (msg) => {
         showToast(msg);
+      },
+      onChange: () => {
+        this._reconcileSendBlock();
       },
     });
     this.queue = createQueueController({
@@ -3073,8 +3023,7 @@ class Pane {
   }
 
   showInlineToolBlock(items, autoApproved, judgePending, cycleId) {
-    // Who held focus before this card empties a shell or disables the
-    // composer: the feedback field below takes focus only if no one did.
+    // Who held focus before this card empties a shell or shuts Send.
     const focusBefore = document.activeElement;
     // Reuse the early-paint announce shell if it's for this batch (upgrade in
     // place); else build fresh.
@@ -3130,6 +3079,7 @@ class Pane {
         .map((it) => it.approval_label || it.func_name);
       block.dataset.alwaysNames = JSON.stringify(alwaysNames);
       const actions = buildConvActions({
+        items,
         kbd: { approve: "y", deny: "n", always: "a" },
         alwaysLabel: alwaysNames.length
           ? "Always approve " + alwaysNames.join(", ")
@@ -3173,26 +3123,16 @@ class Pane {
     this._indexToolRows(block);
     if (!autoApproved) {
       this._registerApprovalCycle(cycleId, [block], items);
-      const fb = block.querySelector(".conv-feedback");
-      // Focus the feedback field only for the FIRST (oldest) live cycle, in
-      // the pane the user is on, and only from no one.  Focus anyone holds
-      // (another card's feedback field, a "full call" or "show all", the
-      // composer with text in it, a field in another pane) stays put, or
-      // their next keys would land in this card and Enter would approve it.
-      // Where sending a message leaves focus (the empty composer, or the Send
-      // button) is free too: this card is what comes next.  A pane scrolled
-      // back to read is not pulled down to it; the status-bar chip brings it
-      // up.
-      if (this._oldestCycleId() === cycleId) {
-        const free = (el) =>
-          convFocusIsFree(el, this.el, this.messagesEl) ||
-          ((el === this.inputEl || el === this.sendBtn) && !this.inputEl.value);
-        requestAnimationFrame(() => {
-          if (!fb || !this.isNearBottom() || !this._host.isFocused(this))
-            return;
-          if (!free(focusBefore) || !free(document.activeElement)) return;
-          fb.focus();
-        });
+      // A question takes the cursor from nobody, not even from an input line
+      // where nothing is written yet: the next words may be a message, and in
+      // the feedback field Enter would approve with them.  Where nobody has it
+      // (or Send, which has just been shut), the input line gets it, whose
+      // Enter and Escape answer too.  A pane scrolled back to read keeps it.
+      const free =
+        focusBefore === this.sendBtn ||
+        convFocusIsFree(focusBefore, this.el, this.messagesEl);
+      if (free && this.isNearBottom() && this._host.isFocused(this)) {
+        this.inputEl.focus({ preventScroll: true });
       }
     }
     this._relinkAgentCards(items);
@@ -3209,6 +3149,7 @@ class Pane {
     const entry = this.approvalCycles.get(id);
     if (!entry) return; // already resolved (peer tab / server race) — idempotent
     this.approvalCycles.delete(id);
+    convQuestionsMoved();
 
     entry.blockEls.forEach((el) => {
       const actions = el.querySelector(".conv-actions");
@@ -3231,7 +3172,13 @@ class Pane {
     }
 
     this._syncApprovalState();
-    if (!this.pendingApproval) this.inputEl.focus();
+    if (
+      !this.pendingApproval &&
+      this._host.isFocused(this) &&
+      convFocusIsFree(document.activeElement, this.el, this.messagesEl)
+    ) {
+      this.inputEl.focus();
+    }
 
     // POST to server (skip when server already resolved, e.g. timeout).
     // cycle_id pins the decision to THIS round server-side; call_id
@@ -3431,6 +3378,7 @@ class Pane {
           row.appendChild(buildConvVerdict(verdict, { judgePending }));
         }
         const actions = buildConvActions({
+          items, // each row's Approve answers for all of them
           kbd: { approve: "y", deny: "n" },
           glowRec: verdict && verdict.recommendation,
           withFeedback: true,

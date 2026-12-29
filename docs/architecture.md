@@ -1761,12 +1761,12 @@ is a different evidence transformation, not replay of the TOOL row.
 Streaming producers do not allocate their complete output before applying this
 policy. Foreground `bash` and `diff_file` retain half the session cap at each
 edge, and never less than a task agent's guard window, in a bounded
-prefix/suffix buffer, so the fold still cuts once at every size while a capture
-never holds more than a fold on that session could show: below the retention
-the executor hands over the
-complete output, and above it the retained edges together with the true
-character count, from which the fold renders once, so its marker reports
-omission against the real output rather than against an earlier rendering. The
+prefix/suffix buffer, so the fold still cuts once at every size: below the
+retention the executor hands over the complete output, and above it the retained
+edges together with the true character count, from which the fold renders once,
+so its marker reports omission against the real output rather than against an
+earlier rendering. The buffer holds a margin more at each edge, where the fold
+finds the rest of a credential that its cut runs through. The
 shell drains read both pipes in 64K-character chunks. Foreground bash captures
 stdout and stderr separately and presents stdout followed by the stderr lines,
 each prefixed once with `[stderr]`, joining the two captures as edges rather
@@ -1778,11 +1778,24 @@ that follow it; the fold's marker then counts against that bounded record. The
 truncation marker is visible to the
 model, so omitted content cannot impersonate complete evidence.
 
+A cut can run through a credential, and no rule of the output guard matches the
+piece that is left. So the fold looks at each cut with the guard's own rules and
+puts the redaction marker in place of such a piece (`redact_at_cuts`). The guard
+and its judge then read exactly what the model gets, and the text carries the
+finding to them (`CutText`). Some rules take all text up to a quote, a space, an
+`@` or a key's END line, however far away that is. At a cut, narrower ones stand
+in for them (`_RULES_AT_A_CUT`), so that ordinary text stays. A child's message
+inside a `wait_for_workstream` result ends with the marker, without the name in
+front of the credential and with a space behind it (`redact_at_end`): the guard
+reads that JSON as text, where a value on a message's last line would run on
+into the next child's.
+
 Two more rules keep the cap honest end to end. Secret redaction can lengthen a
 cut result past its cap, so such a result is cut again at the drain's limit
 before folding: the guarded rendering is split at the drain's marker and its
 two edges re-render as edges, so the second cut never runs into the first
-marker, and the omitted count still includes the middle the drain removed. A
+marker, no redaction marker is cut in two, and the omitted count still includes
+the middle the drain removed. A
 `wait_for_workstream` result the drain fitted and admitted whole is fitted again
 at the drain's limit, so its messages absorb what redaction added; one whose
 guarded JSON no longer parses is cut at that limit like any result. A result
@@ -2301,7 +2314,8 @@ compaction.
   `popstate` listener restores the correct tab or shows the dashboard,
   guarded by `_historyNavigation = true` to prevent re-entrant pushState.
 - **Pane focus**: `mousedown` and `focusin` events on pane containers update
-  `focusedPaneId`. Approval shortcuts (y/n/a) apply to the focused pane.
+  `focusedPaneId`. Approval shortcuts (y/n/a) work on the buttons of a
+  question; Enter and Escape answer it from an empty input line too.
   `Ctrl+Alt+Arrow` cycles focus between panes.
 
 ### Eval Resilience
@@ -2748,10 +2762,13 @@ stored, when it came. The block's further lines are indented under that one. A
 notice that woke the agent has the time of the wake.
 
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the user's last words (their last message with the
-time it came, and what they sent while tools ran after it) and a bounded
-verbatim wind-down. A second compaction quotes only what they sent since the
-first. Coordinator compaction appends exact task/child handle mappings from
+compaction can also carry the user's last message with the time it came, what
+they added to it while the model worked (messages sent while tools ran, comments
+typed with approvals, refused calls), and a bounded verbatim wind-down. The
+summary's turn holds what it quotes, in memory only, so every compaction of a run
+quotes all of it again. The model's answer settles it: a compaction right behind
+the answer quotes nothing, unless the message that was answered is still in the
+history. Coordinator compaction appends exact task/child handle mappings from
 storage instead of asking the summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:

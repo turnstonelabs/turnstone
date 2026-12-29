@@ -34,3 +34,9 @@ Do not reintroduce these during an upstream merge:
 4. Update this inventory and `fpm/README.md`.
 5. Merge with a merge commit so upstream ancestry remains available to future
    synchronizations.
+
+## Sync log
+
+| Fork PR branch | Upstream `main` merged | Notes |
+| --- | --- | --- |
+| `turnstone/sync-upstream-2026-12-29` | `a59920be` | Approval-question + redaction hardening; `import re` restored in `slack/bot.py`; see `fpm/UPSTREAM-SYNC-2026-12-29.md` |

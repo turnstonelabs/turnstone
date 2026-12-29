@@ -11,6 +11,157 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2026-12-28]
+
+### Security
+
+- **An output-guard pattern of your own no longer undoes other redactions.** The
+  categories of patterns ran one after another, and each redacted the tool's own
+  text again. So a credential pattern filed under a category other than
+  Credentials either brought back what the built-in rules had redacted, such as
+  API keys and passwords, or was undone by them. The finding still said that
+  credentials had been redacted. Each category now redacts what the one before
+  it left.
+- **The output guard finds a password behind a harmless setting.** With no
+  whitespace between assignments, as in a compact JSON list of environment
+  variables or in `/proc/<pid>/environ`, the first name's value ran to the next
+  whitespace and took the others with it. So the value of a `DB_PASSWORD` behind
+  `LANG=C` reached the model without a finding. The guard now reads on inside a
+  harmless value, and the browser's copy of the rules does the same.
+- **A key or token that the cut of a long tool result runs through no longer
+  reaches the model in pieces.** The main loop cuts a result to its share of the
+  context before the output guard reads it. What a cut left of a private key or
+  a token matched no pattern, so it passed without a finding. It is now redacted
+  and reported like a whole one, and the text beside it stays. A result whose
+  cuts run through one long key also keeps the marker that says how much is
+  missing.
+- **A child's message that is cut to fit shows no piece of a key or token
+  either.** A `wait_for_workstream` result shortens its children's messages
+  before the output guard reads them. Where that runs through a credential, the
+  message now ends with its redaction, and the guard reports it. A password on a
+  cut message's last line no longer takes the next child's answer with it when
+  it is redacted.
+
+### Fixed
+
+- **Long answers with code arrive whole in Discord and Slack.** Where a code
+  block went on in the next message, the first one could get a few characters too
+  long. Discord refuses such a message, and the rest of the answer was lost. Some
+  answers with code stopped the gateway for everybody until it was restarted.
+  Messages also no longer end or begin with an empty code box.
+- **Each tool call keeps its own verdict where a model server repeats call ids.**
+  Some servers number the calls of every reply from the start, and what is saved
+  and shown about a call goes by its id. After a reload a command could stand
+  there with the judge's verdict, the output guard's mark or the sub-agent's steps
+  of another one, and a call that waited for an answer looked like one that had
+  run. A repeated id now counts on (`call_0`, `call_1`, ...), and the server gets
+  the new id too. A reply that gives two calls the same id runs them both; it used
+  to end the turn with an error. Calls saved before keep their ids, so theirs can
+  still be mixed up.
+- **A reload shows the judge's verdict, also from a quick judge.** Where the judge
+  answered within a second, the page could go back to the verdict of the built-in
+  rules after a reload.
+- **A long job keeps your request word for word.** When a conversation outgrows
+  the model's context window, a summary takes the place of the messages and
+  quotes your last one. When that happened again before the job was done, the
+  next summary no longer quoted it, so a rule like "never touch legacy.txt" held
+  only if the model had written it down. While the agent works on your message,
+  every automatic compaction now quotes it. A comment typed with an approval is
+  quoted along with it, where it used to take its place, and so is a call that
+  you refused, with the reason you gave. A quote that gets very long is shortened
+  in the middle.
+- **An answered message no longer comes back without its request.** What you sent
+  while the agent worked, "also delete the temp branch" for example, could be
+  quoted by itself in a compaction right after the answer, for instance when an
+  earlier compaction had already replaced your request. When a watch or another
+  notice woke the agent later, it read that message as still to do.
+- **A key or a click that was meant for something else no longer answers a
+  question about a tool call.** That could run the call.
+  - The cursor stays in the input line when a question comes, and the line stays
+    open: what you write there is your message, and you can send it once the
+    question is answered. While nothing is written or attached there, and the
+    only question is in view, Enter approves and Esc denies. The line says so. On
+    a touch screen, where Enter is a new line, it doesn't approve.
+  - y, n and a count on the buttons of a question and nowhere else.
+  - In a question's feedback field Enter approves only while nothing is written
+    there. With feedback, press a button; Esc still denies.
+  - For half a second after any question came or went, none takes an answer. A
+    key that is held down answers once and sends nothing. The Enter that ends a
+    word of an input method answers nothing.
+  - On a coordinator's page a new question takes the cursor to its head, not to
+    Approve, and only if nobody has it. Enter approves there, D and Esc deny, and
+    anything else you type goes into the input line. Shift+A counts on the two
+    buttons that approve.
+- **In the terminal, only a clear yes lets a tool call run.** That is `y`, `yes`,
+  `a` or `always`, alone or in front of a comma and a message. The first word used
+  to count, so an answer that merely began with one of them approved the call. Any
+  other line refuses it, and the model reads the line; it used to miss the
+  beginning. Only an `n` or `no` in front is left out. What you type before the
+  question is there is no answer any more: the terminal throws it away, half a line
+  too, says so, and asks once you have stopped typing for half a second.
+- **When nobody answers a question about a tool call in time, the model no longer
+  reads that the user denied it.** It told people that they had refused something
+  they never saw. It now reads that nobody answered and that the call did not run.
+  This concerns servers with `tools.approval_timeout_seconds` set.
+- **A question about a call spells out the characters that its reader couldn't
+  see.** Some characters turn the order in which a text is read, and some are
+  drawn as nothing or as a gap. In a command, an address or a name that waits
+  for an approval, each now shows as its code point, such as `[U+2067]`, except
+  where the script uses it: in the web UI's card, full call and verdict, in the
+  terminal, in Discord and in Slack. Ordinary writing looks as before in any
+  language: Persian, the scripts of India and emoji keep their joiners, and a
+  task or a message in Hebrew or Arabic its direction marks. In a command with a
+  Hebrew file name, or a change to a Hebrew file, those marks show.
+- **An MCP tool whose name a question couldn't show is left out.** That is a
+  name with a line break, one with a character that can't be seen where its
+  script doesn't use it, or one longer than 256 characters. Names with spaces,
+  dots or letters of any script stay, and the server's other tools work as
+  usual. The admin console's MCP Servers tab and the connection test list what
+  is left out, with the reason. In the terminal, the line that asks for the
+  approval now names a call only when its name is a single word; the card above
+  it always does.
+- **A question shows commands, values and tasks whole.** A watch showed only the
+  first line of its command, and the values given to an MCP tool, a web search,
+  the question put to a web page and the prompt of a task agent were cut after
+  200 or 300 characters. The terminal and the coordinator's list of its
+  workstreams show nothing but that text. It now holds all of them, and that
+  list shows the header too, with the path of a file change. An edit shows each
+  line in one piece, says when it adds or removes the line break at the end,
+  and says which line it changes when `near_line` picks one of several places.
+  Where a header or the list of a `spawn_batch` still shortens a text, it says how
+  much is left out. A line break in a value, a path or the description of a skill
+  no longer starts a line of the card's own. Settings such as the number of polls
+  of a watch or the model of a new workstream, and the text of a skill that is
+  created or changed, are still only in the web UI's full call.
+- **Discord shows what the rules say of a call, and the strictest verdict colours
+  the question.** The rules' verdict comes with the question and never appeared
+  there. The judge's LOW for one call turned the whole question green, although
+  one Approve runs all of its calls and another was rated HIGH. A question is
+  now as red as its strictest call, and a rule's HIGH stays when the judge rates
+  the same call lower.
+- **Discord and Slack show the text of a question, not only its first line.**
+  Discord showed a call's header alone, so an MCP call without its values, a
+  watch without its command and a script by its first line. Slack showed a file
+  change without its path. Both now show the header and the text below it. What
+  doesn't fit a card is counted there, whole calls too, and the web UI has all of
+  it. A question with a very long command is no longer refused by Discord.
+  Credentials that Turnstone recognizes are redacted in a question and in its
+  verdicts there, as in the web UI. A question with a hidden part warns in orange
+  that Approve runs that part too, and its Approve button isn't green.
+- **A question in Discord or Slack hides a credential by its name too.** The value
+  behind `password`, `client_secret`, `authorization` and the other names that the
+  web UI's full call goes by is redacted whatever it looks like: among the values
+  given to an MCP tool, in `--password=...` and in a quoted header of a command.
+  Audit details, stored error messages and log previews hide such values as well.
+  A stored error keeps a line where several words follow such a name, since they
+  are its reason (`token: expired at 12:03`).
+- **The web UI warns when part of a question is hidden.** It shows a call with its
+  credentials redacted, and a redaction can hide more than the secret, such as a
+  command right behind a key. A question about such a call now warns that Approve
+  runs the unredacted call, for every tool. Its Approve and Approve all are
+  orange, and don't glow when the judge recommends them. The coordinator's list of
+  its workstreams warns in the same way.
+
 ## [2026-12-26]
 
 ### Security

@@ -2440,6 +2440,51 @@ def test_spawn_batch_prepare_builds_approval_card(coord_session):
     assert "(idle)" in item["preview"]
 
 
+def test_spawn_batch_says_how_much_of_a_first_message_it_leaves_out(coord_session):
+    sess, _coord, _ui = coord_session
+    children = [
+        {"initial_message": "Review the docs.\nThen delete the old ones.", "skill": "researcher"},
+        {"initial_message": "Fix it.\n" + "x" * 100},
+    ]
+
+    item = prepare_call(sess, _tc("spawn_batch", {"children": children}))
+
+    assert item["preview"].split("\n") == [
+        "  0. Review the docs.",
+        "        Then delete the old ones. [skill=researcher]",
+        "  1. Fix it.",
+        "        " + "x" * 72 + "…[28 of 108 chars omitted]",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool", "given", "start"),
+    [
+        ("spawn_workstream", {}, "⚙ spawn_workstream: "),
+        ("send_to_workstream", {"ws_id": "ws-1"}, "⚙ send_to_workstream ws-1: "),
+    ],
+)
+def test_a_header_shows_that_a_message_to_a_child_goes_on(coord_session, tool, given, start):
+    """The coordinator's own page shows the header alone, over the full call."""
+    sess, _coord, _ui = coord_session
+    text = "initial_message" if tool == "spawn_workstream" else "message"
+
+    def header(message: str) -> str:
+        return prepare_call(sess, _tc(tool, {**given, text: message}))["header"]
+
+    assert header("Please carry on.\n") == f"{start}Please carry on."
+    assert header("Carry on.\nThen delete the backups.") == (
+        f"{start}Carry on.␊Then delete the backups."
+    )
+    assert header("x" * 100) == f"{start}{'x' * 80}…[20 of 100 chars omitted]"
+
+
+def test_closing_a_child_says_how_much_of_the_reason_it_leaves_out(coord_session):
+    sess, _coord, _ui = coord_session
+    item = prepare_call(sess, _tc("close_workstream", {"ws_id": "ws-1", "reason": "r" * 100}))
+    assert item["header"].endswith("(" + "r" * 80 + "…[20 of 100 chars omitted])")
+
+
 def _spawned_child(**kwargs: Any) -> dict[str, Any]:
     """A successful spawn reply whose ws_id names its spec, so a result row can be matched to the
     child it came from whatever order the creates ran in."""

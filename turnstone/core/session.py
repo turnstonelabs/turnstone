@@ -231,7 +231,15 @@ from turnstone.core.nudge_queue import (
     Entry,
     NudgeQueue,
 )
-from turnstone.core.output_guard import ControllerJSON, ControllerText
+from turnstone.core.output_guard import (
+    CUT_MARGIN_CHARS,
+    ControllerJSON,
+    ControllerText,
+    CutText,
+    redact_at_cuts,
+    redact_at_end,
+    without_split_redactions,
+)
 from turnstone.core.pdf import PDF_TEXT_CHAR_CAP
 from turnstone.core.personas import (
     PERSONA_CONFIG_KEYS,
@@ -389,7 +397,7 @@ if TYPE_CHECKING:
         ModelCapabilities,
         StreamChunk,
     )
-    from turnstone.core.output_guard import OutputAssessment
+    from turnstone.core.output_guard import OutputAssessment, OutputGuardPatternDef
     from turnstone.core.output_guard_judge import OutputGuardJudge, OutputJudgeVerdict
     from turnstone.core.rerank import Reranker, RerankHit, RerankLane
     from turnstone.core.storage import ForkCloneSnapshot, LeaseFence
@@ -1948,7 +1956,9 @@ _CONSUMED_RESULT_TOOLS: frozenset[str] = frozenset({"bash_output"})
 _WAIT_ERROR_PREFIX = "Error: "
 
 
-def _refit_wait_result(output: str, limit: int) -> str:
+def _refit_wait_result(
+    output: str, limit: int, clip: Callable[[str, int], str] | None = None
+) -> str:
     """Fit a serialized wait_for_workstream result into ``limit`` characters.
 
     The executor returns the result whole: the room it gets is known when the batch admits it,
@@ -1957,7 +1967,8 @@ def _refit_wait_result(output: str, limit: int) -> str:
     (:func:`~turnstone.console.coordinator_client._fit_wait_result`), so the fold need not split
     the JSON while the room holds every child's entry with its message cut to nothing.  The
     post-guard re-cut fits a result again when redaction lengthened it.  A result that doesn't
-    parse as one passes unchanged, and the fold's own cut applies.
+    parse as one passes unchanged, and the fold's own cut applies.  ``clip`` cuts a message
+    (:meth:`ChatSession._message_clip`).
     """
     from turnstone.console.coordinator_client import _fit_wait_result
 
@@ -1968,13 +1979,13 @@ def _refit_wait_result(output: str, limit: int) -> str:
         return output
     if not isinstance(result, dict):
         return output
-    return prefix + _fit_wait_result(result, budget=limit - len(prefix))
+    return prefix + _fit_wait_result(result, budget=limit - len(prefix), clip=clip)
 
 
 # Tools whose result admission fits to the cap it applies, instead of the fold cutting the
 # rendering, and the post-guard re-cut fits again: each maps to how the result shrinks into a
-# given number of characters.
-_ADMISSION_REFITS: dict[str, Callable[[str, int], str]] = {
+# given number of characters, with how to cut a text that it holds.
+_ADMISSION_REFITS: dict[str, Callable[[str, int, Callable[[str, int], str] | None], str]] = {
     "wait_for_workstream": _refit_wait_result,
 }
 
@@ -2962,6 +2973,22 @@ def _notify_delivery_statuses(results: Any) -> list[str]:
     return sorted(statuses)
 
 
+def _card_line(text: str) -> str:
+    """*text* as one line of a question's preview.
+
+    What follows a line break in it stands further in, so a value that a model or a server chose
+    starts no line of the card's own.
+    """
+    return "    " + text.replace("\n", "\n        ")
+
+
+def _shortened(text: str) -> str:
+    """The start of *text*, for a header, which says how much it leaves out."""
+    from turnstone.core.judge import honest_truncate
+
+    return honest_truncate(text, 80)
+
+
 def _screen_tool_url(url: str, allow_private_network: bool) -> tuple[str | None, bool, bool]:
     """SSRF-screen a tool's target URL before approval, without a DNS lookup.
 
@@ -3480,6 +3507,9 @@ class ChatSession:
         self._shared_workstream: bool = False
         self._known_senders: set[str] = set()
         self._db_senders_loaded: bool = False
+        # The ids that this workstream's tool calls have had, read at the
+        # first reply with a call (see ``_taken_call_ids``).
+        self._call_ids: set[str] | None = None
         # user_id -> display username cache for shared-workstream labels / join
         # notes, so senders read as usernames (like the owner banner) not raw
         # id hashes. Resolved lazily via storage; a handful of entries per ws.
@@ -6814,14 +6844,15 @@ class ChatSession:
         return min(self.tool_truncation, int(remaining_chars * _TOOL_RESULT_SHARE))
 
     def _executor_capture_chars(self) -> int:
-        """Characters a streaming executor retains at each edge of its output.
+        """Characters a streaming executor retains at each edge of its output,
+        besides the margin where the rest of a credential at a cut is found
+        (``CUT_MARGIN_CHARS``).
 
         Half the session cap, rounded up, so the two edges together can render
         any cap the result fold applies on this session and the fold stays the
-        single cut at every size while a capture never holds more than a fold
-        here could show; and never less than a task agent's guard window, so
-        an agent's head clip is never narrower than the window it was guarded
-        over.
+        single cut at every size; and never less than a task agent's guard
+        window, so an agent's head clip is never narrower than the window it was
+        guarded over.
         """
 
         return max((self.tool_truncation + 1) // 2, _AGENT_GUARD_WINDOW_CHARS)
@@ -7003,8 +7034,10 @@ class ChatSession:
         """One result's admission into the batch: the exhaustion test, decided
         once for the floor and the cut alike, its floor and the grace pool left
         after funding it, a re-fit for a tool that can shrink its result whole,
-        then the cut."""
+        then the cut.  A credential that the cut runs through is redacted here,
+        since the output guard can't recognise what is left of it."""
 
+        findings: list[OutputAssessment] = []
         exhausted = self._allowance_is_exhausted(
             output, budget_tokens=budget_tokens, maximum_chars=maximum_chars
         )
@@ -7020,7 +7053,7 @@ class ChatSession:
                 exhausted=exhausted,
             )
             if source_chars(output) > limit:
-                output = refit(output, limit)
+                output = refit(output, limit, self._message_clip(findings))
         truncation = self._truncate_output_result(
             output,
             remaining_budget_tokens=budget_tokens,
@@ -7029,6 +7062,16 @@ class ChatSession:
             exhausted=exhausted,
             marker_factory=_result_marker_factory(tool_name),
         )
+        jc = self._judge_cfg
+        if truncation.marker and jc and jc.output_guard and not isinstance(output, ControllerText):
+            redacted, at_cuts = redact_at_cuts(truncation, output, self._output_guard_patterns())
+            findings += at_cuts
+            if jc.redact_secrets:
+                truncation = redacted
+        if findings:
+            text = CutText(truncation.text)
+            text.findings = findings
+            truncation = dataclasses.replace(truncation, text=text)
         return truncation, verbatim_pool
 
     def _allowance_is_exhausted(
@@ -10409,6 +10452,17 @@ class ChatSession:
             return None
         return self._health_registry.get_tracker_for_alias(self._registry, self._model_alias)
 
+    def _taken_call_ids(self) -> set[str]:
+        """Every id that a tool call of this workstream has had, for telling a repeated one.
+
+        Not from ``messages``: a compaction, ``/clear`` and a crash leave calls out of them that
+        ``/history`` still shows, and a rewind leaves the verdicts of the calls it takes back.
+        A failed read ends the turn: the reply would be saved with an id that is another call's.
+        """
+        if self._call_ids is None:
+            self._call_ids = get_storage().list_tool_call_ids(self._ws_id)
+        return self._call_ids
+
     def _primary_model_turn(
         self,
         consumer: _StreamTurnConsumer,
@@ -10560,6 +10614,7 @@ class ChatSession:
                     max_tokens=self.max_tokens,
                     deferred_names=deferred_names,
                     prepare_wire=prepare_wire,
+                    taken_call_ids=self._taken_call_ids,
                     admit_request=functools.partial(
                         self._admit_memory_index_request,
                         my_generation=my_generation,
@@ -14166,7 +14221,7 @@ class ChatSession:
                         and rendered.limit_chars > 0
                         and len(text) > rendered.limit_chars
                     ):
-                        text = refit(text, rendered.limit_chars)
+                        text = refit(text, rendered.limit_chars, self._message_clip([]))
                         if len(text) > rendered.limit_chars:
                             text = truncate_text(
                                 text,
@@ -14183,16 +14238,13 @@ class ChatSession:
                         and text.count(rendered.marker) == 1
                     ):
                         head, _marker, tail = text.partition(rendered.marker)
-                        text = (
-                            TextProjectionSource(
-                                head, tail, len(head) + len(tail) + rendered.omitted_chars
-                            )
-                            .render(
-                                rendered.limit_chars,
-                                marker_factory=_result_marker_factory(_tc_names.get(tc_id, "")),
-                            )
-                            .text
+                        again = TextProjectionSource(
+                            head, tail, len(head) + len(tail) + rendered.omitted_chars
+                        ).render(
+                            rendered.limit_chars,
+                            marker_factory=_result_marker_factory(_tc_names.get(tc_id, "")),
                         )
+                        text = without_split_redactions(head, tail, again)
                         output = _replace_tool_result_text(output, text)
                     recut.append((_ri, tc_id, output, assessment))
                 guarded_results = recut
@@ -16868,8 +16920,8 @@ class ChatSession:
         most-recent messages are no longer silently dropped.
 
         When auto=True (triggered by context limit), appends a continuation
-        hint quoting the last user message, with what the user sent while tools
-        ran after it — verbatim up to
+        hint quoting the last user message, with what the user added to it while
+        the model worked — verbatim up to
         :meth:`CompactionEngine.carry_budget_chars
         <turnstone.core.compaction.CompactionEngine.carry_budget_chars>` — so the model
         can resume seamlessly.
@@ -16929,27 +16981,42 @@ class ChatSession:
         # a second time.
         last_user_content = None
         last_user_came = ""
+        said: list[Turn] = []
         if auto:
             split = len(to_summarize)  # preserved == self.messages[split:]
-            real_users = self._find_turn_boundaries()
+            # A comment typed with an approval adds to the message before it.
+            real_users = [
+                i
+                for i in self._find_turn_boundaries()
+                if not self.messages[i].meta.extra.get("comment")
+            ]
             first = real_users[-1] if real_users else 0
             if first < split:  # summarized, not preserved
                 # What the user sends while tools run is an operator turn that keeps
                 # their words in its metadata.  A "stop" is one of those: quoting only
                 # the request it stopped would undo it.  A compaction that kept nothing leaves
-                # no typed turn, so the next one quotes all that was sent since.
-                said = [m for m in to_summarize[first:] if _words_of_user(m)]
+                # no typed turn, but its summary holds the turns that it quoted.
+                for m in to_summarize[first:]:
+                    said += m.meta.extra.get("said") or ([m] if _words_of_user(m) else [])
+                # The model's answer settles all of it, unless the message that it answers is
+                # still here: a reply that asks something back looks like an answer.
+                last = to_summarize[-1]
+                answered = last.role is Role.ASSISTANT and not last.tool_calls and not carry_spill
+                if answered and not _words_of_user(to_summarize[first]):
+                    said = []
+                # "In 20 minutes" means nothing without a time.  It is when the model received
+                # the message: for a comment typed with an approval, the end of the run.  What
+                # was sent while tools ran is stored without one, and so is a refusal.
+                if said and (came := said[0].time) is not None:
+                    last_user_came = f", {received(came)},"
+                quoted = [_words_of_user(m) for m in said[:1]]
+                for m in said[1:]:
+                    at = f" ({received(m.time)})" if m.time else ""
+                    quoted.append(f"Then the user sent{at}: {_words_of_user(m)}")
                 # Quoted into the summary's assistant turn, which the wire
                 # passes leave as written: cleaned here, as the fold cleans it
                 # in its own turn.
-                last_user_content = self._clean_incoming_text(
-                    "\nThen the user sent: ".join(map(_words_of_user, said))
-                )
-                # "In 20 minutes" means nothing without a time.  It is when the model received
-                # the message: for a comment typed with an approval, the end of the run.  Only
-                # the first can have one, since an operator turn is stored without.
-                if said and (came := said[0].time) is not None:
-                    last_user_came = f", {received(came)},"
+                last_user_content = self._clean_incoming_text("\n".join(quoted))
 
         # Build summary blocks from ALL of to_summarize (per-message), then
         # summarize via chunked/hierarchical compaction.  Sizing by the actual
@@ -17178,6 +17245,7 @@ class ChatSession:
             max(1, int(self._msg_char_count(m) / self._chars_per_token)) for m in preserved
         ]
         compacted_messages = turns_from_dicts([summary_user, summary_asst]) + list(preserved)
+        compacted_messages[1].meta.extra["said"] = said
         compacted_tokens = [su_tok, sa_tok, *tail_toks]
         after_tokens = (
             self._system_tokens + sum(compacted_tokens) + self._tool_def_tokens(compaction_caps)
@@ -18266,6 +18334,26 @@ class ChatSession:
 
         return cancel_event
 
+    def _output_guard_patterns(self) -> Mapping[str, tuple[OutputGuardPatternDef, ...]] | None:
+        """The rule registry's output-guard patterns, or ``None`` for the built-in ones."""
+        registry = self._rule_registry
+        return registry.output_patterns if registry is not None else None
+
+    def _message_clip(self, findings: list[OutputAssessment]) -> Callable[[str, int], str] | None:
+        """How a message inside a JSON result is cut, or ``None`` with the output guard off.  What
+        the guard says of the credentials at these cuts is added to ``findings``."""
+        jc = self._judge_cfg
+        if jc is None or not jc.output_guard:
+            return None
+        patterns, redacts = self._output_guard_patterns(), jc.redact_secrets
+
+        def clip(text: str, end: int) -> str:
+            redacted, at_cut = redact_at_end(text, end, patterns)
+            findings.extend(at_cut)
+            return redacted if redacts else text[:end]
+
+        return clip
+
     def _evaluate_output(
         self,
         call_id: str,
@@ -18333,10 +18421,6 @@ class ChatSession:
                 if my_generation
                 else (self._mcp_effective_user_id or "").strip()
             )
-        og_patterns = None
-        rule_reg = self._rule_registry
-        if rule_reg is not None:
-            og_patterns = rule_reg.output_patterns
         jc = self._judge_cfg
         budget = jc.output_guard_budget_seconds if jc is not None else 30.0
         heuristic = evaluate_output(
@@ -18344,11 +18428,13 @@ class ChatSession:
             func_name=func_name,
             call_id=call_id,
             budget_seconds=budget,
-            patterns=og_patterns,
+            patterns=self._output_guard_patterns(),
             trusted_marker_nonce=self._envelope_nonce,
             trusted_sender_label_nonce=self._sender_label_nonce,
             json_document=json_document or isinstance(output, ControllerJSON),
         )
+        if isinstance(output, CutText):
+            heuristic, output = output.with_findings(heuristic), str(output)
         _check_owner()
         wants_redaction = heuristic.sanitized is not None and jc is not None and jc.redact_secrets
         if not wants_redaction:
@@ -19237,6 +19323,7 @@ class ChatSession:
             return False
 
         pointer = plan.turn.memory_pointer if exact and content == plan.turn.content else ""
+        at = len(self.messages)
         self._append_genuine_user_turn(
             dataclasses.replace(
                 plan.turn,
@@ -19247,6 +19334,8 @@ class ChatSession:
             deferred_persistence=deferred_persistence,
             client_send_ids=self._client_send_ids_from_queued(matched),
         )
+        if plan.comment:
+            self.messages[at].meta.extra["comment"] = True
         return True
 
     def _pop_queued_messages(
@@ -19881,10 +19970,16 @@ class ChatSession:
                     # The nudge says the user rejected a call: only when a person did, not when
                     # tool policies refused it, nobody answered in time, or a CLI prompt had no
                     # input left to answer with (``_refused_by``).
-                    person_rejected = any(
-                        item.get("denied") and not item.get("_refused_by") for item in items
+                    rejected = next(
+                        (i for i in items if i.get("denied") and not i.get("_refused_by")), None
                     )
-                    if person_rejected and self._nudges_enabled("denial"):
+                    if rejected and self.messages:
+                        # A compaction quotes it behind the request, which alone would ask for
+                        # the refused call again.  The last turn is the one that made the calls.
+                        reason = rejected["denial_msg"].removeprefix("Denied by user")
+                        refusal = Turn.user(f"a refusal of a call{reason}")
+                        self.messages[-1].meta.extra["said"] = [refusal]
+                    if rejected and self._nudges_enabled("denial"):
                         # Tool channel, not user: the denial is a response to THIS batch, so the
                         # nudge rides ``_collect_advisories`` with the denied tool results rather
                         # than reaching a later user-message seam. No cooldown (#924): each nudge
@@ -20163,6 +20258,8 @@ class ChatSession:
             item = self._prepare_tool_item(tc, offer=offer)
         else:
             item = self._unoffered_tool_item(call_id, func_name, offer)
+        # One line: a break in a path or a name would start a line that reads as another call.
+        item["header"] = (item.get("header") or "").replace("\n", "\u240a")
         item["_principal_id"] = self._tool_prepare_principal_id()
         return item
 
@@ -20439,7 +20536,7 @@ class ChatSession:
                     "call_id": call_id,
                     "func_name": func_name,
                     "header": f"\u2717 {func_name}: {exc}",
-                    "preview": f"    {preview}",
+                    "preview": _card_line(preview),
                     "needs_approval": False,
                     "error": (
                         f"JSON parse error for tool '{func_name}': {exc}\n"
@@ -20722,7 +20819,7 @@ class ChatSession:
                 "error": "Error: missing query",
             }
         path = os.path.expanduser(args.get("path", "") or ".")
-        preview = f"    /{pattern}/ in {path}"
+        preview = _card_line(f"/{pattern}/ in {path}")
         return {
             "call_id": call_id,
             "func_name": "search",
@@ -20816,7 +20913,7 @@ class ChatSession:
         # Build preview
         preview_parts = []
         if is_symlink:
-            preview_parts.append(f"    Warning: symlink — actual target: {resolved}")
+            preview_parts.append(_card_line(f"Warning: symlink — actual target: {resolved}"))
         if is_overwrite:
             preview_parts.append("    Warning: overwriting existing file not previously read")
         if is_append:
@@ -20979,6 +21076,7 @@ class ChatSession:
             }
 
         # Pre-read to validate all edits and build diff preview
+        places: dict[int, str] = {}
         try:
             with open(resolved) as f:
                 content = f.read()
@@ -21013,6 +21111,9 @@ class ChatSession:
                             f"at lines {line_list} — use near_line or replace_all"
                         ),
                     }
+                if len(occurrences) > 1 and nl is not None:
+                    line = content.count("\n", 0, pick_nearest(content, old, nl)) + 1
+                    places[i] = f"    (at line {line}, the nearest to line {nl})"
         except FileNotFoundError:
             return {
                 "call_id": call_id,
@@ -21035,18 +21136,26 @@ class ChatSession:
         # Build diff preview
         preview_parts = []
         if is_symlink:
-            preview_parts.append(f"    Warning: symlink — actual target: {resolved}")
+            preview_parts.append(_card_line(f"Warning: symlink — actual target: {resolved}"))
         if replace_all:
             occ = content.count(edits[0]["old_string"])
             preview_parts.append(f"    (replace_all: {occ} occurrences)")
         for i, edit in enumerate(edits):
             if len(edits) > 1:
                 preview_parts.append(f"    --- edit {i + 1}/{len(edits)} ---")
-            for line in edit["old_string"].splitlines():
+            if i in places:
+                preview_parts.append(places[i])
+            # Not splitlines(), which also breaks a line at a character that a program reads on after.
+            for line in edit["old_string"].removesuffix("\n").split("\n"):
                 preview_parts.append(f"    - {line}")
             if edit["new_string"]:
-                for line in edit["new_string"].splitlines():
+                for line in edit["new_string"].removesuffix("\n").split("\n"):
                     preview_parts.append(f"    + {line}")
+                # The lines above look alike when only the last line break differs.
+                ends = edit["new_string"].endswith("\n")
+                if ends != edit["old_string"].endswith("\n"):
+                    verb = "adds" if ends else "removes"
+                    preview_parts.append(f"    ({verb} a line break at the end)")
             else:
                 n = len(edit["old_string"])
                 preview_parts.append(f"    (deletion — {n} chars removed)")
@@ -21201,7 +21310,7 @@ class ChatSession:
                 "call_id": call_id,
                 "func_name": "web_fetch",
                 "header": "\u2717 web_fetch: invalid url",
-                "preview": f"    {url}",
+                "preview": _card_line(url),
                 "needs_approval": False,
                 "error": f"Error: URL must start with http:// or https:// (got {url!r})",
             }
@@ -21217,20 +21326,19 @@ class ChatSession:
                 "header": "\u2717 web_fetch: blocked (private network)"
                 if private_block
                 else "\u2717 web_fetch: blocked",
-                "preview": f"    {url}",
+                "preview": _card_line(url),
                 "needs_approval": False,
                 "error": screen_err,
             }
         unavailable = self._unusable_web_fetch_model_error(call_id)
         if unavailable is not None:
             return unavailable
-        q_preview = question[:200] + ("..." if len(question) > 200 else "")
-        preview = f"    {url}\n    Q: {q_preview}"
+        preview = f"    {url}\n{_card_line(f'Q: {question}')}"
         private_tag = " (private network)" if private_origin else ""
         return {
             "call_id": call_id,
             "func_name": "web_fetch",
-            "header": f"\u2699 web_fetch: {url[:80]}{private_tag}",
+            "header": f"\u2699 web_fetch: {_shortened(url)}{private_tag}",
             "preview": preview,
             "needs_approval": True,
             "approval_label": "web_fetch",
@@ -21276,7 +21384,7 @@ class ChatSession:
         item: dict[str, Any] = {
             "call_id": call_id,
             "func_name": "open_preview",
-            "header": f"⚙ open_preview: {target[:80]}",
+            "header": f"⚙ open_preview: {_shortened(target)}",
             "preview": "",
             "execute": self._exec_open_preview,
             "kind": kind,
@@ -21294,12 +21402,12 @@ class ChatSession:
                     "header": "✗ open_preview: blocked (private network)"
                     if private_block
                     else "✗ open_preview: blocked",
-                    "preview": f"    {target}",
+                    "preview": _card_line(target),
                     "needs_approval": False,
                     "error": screen_err,
                 }
             if private_origin:
-                item["header"] = f"⚙ open_preview: {target[:80]} (private network)"
+                item["header"] += " (private network)"
             item.update(
                 {
                     "preview": f"    {target}",
@@ -21371,13 +21479,11 @@ class ChatSession:
         category = args.get("category", "general") or "general"
         if category not in ("general", "news", "it", "science"):
             category = "general"
-        q_preview = query[:200] + ("..." if len(query) > 200 else "")
-        preview = f"    {q_preview}"
         return {
             "call_id": call_id,
             "func_name": "web_search",
-            "header": f"\u2699 web_search: {query[:80]}",
-            "preview": preview,
+            "header": f"\u2699 web_search: {_shortened(query)}",
+            "preview": _card_line(query),
             "needs_approval": True,
             "approval_label": "web_search",
             "execute": self._exec_web_search,
@@ -21411,7 +21517,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "tool_search",
             "header": f"\u2699 tool_search: {query[:80]}",
-            "preview": f"    {query}",
+            "preview": _card_line(query),
             "needs_approval": False,
             "execute": self._exec_tool_search,
             "query": query,
@@ -21690,7 +21796,6 @@ class ChatSession:
             persona_tools = snap.tools
             persona_mcp = snap.mcp
             persona_memory = snap.memory
-        preview_text = prompt[:300] + ("..." if len(prompt) > 300 else "")
         header = "\u2699 task_agent (autonomous agent"
         if skill_data:
             # Principal-load-only skills were denied above, so a skill that
@@ -21703,7 +21808,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "task_agent",
             "header": header,
-            "preview": f"    {preview_text}",
+            "preview": textwrap.indent(prompt, "    "),
             "needs_approval": True,
             "approval_label": "task_agent",
             "execute": self._exec_task,
@@ -22637,9 +22742,7 @@ class ChatSession:
             if skill_err:
                 return self._coord_tool_error(call_id, "spawn_workstream", skill_err)
         if initial_message:
-            first_line = initial_message.splitlines()[0]
-            preview_line = first_line[:120] + ("..." if len(first_line) > 120 else "")
-            header_bits = [f"\u2699 spawn_workstream: {preview_line}"]
+            header_bits = [f"\u2699 spawn_workstream: {_shortened(initial_message)}"]
             preview_body = textwrap.indent(initial_message, "    ")
         else:
             header_bits = ["\u2699 spawn idle workstream"]
@@ -22939,8 +23042,6 @@ class ChatSession:
             if spec.get("_error"):
                 preview_rows.append(f"  {idx}. [invalid — {spec['_error']}]")
             elif initial_message:
-                first_line = initial_message.splitlines()[0]
-                preview_line = first_line[:80] + ("..." if len(first_line) > 80 else "")
                 tag_bits = []
                 if skill:
                     tag_bits.append(f"skill={skill}")
@@ -22949,7 +23050,8 @@ class ChatSession:
                 if target_node:
                     tag_bits.append(f"node={target_node}")
                 tags = (" [" + ", ".join(tag_bits) + "]") if tag_bits else ""
-                preview_rows.append(f"  {idx}. {preview_line}{tags}")
+                first = _shortened(initial_message).replace("\n", "\n        ")
+                preview_rows.append(f"  {idx}. {first}{tags}")
             else:
                 preview_rows.append(f"  {idx}. (idle)")
 
@@ -23235,9 +23337,7 @@ class ChatSession:
             return self._coord_tool_error(call_id, "send_to_workstream", "ws_id is required")
         if not message.strip():
             return self._coord_tool_error(call_id, "send_to_workstream", "message is required")
-        first_line = message.splitlines()[0]
-        preview_line = first_line[:120] + ("..." if len(first_line) > 120 else "")
-        header = f"\u2699 send_to_workstream {ws_id}: {preview_line}"
+        header = f"\u2699 send_to_workstream {ws_id}: {_shortened(message.strip())}"
         preview_body = textwrap.indent(message, "    ")
         # Trust only relaxes own-subtree sends; foreign ws_ids always
         # prompt for approval even under trust.
@@ -23305,7 +23405,7 @@ class ChatSession:
         reason = (args.get("reason") or "").strip()
         header = f"\u2699 close_workstream: {ws_id}"
         if reason:
-            header += f" ({reason[:80]})"
+            header += f" ({_shortened(reason)})"
         return {
             "call_id": call_id,
             "func_name": "close_workstream",
@@ -23357,7 +23457,7 @@ class ChatSession:
         reason = self._coord_str_arg(args, "reason").strip()
         header = "\u2699 close_all_children"
         if reason:
-            header += f": {reason[:80]}"
+            header += f": {_shortened(reason)}"
         return {
             "call_id": call_id,
             "func_name": "close_all_children",
@@ -24228,7 +24328,7 @@ class ChatSession:
         approval_args_digest = (
             hashlib.sha256(arguments.encode("utf-8")).hexdigest()[:8] if arguments else "no-args"
         )
-        preview = f"arguments: {arguments}" if arguments else "(no arguments)"
+        preview = _card_line(f"arguments: {arguments}" if arguments else "(no arguments)")
         return {
             "call_id": call_id,
             "func_name": "skills",
@@ -24333,10 +24433,10 @@ class ChatSession:
             return self._coord_tool_error(call_id, "skills", f"create: {err_msg}")
         projected_risk = self._scan_proposed_skill(content, session_fields.get("allowed_tools"))
         preview_lines = [
-            f"    name: {name}",
+            _card_line(f"name: {name}"),
             f"    kind: {kind}",
-            f"    category: {category}",
-            f"    description: {description[:120]}",
+            _card_line(f"category: {category}"),
+            _card_line(f"description: {description}"),
             f"    content length: {len(content)} chars",
             f"    projected risk: {projected_risk or 'unknown'}",
         ]
@@ -24595,7 +24695,7 @@ class ChatSession:
             projected_risk = self._scan_proposed_skill(final_content, final_at)
         else:
             projected_risk = current_risk
-        preview_lines = [f"    name: {name}"]
+        preview_lines = [_card_line(f"name: {name}")]
         for k, v in updates.items():
             if k == "content":
                 preview_lines.append(f"    content: <{len(v)} chars>")
@@ -24605,8 +24705,7 @@ class ChatSession:
                 # Whole: a cut list could hide a tool or a target.
                 preview_lines.append(f"    {k}: {v}")
             else:
-                vstr = str(v)
-                preview_lines.append(f"    {k}: {vstr[:120]}")
+                preview_lines.append(_card_line(f"{k}: {v}"))
         # If the *final* state grants tool approvals, say what it grants on the approval card.
         # Compute against the resolved final state — not just the existing row — so an update
         # that explicitly turns auto_approve OFF doesn't false-positive the warning, and an
@@ -24801,7 +24900,7 @@ class ChatSession:
             if normalized != "[]":
                 existing_notify = normalized
         preview_lines = [
-            f"    name: {name}",
+            _card_line(f"name: {name}"),
             f"    enabled: {bool(existing.get('enabled'))} -> {enable}",
         ]
         if existing_risk:
@@ -25969,12 +26068,7 @@ class ChatSession:
         parts = func_name.split("__", 2)
         display = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else func_name
 
-        preview_lines = []
-        for key, val in args.items():
-            val_str = str(val)
-            if len(val_str) > 200:
-                val_str = val_str[:200] + "..."
-            preview_lines.append(f"    {key}: {val_str}")
+        preview_lines = [_card_line(f"{key}: {val}") for key, val in args.items()]
         preview = "\n".join(preview_lines) if preview_lines else "    (no arguments)"
 
         return {
@@ -26097,7 +26191,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "read_resource",
             "header": "\u2699 read_resource",
-            "preview": f"    uri: {uri}",
+            "preview": _card_line(f"uri: {uri}"),
             "needs_approval": True,
             "approval_label": f"mcp_resource__{self._normalize_resource_uri(uri)}",
             "execute": self._exec_read_resource,
@@ -26185,7 +26279,7 @@ class ChatSession:
                 "error": "arguments must be a JSON object with string values",
             }
         arguments = {str(k): str(v) for k, v in raw_arguments.items()}
-        preview_parts = [f"    name: {name}"]
+        preview_parts = [_card_line(f"name: {name}")]
         if arguments:
             preview_parts.append(f"    arguments: {arguments}")
         return {
@@ -26255,9 +26349,11 @@ class ChatSession:
         # stderr record could land inside an unfinished stdout line.  Each
         # capture retains bounded edges, and the two are joined as edges too,
         # so the fold still cuts once against the command's true output size.
+        # The margin at each edge holds the rest of a credential at that cut.
         retention = self._executor_capture_chars()
-        stdout_capture = BoundedTextBuffer(retention)
-        stderr_capture = BoundedTextBuffer(retention)
+        edge = retention + CUT_MARGIN_CHARS
+        stdout_capture = BoundedTextBuffer(edge)
+        stderr_capture = BoundedTextBuffer(edge)
         # One gate closes the capture.  Set in the ``finally`` below, it turns
         # late drain callbacks into discard-only drains (neither buffered nor
         # forwarded to the UI) once this execution closure ends, so an escaped
@@ -26274,9 +26370,7 @@ class ChatSession:
             elif out.original_chars == 0:
                 source = err
             else:
-                source = join_projection_sources(
-                    out, err, separator="\n", retention_chars=retention
-                )
+                source = join_projection_sources(out, err, separator="\n", retention_chars=edge)
             # Below the retention this is the complete output.  Above it, a
             # lossy rendering keeps its source edges attached so the fold
             # renders once against the true size; stripping would hand back a
@@ -27090,13 +27184,14 @@ class ChatSession:
         # a huge diff is never materialized whole.  The two retained edges
         # together cover any cap the result fold can apply, so the fold stays
         # the single truncation point and its marker reports the diff's real
-        # size.
-        diff_buffer = BoundedTextBuffer(self._executor_capture_chars())
+        # size.  The margin holds the rest of a credential at that cut.
+        retention = self._executor_capture_chars()
+        diff_buffer = BoundedTextBuffer(retention + CUT_MARGIN_CHARS)
         line_count = 0
         for line in difflib.unified_diff(lines_a, lines_b, fromfile=path_a, tofile=label_b, n=ctx):
             line_count += 1
             diff_buffer.append(line)
-        output = diff_buffer.projected() if line_count else "(no differences)"
+        output = diff_buffer.projected(retention) if line_count else "(no differences)"
         desc = f"{line_count} diff lines" if line_count else "identical"
         self._report_tool_result(call_id, "diff_file", desc)
         return call_id, output
@@ -28944,6 +29039,7 @@ class ChatSession:
         target_desc = f"@{username}" if has_username else f"{channel_type}:{channel_id}"
 
         preview = message[:120] + ("..." if len(message) > 120 else "")
+        preview = preview.replace("\n", "\n    ")
         return {
             "call_id": call_id,
             "func_name": "notify",
@@ -29262,13 +29358,15 @@ class ChatSession:
         except (ValueError, TypeError):
             max_polls = 100
 
-        display_cmd = command.split("\n")[0]
-        condition_display = f", stop_on={stop_on}" if stop_on else ", on change"
+        condition = f"stop_on={stop_on}" if stop_on else "on change"
+        preview = _card_line(f"{command}, {condition}")
+        if "\n" in command:
+            preview = f"{textwrap.indent(command, '    ')}\n{_card_line(f'({condition})')}"
         return {
             "call_id": call_id,
             "func_name": "watch",
             "header": f'\u23f1 watch: "{name}" every {poll_every_str}',
-            "preview": f"    {display_cmd}{condition_display}",
+            "preview": preview,
             "needs_approval": True,
             "approval_label": "watch",
             "execute": self._exec_watch,

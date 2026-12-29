@@ -301,6 +301,7 @@ function _toastError(msg) {
  *   authFetch: optional override (default window.authFetch).
  *   onError: optional (msg, err) => void — replaces the default toast
  *     for upload failures.
+ *   onChange: optional () => void — a chip came or went.
  */
 export function createAttachmentController(opts) {
   if (!opts || !opts.chipsEl)
@@ -324,6 +325,7 @@ export function createAttachmentController(opts) {
     return (typeof opts.getBase === "function" && opts.getBase()) || "";
   }
   var pending = new Map();
+  var onChange = opts.onChange || function () {};
 
   function renderChip(info) {
     var chip = document.createElement("span");
@@ -364,6 +366,7 @@ export function createAttachmentController(opts) {
 
     _applyPreview(chip, info);
     chipsEl.appendChild(chip);
+    onChange();
     return chip;
   }
 
@@ -402,9 +405,11 @@ export function createAttachmentController(opts) {
     return chipsEl.querySelector('[data-attachment-id="' + id + '"]');
   }
 
-  function _removeChipDom(id) {
+  function _drop(id) {
     var chip = _findChip(id);
     if (chip) chip.remove();
+    pending.delete(id);
+    onChange();
   }
 
   // Replace one Map key with another in place, preserving insertion
@@ -435,8 +440,7 @@ export function createAttachmentController(opts) {
     // an attachment already represented by another chip, discard only this
     // upload's placeholder so identical pastes visibly deduplicate too.
     if (pending.has(info.attachment_id)) {
-      _removeChipDom(placeholderId);
-      pending.delete(placeholderId);
+      _drop(placeholderId);
       return;
     }
     _replaceMapKey(pending, placeholderId, info.attachment_id, info);
@@ -493,16 +497,14 @@ export function createAttachmentController(opts) {
       })
       .then(function (res) {
         if (!res.ok) {
-          _removeChipDom(placeholderId);
-          pending.delete(placeholderId);
+          _drop(placeholderId);
           onError((res.body && res.body.error) || "Upload failed");
           return;
         }
         _swapPlaceholder(placeholderId, res.body);
       })
       .catch(function (e) {
-        _removeChipDom(placeholderId);
-        pending.delete(placeholderId);
+        _drop(placeholderId);
         if (e && e.message !== "auth") onError("Upload failed", e);
       });
   }
@@ -510,8 +512,7 @@ export function createAttachmentController(opts) {
   function remove(attachmentId) {
     var info = pending.get(attachmentId);
     if (!info) return;
-    _removeChipDom(attachmentId);
-    pending.delete(attachmentId);
+    _drop(attachmentId);
     if (info.uploading) return; // no server-side row yet
     var wsId = getWsId();
     if (!wsId) return;
@@ -531,6 +532,7 @@ export function createAttachmentController(opts) {
   function clearChips() {
     pending.clear();
     chipsEl.textContent = "";
+    onChange();
   }
 
   function rehydrate() {
@@ -584,10 +586,7 @@ export function createAttachmentController(opts) {
 
   function consume(attachedIds, droppedIds) {
     if (Array.isArray(attachedIds)) {
-      attachedIds.forEach(function (id) {
-        _removeChipDom(id);
-        pending.delete(id);
-      });
+      attachedIds.forEach(_drop);
       if (Array.isArray(droppedIds) && droppedIds.length) {
         onError(
           "Some attachments couldn’t be included (" +

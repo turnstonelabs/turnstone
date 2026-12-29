@@ -39,7 +39,7 @@ from turnstone.sdk.events import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     import discord
     from discord.ext import commands
@@ -48,6 +48,49 @@ if TYPE_CHECKING:
     from turnstone.core.storage._protocol import StorageBackend
 
 log = get_logger(__name__)
+
+
+# The risks that a verdict names, from the mildest to the strictest.
+_RISKS = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+_MEDIUM, _HIGH = 1, 2
+
+
+def _risk_rank(verdict: dict[str, Any]) -> int:
+    """Where the risk of *verdict* stands among ``_RISKS``; without one of them it is medium."""
+    risk = str(verdict.get("risk_level") or "").upper()
+    return _RISKS.index(risk) if risk in _RISKS else _MEDIUM
+
+
+def _part_hidden(text: str | None) -> bool:
+    """Whether *text*, a question's, warns that redaction hides part of a call."""
+    from turnstone.channels._formatter import REDACTION_WARNING
+
+    return REDACTION_WARNING in (text or "")
+
+
+def _question_color(ranks: Iterable[int], text: str | None) -> discord.Color:
+    """The colour of a question with this *text* about calls of these risks: one Approve runs them
+    all, so the strictest counts, and a part that nobody sees is never green."""
+    import discord
+
+    color = discord.Color
+    by_rank = (color.green(), color.orange(), color.red(), color.dark_red())
+    rank = max(ranks, default=_MEDIUM)
+    return by_rank[max(rank, _MEDIUM) if _part_hidden(text) else rank]
+
+
+def _add_verdict(
+    embed: discord.Embed, name: str, verdict: dict[str, Any], *, fields: int, length: int
+) -> None:
+    """Add *verdict* to a question that has room for it.
+
+    Discord refuses a card with more than 25 fields or 6,000 characters, and its buttons with it.
+    """
+    from turnstone.channels._formatter import format_verdict
+
+    value = format_verdict(verdict)
+    if len(embed.fields) < fields and len(embed) + len(name) + len(value) <= length:
+        embed.add_field(name=name, value=value, inline=False)
 
 
 def _thread_owner_id(thread: discord.abc.Messageable) -> str:
@@ -234,11 +277,11 @@ class TurnstoneBot:
         # Track the Discord message containing each pending approval embed,
         # keyed by (ws_id, cycle_id) — parallel task agents make several
         # approval cycles live per workstream at once, each its own embed.
-        # The value carries the cycle's member call_ids so
+        # The value carries the risk of each member call by its call_id, so
         # IntentVerdictEvent (keyed by call_id) updates the RIGHT embed
         # with LLM judge results.
         self._pending_approval_msgs: dict[
-            tuple[str, str], tuple[discord.Message, frozenset[str]]
+            tuple[str, str], tuple[discord.Message, dict[str, int]]
         ] = {}
         # Notification reply tracking: maps Discord message ID ->
         # (ws_id, target_discord_user_id) so that DM replies can be routed
@@ -709,11 +752,7 @@ class TurnstoneBot:
     ) -> None:
         import discord
 
-        from turnstone.channels._formatter import (
-            escape_inline,
-            format_approval_request,
-            format_verdict,
-        )
+        from turnstone.channels._formatter import escape_inline, format_approval_request
         from turnstone.channels.discord.views import ApprovalView
 
         # Every decision below is about THIS event's cycle — forward its
@@ -743,21 +782,22 @@ class TurnstoneBot:
             await thread.send("*Tool auto-approved.*")
         elif not policy_handled:
             text = format_approval_request(event.items)
+            # What the rules say of each call that asks, the strictest first.
+            asked = [it for it in event.items if it.get("needs_approval") and not it.get("error")]
+            rated = [(_risk_rank(it.get("heuristic_verdict") or {}), it) for it in asked]
+            rated.sort(key=lambda entry: -entry[0])
             embed = discord.Embed(
                 title="Tool Approval Required",
                 description=text,
-                color=discord.Color.orange(),
+                color=_question_color((rank for rank, _ in rated), text),
             )
-            # Include heuristic verdicts from approval items.
-            for item in event.items:
-                verdict = item.get("verdict")
+            for _, item in rated:
+                verdict = item.get("heuristic_verdict")
                 if verdict:
                     name = item.get("func_name") or item.get("approval_label") or "tool"
-                    embed.add_field(
-                        name=f"Verdict: {escape_inline(name, max_length=100)}",
-                        value=format_verdict(verdict),
-                        inline=False,
-                    )
+                    label = f"Verdict: {escape_inline(name, max_length=100)}"
+                    # Room is left for what the judge says later.
+                    _add_verdict(embed, label, verdict, fields=12, length=5000)
             # Footer format ws_id|cycle_id|owner — the persistent view
             # parses it back on click and routes the decision to exactly
             # this cycle.
@@ -766,32 +806,29 @@ class TurnstoneBot:
                 route.get("channel_user_id", "") if route is not None else _thread_owner_id(thread)
             )
             embed.set_footer(text=f"{ws_id}|{cycle_id}|{owner_id}")
-            msg = await thread.send(embed=embed, view=ApprovalView(self)._view)
-            call_ids = frozenset(
-                str(it.get("call_id", "")) for it in event.items if it.get("call_id")
-            )
-            self._pending_approval_msgs[(ws_id, cycle_id)] = (msg, call_ids)
+            view = ApprovalView(self, part_hidden=_part_hidden(text))._view
+            msg = await thread.send(embed=embed, view=view)
+            risks = {str(it["call_id"]): rank for rank, it in rated if it.get("call_id")}
+            self._pending_approval_msgs[(ws_id, cycle_id)] = (msg, risks)
 
     async def _handle_intent_verdict(
         self,
         ws_id: str,
         event: IntentVerdictEvent,
     ) -> None:
-        import discord
-
-        from turnstone.channels._formatter import escape_inline, format_verdict
+        from turnstone.channels._formatter import escape_inline
 
         # LLM judge verdict arrived — update the pending approval embed
         # whose cycle contains this call_id (several can be live at once
-        # under parallel task agents).  Legacy entries (empty call_ids)
+        # under parallel task agents).  Legacy entries (no call_ids)
         # accept any verdict for the ws, as before.
-        approval_msg = next(
+        approval_msg, risks = next(
             (
-                msg
-                for (wid, _), (msg, call_ids) in self._pending_approval_msgs.items()
-                if wid == ws_id and (not call_ids or event.call_id in call_ids)
+                entry
+                for (wid, _), entry in self._pending_approval_msgs.items()
+                if wid == ws_id and (not entry[1] or event.call_id in entry[1])
             ),
-            None,
+            (None, {}),
         )
         if approval_msg and approval_msg.embeds:
             embed = approval_msg.embeds[0]
@@ -805,20 +842,14 @@ class TurnstoneBot:
             }
             # A field name holds 256 characters; escaped, 100 fits.
             name = escape_inline(event.func_name or "tool", max_length=100)
-            # Update embed color based on LLM judge risk level.
-            risk = (event.risk_level or "medium").upper()
-            color_map = {
-                "LOW": discord.Color.green(),
-                "MEDIUM": discord.Color.orange(),
-                "HIGH": discord.Color.red(),
-                "CRITICAL": discord.Color.dark_red(),
-            }
-            embed.color = color_map.get(risk, discord.Color.orange())
-            embed.add_field(
-                name=f"Judge Verdict: {name}",
-                value=format_verdict(verdict_data),
-                inline=False,
-            )
+            # The judge knows a call better than a rule that calls it MEDIUM, as the rules do any
+            # call that none of them matches.  A HIGH of theirs counts to the end.
+            rank = _risk_rank(verdict_data)
+            if risks:
+                before = risks[event.call_id]
+                risks[event.call_id] = max(before, rank) if before >= _HIGH else rank
+            embed.color = _question_color(risks.values() or [rank], embed.description)
+            _add_verdict(embed, f"Judge Verdict: {name}", verdict_data, fields=25, length=6000)
             try:
                 await approval_msg.edit(embed=embed)
             except Exception:

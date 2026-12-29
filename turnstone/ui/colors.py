@@ -3,7 +3,7 @@
 Respects the NO_COLOR convention (https://no-color.org/) and suppresses
 color when stdout is not a terminal (piped output).  ``show_controls`` makes
 the control characters in text the client didn't write visible, whether or not
-color is on.
+color is on, and ``visible`` everything else that a reader couldn't see.
 """
 
 import os
@@ -87,3 +87,61 @@ def show_controls(text: object) -> str:
     color, so only the client's codes act.
     """
     return _CONTROLS.sub(_control_picture, str(text))
+
+
+# What a reader can't see: the characters that turn the reading order, and those that are drawn as
+# nothing or as a gap.  These are Unicode's Default_Ignorable_Code_Point, and what browsers draw no
+# better: the C1 controls, the line and paragraph separators, the empty braille cell, the annotation
+# marks and the object replacement character.  The page has the same list and exceptions, in
+# conversation.js.
+_UNSEEN = (
+    "\u0080-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e"
+    "\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffc\U0001bca0-\U0001bca3"
+    "\U0001d173-\U0001d17a\U000e0000-\U000e0fff"
+)
+_RIGHT_TO_LEFT = "\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\U00010800-\U00010fff\U0001e800-\U0001efff"
+_NEAR = f"[^{_RIGHT_TO_LEFT}{_UNSEEN}\n]{{0,40}}"
+_MARK = "[\u061c\u200e\u200f]"
+# Where ordinary writing has them, and they stay as they are.  Each is bound to a character that is
+# seen, so no row of them passes.
+_ORDINARY = (
+    # A keycap, and the flags of England, Scotland and Wales.
+    "[#*0-9]\ufe0f\u20e3",
+    "\U0001f3f4\U000e0067\U000e0062(?:\U000e0065\U000e006e\U000e0067"
+    "|\U000e0073\U000e0063\U000e0074|\U000e0077\U000e006c\U000e0073)\U000e007f",
+    # After an emoji, or a letter of Asia or Africa: what joins it to the next one, keeps the two
+    # apart, or picks its form.
+    f"(?![{_UNSEEN}\\s])[\u00a9\u00ae\u0590-\u1dff\u203c\u2049\u2122\u2139\u2190-\U0010ffff]"
+    "(?:\ufe0f\u200d|[\u034f\u180b-\u180f\u200b-\u200d\u2060\ufe00-\ufe0f])",
+    # After a Chinese character: the forms of it that Japanese names ask for.
+    "[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff][\U000e0100-\U000e01ef]",
+)
+# Near a letter of a script that runs from right to left, the marks that hold punctuation, numbers
+# and foreign words in their places.  One of them changes the order in which numbers and signs are
+# drawn, so only prose keeps them.
+_MARKS_OF_PROSE = (
+    f"[{_RIGHT_TO_LEFT}](?:{_NEAR}{_MARK}){{1,2}}",
+    f"{_MARK}(?={_NEAR}(?:{_MARK}{_NEAR})?[{_RIGHT_TO_LEFT}])",
+)
+_ANY_UNSEEN = re.compile(f"[{_UNSEEN}]")
+_ORDINARY_OR_UNSEEN = re.compile(f"{'|'.join(_ORDINARY)}|([{_UNSEEN}])")
+_PROSE_OR_UNSEEN = re.compile(f"{'|'.join(_ORDINARY + _MARKS_OF_PROSE)}|([{_UNSEEN}])")
+
+# The tools whose preview is a task or a message and nothing else.  Any other preview can hold a
+# line that decides: a command, an address, or where a file that is a link leads.
+PROSE_PREVIEWS = frozenset({"task_agent", "spawn_workstream", "send_to_workstream", "notify"})
+
+
+def visible(text: object, *, prose: bool = False) -> str:
+    """*text* with everything shown that its reader couldn't see: for what somebody decides on.
+
+    A character that turns the reading order, or that is drawn as nothing or as a gap, shows as its
+    code point, ``[U+2067]``, and a control character that has a symbol as that (``show_controls``).
+    The scripts of India, Persian, emoji and the like keep those that their writing needs, and
+    Hebrew and Arabic *prose* its direction marks.
+    """
+    shown = str(text)
+    if _ANY_UNSEEN.search(shown):
+        rule = _PROSE_OR_UNSEEN if prose else _ORDINARY_OR_UNSEEN
+        shown = rule.sub(lambda m: f"[U+{ord(m[1]):04X}]" if m[1] else m[0], shown)
+    return show_controls(shown)

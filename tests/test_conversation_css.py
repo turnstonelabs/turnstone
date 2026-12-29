@@ -241,3 +241,20 @@ def _rule_body(css: str, selector: str) -> str:
     m = pattern.search(css)
     assert m, f"selector {selector} not found as a rule"
     return m.group(1)
+
+
+def test_only_a_question_about_one_call_hides_the_calls_own_redaction_note() -> None:
+    """With several calls the note is what says which of them has the hidden part: the
+    coordinator's page cuts a long command before its ``[REDACTED]``."""
+    css = re.sub(r"/\*.*?\*/", "", _css(), flags=re.S)
+    hiding = [
+        selector.strip()
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        if "display: none" in body
+        for selector in selectors.split(",\n")
+        if ".conv-redaction-note" in selector
+    ]
+    assert len(hiding) == 2
+    assert all(
+        s.startswith(".conv-batch--solo") or ":not(:has(.approval-sub-item))" in s for s in hiding
+    ), hiding

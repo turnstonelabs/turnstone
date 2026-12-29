@@ -2821,6 +2821,12 @@ class SessionUIBase:
             denial_msg = "Denied by user"
             if feedback:
                 denial_msg += f": {feedback}"
+            if cycle.decision == "timeout":
+                # The model would tell people that they had refused it.
+                denial_msg = (
+                    "Blocked: nobody answered the approval request within "
+                    f"{approval_wait_seconds:g}s, so this call did not run."
+                )
             for item in pending:
                 item["denied"] = True
                 item["denial_msg"] = denial_msg

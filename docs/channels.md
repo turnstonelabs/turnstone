@@ -274,9 +274,20 @@ both and the gateway hosts both adapters in one process.
 ### Tool Approvals
 
 When manual approval is enabled (the default), tool calls are displayed as
-an orange embed with:
+an embed with:
 
-- Tool name and argument preview
+- The verdict of the rules for each call, and the judge's when it arrives. The
+  strictest colours the embed, from green over orange and red to dark red, and a
+  call without a verdict counts as medium (orange)
+- Each call's name, its header and the text below it, such as the command, the path or
+  the values given to an MCP tool. What doesn't fit the card is counted there, and the
+  web UI has all of it. Credentials that Turnstone recognizes are redacted, in Slack as
+  well: by their form, or by a name such as `password`, `client_secret` or `authorization`
+  in `name: value`, `name=value` or JSON. A secret with neither still shows
+- A warning at the top when redaction hides part of a call, with a note beside that call's
+  name. The call runs as it was written, and a rule can hide more than a secret, such as
+  all of a quoted value. The embed is then orange at least, and **Approve** is gray. Slack
+  shows the same warning with an orange mark, and its **Approve** loses its green
 - **Approve** (green), **Reject** (red), **Always Approve** (gray) buttons
 - Only linked users can interact with approval buttons
 - The approval decision is forwarded to the server via HTTP

@@ -824,9 +824,10 @@ class McpServerInfo(BaseModel):
 
 
 class McpSkippedTool(BaseModel):
-    """A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema.
+    """A tool a server lists that its catalog leaves out.
 
-    ``reason`` names the field of the input schema that is wrong and what is wrong with it.
+    ``reason`` names the field of the input schema that is not valid JSON Schema and what is wrong
+    with it, or says why a question about a call couldn't show the tool's name.
     """
 
     name: str

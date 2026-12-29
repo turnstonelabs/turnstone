@@ -112,7 +112,20 @@ parallel task agents may leave independent `ApprovalCycle` objects pending on
 one workstream; each round owns a `cycle_id`, event, result, and verdict set.
 Remote clients resolve the exact round by `cycle_id` (or a member `call_id`).
 
-- The UI displays each tool's header and preview to the user.
+- The UI displays each tool's header and preview to the user. When a call asks, its
+  command, file change, task or MCP values stand there whole, and a header that shortens
+  a text says how much it leaves out. A header is one line, and a line break within a
+  value starts no line of the card's own: what follows it stands further in. Settings,
+  such as a watch's `max_polls` or the `model` of a new workstream, and the content of a
+  skill that `skills` creates or updates (its length shows) are only in the web UI's
+  full call.
+- A character that a reader couldn't see, because it turns the reading order or is
+  drawn as nothing, shows as its code point, such as `[U+2067]`, except where the
+  script uses it: Persian, Hindi and emoji, for example, keep their joiners.
+- The web UI, Discord and Slack show a call with its credentials redacted, and a
+  redaction can hide more than a secret. When it hides part of a call that a question
+  is about, the question warns that Approve runs the unredacted call. In the web UI
+  the buttons that approve are then orange, and don't glow as recommended.
 - Items where `needs_approval` is `False` (auto-approved tools) are shown
   but do not block execution.
 - Items where `needs_approval` is `True` require the user to accept or deny.
@@ -157,7 +170,8 @@ without exposing unreviewed model output as a tool result.
 
 After `_execute_tools()` returns, the main `send()` loop compacts/truncates
 completed results to the remaining shared budget and then runs the heuristic
-and optional LLM output guard. The task-agent loop deliberately guards the
+and optional LLM output guard. What a cut leaves of a credential is redacted
+first. The task-agent loop deliberately guards the
 observed raw output before applying its size cap, so truncation cannot hide a
 sensitive result from that check. Both loops guard each text part a tool wrote
 into a list result; the only list result today, `read_file` on an image, holds
@@ -1041,11 +1055,16 @@ MCP-compatible service.
    Python's. A schema holding NaN or an infinity, which no JSON request can carry, is
    left out too. Rules a provider adds beyond JSON Schema are not checked: a provider
    that refuses, say, an array schema without `items` still refuses requests that
-   offer such a tool. The server's other tools are published as usual. Its status
-   lists each tool left out with the schema field that is wrong (`skipped_tools`,
-   shown in the admin console's MCP Servers tab), and a warning in the log names them
-   when a catalog first leaves them out and whenever they change (once for each user's
-   catalog of a per-user server).
+   offer such a tool. A tool whose name a question about a call couldn't show is left
+   out as well: a person decides by that name. That is a name with a line break, one
+   with a character that can't be seen where its script doesn't use it, or one longer
+   than 256 characters. Spaces, dots and letters of any script stay, since some model
+   servers take them; a provider that doesn't still refuses requests that offer such a
+   tool. The server's other tools are published as usual. Its status lists each tool
+   left out with what is wrong with its schema or its name (`skipped_tools`, shown in
+   the admin console's MCP Servers tab), and a warning in the log names them when a
+   catalog first leaves them out and whenever they change (once for each user's catalog
+   of a per-user server).
 
 4. **Merging**: MCP tools are appended after the role's built-in tools via
    `merge_mcp_tools()`. Built-in tools appear first, giving them natural LLM priority.

@@ -27,8 +27,10 @@ This module owns the provider-neutral lowering passes:
   blocks carry the provider id verbatim, under a reasoning signature that must
   never be touched — stays id-consistent with the top-level mirror and the
   tool results.  It runs at the AGENT wire seam (``ChatSession._run_agent``'s
-  ``_api_call``) only — main-loop ids are provider-issued or uuid-filled and
-  already consistent with their native lane.
+  ``_api_call``) only — main-loop ids are provider-issued, uuid-filled or, where
+  a server repeats them, renumbered for good
+  (:func:`~turnstone.core.model_turn.renumber_repeated_calls`), and always
+  consistent with their native lane.
 * **repair** (validity) — synthesizing cancellation results for orphaned client
   tool calls.  See :func:`repair_wire_messages`.
 

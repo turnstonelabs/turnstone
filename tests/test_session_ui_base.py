@@ -3548,7 +3548,8 @@ def test_hard_delete_terminal_barrier_wakes_unbounded_approval() -> None:
 
 
 def test_finite_approval_timeout_uses_captured_batch_value() -> None:
-    """A positive setting retains passive denial and its exact audit text."""
+    """A positive setting refuses the call when the time is up.  The model reads that nobody
+    answered: told that the user denied it, it told people what they had refused."""
     ui = _make_ui()
     item = _pending_item("finite-timeout")
     item["_approval_wait_seconds"] = 0.01
@@ -3559,7 +3560,9 @@ def test_finite_approval_timeout_uses_captured_batch_value() -> None:
     assert approved is False
     assert feedback == "Approval timed out after 0.01s"
     assert item["denied"] is True
-    assert item["denial_msg"] == "Denied by user: Approval timed out after 0.01s"
+    assert item["denial_msg"] == (
+        "Blocked: nobody answered the approval request within 0.01s, so this call did not run."
+    )
     assert ui._recent_decisions["finite-timeout"] == ("timeout", None)
 
 

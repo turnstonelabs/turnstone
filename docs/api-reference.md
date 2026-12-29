@@ -420,7 +420,7 @@ Each message in the `messages` array has:
 | `attachments` | array (optional) | Accepted attachment metadata: `attachment_id`, `kind`, `filename`, and `mime_type` |
 | `sender` | string (optional) | Authenticated participant attributed to an accepted user row |
 | `client_send_ids` | string[] (optional) | Optimistic-send correlation tokens carried by an accepted user row; never idempotency keys |
-| `tool_call_id` | string (tool only) | Provider correlation id for the corresponding assistant call; ids may be reused across turns |
+| `tool_call_id` | string (tool only) | Id of the corresponding assistant call, unique within the workstream: one that the model server repeats is renumbered. Calls saved by 1.9.5 or earlier may repeat ids |
 | `tool_name` | string (tool only) | Function name for the tool result |
 | `event_id` | integer (optional) | Accepted SSE row identity used for replay deduplication |
 | `is_error` | bool (tool only) | Final error disposition |
@@ -2868,13 +2868,15 @@ server that skips verification, and as `false` on the edit that turns it off.
 Each server's `status` maps a node id (and `console`, for the console's own connection) to that
 connection's state. `has_error` is true while the last connect failed, and `error` says why.
 `skipped_tools` lists the tools the server lists but its catalog leaves out, because their input
-schema is not valid JSON Schema: models are not offered them. Each is a `{name, reason}` object
-whose `reason` names the schema field that is wrong and what is wrong with it, never the field's
-value, for example `inputSchema.properties.Offset.type is not one of ['array', 'boolean',
-'integer', 'null', 'number', 'object', 'string'] (2 more errors)`. A server from a node's
-configuration file has no row: it is listed with `source: "config"` and the transport its nodes
-report, and with placeholders for its other settings, such as an empty `command` and `url` and a
-`tls_skip_verify` of `false`.
+schema is not valid JSON Schema or a question about a call couldn't show their name: models are
+not offered them. Each is a `{name, reason}` object whose `reason` names the schema field that is
+wrong and what is wrong with it, never the field's value, for example
+`inputSchema.properties.Offset.type is not one of ['array', 'boolean', 'integer', 'null', 'number',
+'object', 'string'] (2 more errors)`, or says what is wrong with the name, for example `name has a
+line break or a character that can't be seen`. A server from a node's configuration file has no
+row: it is listed with `source: "config"` and the transport its nodes report, and with
+placeholders for its other settings, such as an empty `command` and `url` and a `tls_skip_verify`
+of `false`.
 
 #### Test connection
 
