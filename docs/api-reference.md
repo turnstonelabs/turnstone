@@ -420,7 +420,7 @@ Each message in the `messages` array has:
 | `attachments` | array (optional) | Accepted attachment metadata: `attachment_id`, `kind`, `filename`, and `mime_type` |
 | `sender` | string (optional) | Authenticated participant attributed to an accepted user row |
 | `client_send_ids` | string[] (optional) | Optimistic-send correlation tokens carried by an accepted user row; never idempotency keys |
-| `tool_call_id` | string (tool only) | Provider correlation id for the corresponding assistant call; ids may be reused across turns |
+| `tool_call_id` | string (tool only) | Id of the corresponding assistant call, unique within the workstream: one that the model server repeats is renumbered. Calls saved by 1.9.5 or earlier may repeat ids |
 | `tool_name` | string (tool only) | Function name for the tool result |
 | `event_id` | integer (optional) | Accepted SSE row identity used for replay deduplication |
 | `is_error` | bool (tool only) | Final error disposition |

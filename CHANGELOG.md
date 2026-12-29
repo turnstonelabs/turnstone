@@ -20,6 +20,15 @@ retired. See [the release process](docs/releasing.md).
   long. Discord refuses such a message, and the rest of the answer was lost. Some
   answers with code stopped the gateway for everybody until it was restarted.
   Messages also no longer end or begin with an empty code box.
+- **Each tool call keeps its own verdict where a model server repeats call ids.**
+  Some servers number the calls of every reply from the start, and what is saved
+  and shown about a call goes by its id. After a reload a command could stand
+  there with the judge's verdict, the output guard's mark or the sub-agent's steps
+  of another one, and a call that waited for an answer looked like one that had
+  run. A repeated id now counts on (`call_0`, `call_1`, ...), and the server gets
+  the new id too. A reply that gives two calls the same id runs them both; it used
+  to end the turn with an error. Calls saved before keep their ids, so theirs can
+  still be mixed up.
 
 ## [2026-12-26]
 

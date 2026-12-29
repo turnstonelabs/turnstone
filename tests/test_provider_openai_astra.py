@@ -394,6 +394,49 @@ def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reas
     assert items == expected
 
 
+def test_a_reply_with_a_repeated_call_id_goes_back_as_it_was_written(sdk_boundary):
+    """Its text keeps the phase, and its call and the result have an id of their own."""
+    client, requests, outputs = sdk_boundary
+    provider = create_provider("openai")
+    lane = ModelLane(
+        provider,
+        client,
+        "gpt-6-astra",
+        alias="astra",
+        capabilities=provider.get_capabilities("gpt-6-astra"),
+    )
+    outputs.append(
+        [
+            {
+                "type": "message",
+                "id": "msg_test",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": "Checking.", "annotations": []}],
+            },
+            {
+                "type": "function_call",
+                "id": "fc_test",
+                "call_id": "call_0",
+                "name": "lookup",
+                "arguments": "{}",
+                "status": "completed",
+            },
+        ]
+    )
+    turns = [Turn.system("Base"), Turn.user("Find it")]
+    first = model_turn(lane, turns, taken_call_ids=lambda: {"call_0"}, prepare_wire=_prepare)
+    turns.extend([first.turn, Turn.tool(first.turn.tool_calls[0].id, "Found")])
+    model_turn(lane, turns, prepare_wire=_prepare)
+    assert requests[1]["input"] == [
+        {"type": "message", "role": "user", "content": "Find it"},
+        {"type": "message", "role": "assistant", "content": "Checking.", "phase": "commentary"},
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "Found"},
+    ]
+
+
 @pytest.mark.parametrize("role", ["system", "developer"])
 @pytest.mark.parametrize("native", [False, True])
 def test_instruction_position_and_content_parts(role, native):

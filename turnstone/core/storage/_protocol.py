@@ -670,6 +670,14 @@ class StorageBackend(Protocol):
         """
         ...
 
+    def list_tool_call_ids(self, ws_id: str) -> set[str]:
+        """Every id under which something about a tool call of a workstream is stored.
+
+        The calls of the whole persisted history, as ``/history`` shows it, and the ids of
+        verdicts and output-guard findings, which stay when a rewind deletes their call.
+        """
+        ...
+
     def get_max_event_id(self, ws_id: str) -> int | None:
         """Return the highest persisted ``event_id`` for ``ws_id``.
 

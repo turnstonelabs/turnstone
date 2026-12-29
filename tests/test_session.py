@@ -6189,12 +6189,9 @@ class TestAgentChildRegistration:
         # runs minted "call_0::s1::call_0" and the second agent's sub-tool
         # steps grafted onto the first agent's DOM rows.
         #
-        # SCOPE: this fixes child (sub-tool) ids only.  The parent CARD still
-        # keys on the raw reused parent id ("call_0") — stash_agent_trajectory,
-        # _tool_status, the card's own data-call-id row — so two runs with the
-        # same parent id still alias at the card level.  Parent ids are
-        # main-loop ids; de-colliding them is the main-loop id-hygiene
-        # follow-up, not this change.
+        # SCOPE: this covers child (sub-tool) ids only.  The parent CARD keys
+        # on the parent id itself, a main-loop id, which the main loop
+        # renumbers when a server repeats it (test_repeated_call_ids.py).
         from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
 
         session = _make_session()
