@@ -10,7 +10,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx2
 import pytest
 
-from tests._channel_markup import FORGED_TEXT, as_one_line, unescape, unescaped_markup
+from tests._channel_markup import (
+    CALLS_WITH_A_TOKEN,
+    FORGED_TEXT,
+    as_one_line,
+    unescape,
+    unescaped_markup,
+)
 
 # discord.utils.escape_markdown passes 'count' as positional to re.sub,
 # which is deprecated in Python 3.13+, and discord.Client's event
@@ -942,6 +948,56 @@ class TestApprovalVerdictDisplay:
     def test_the_strictest_verdict_colours_the_question(self, rules, judge, color):
         embed = self._question_with_verdicts(rules, judge)
         assert embed.color == getattr(discord.Color, color)()
+
+    @pytest.mark.parametrize(
+        ("hidden", "rule", "judge", "color", "approve"),
+        [
+            (True, "low", None, "orange", "secondary"),
+            # The judge's LOW doesn't make it green either.
+            (True, "medium", "low", "orange", "secondary"),
+            (True, "high", "low", "red", "secondary"),
+            (True, "low", "critical", "dark_red", "secondary"),
+            (False, "low", None, "green", "success"),
+            (False, "medium", "low", "green", "success"),
+        ],
+    )
+    def test_a_hidden_part_makes_the_question_orange(self, hidden, rule, judge, color, approve):
+        from turnstone.sdk.events import ApproveRequestEvent, IntentVerdictEvent
+
+        bot = self._make_bot()
+        thread = AsyncMock()
+        styles = {}
+
+        async def _send(*, embed, view):
+            styles.update({child.label: child.style for child in view.children})
+            return MagicMock(embeds=[embed.copy()], edit=AsyncMock())
+
+        thread.send = AsyncMock(side_effect=_send)
+        plain = {"func_name": "bash", "header": "⚙ bash: ls", "needs_approval": True}
+        item = {
+            **(CALLS_WITH_A_TOKEN[0] if hidden else plain),
+            "call_id": "c-1",
+            "heuristic_verdict": {"risk_level": rule},
+        }
+        event = ApproveRequestEvent(ws_id="ws-1", cycle_id="cyc-1", items=[item])
+        _run(bot._on_ws_event("ws-1", thread, event))
+        if judge:
+            verdict = IntentVerdictEvent(
+                ws_id="ws-1", call_id="c-1", func_name="bash", risk_level=judge
+            )
+            _run(bot._on_ws_event("ws-1", thread, verdict))
+        (msg, _risks) = bot._pending_approval_msgs[("ws-1", "cyc-1")]
+        embed = msg.embeds[0]
+
+        assert embed.color == getattr(discord.Color, color)()
+        assert (
+            embed.description.startswith("\U0001f7e0 Approve runs the unredacted call.") is hidden
+        )
+        assert styles == {
+            "Approve": discord.ButtonStyle[approve],
+            "Reject": discord.ButtonStyle.danger,
+            "Always Approve": discord.ButtonStyle.secondary,
+        }
 
     def test_verdicts_for_many_calls_fit_the_card(self):
         """Discord refuses a card, buttons and all, with over 25 fields or 6,000 characters."""
