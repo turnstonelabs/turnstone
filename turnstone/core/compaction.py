@@ -1,13 +1,9 @@
 """Lifecycle-agnostic policy, sizing, and recursive summarization.
 
-The two compaction lifecycle owners live in :mod:`turnstone.core.session`:
-foreground conversation compaction owns durability/UI/generation commits, while
-task-agent compaction owns an ephemeral model context beside a bounded execution
-journal. This module contains only the mechanics both lifecycles share.
+The lifecycle of a compaction (its durability, UI events and generation commits)
+is in :mod:`turnstone.core.session`.  This module contains only the mechanics.
 It deliberately knows nothing about ``ChatSession``, storage backends, UI protocols, or
-which trajectory will receive the resulting summary.  Both owners deliberately
-use the same conversation-summary contract; lifecycle independence does not
-imply owner-specific prompt semantics.
+which trajectory will receive the resulting summary.
 """
 
 from __future__ import annotations
@@ -91,11 +87,6 @@ class BoundMeasure(NamedTuple):
     lane: LaneMeasure
 
 
-def no_lane_tokens(message: dict[str, Any] | Turn) -> int:
-    """The lane reader of an estimator whose messages replay no native lane."""
-    return 0
-
-
 def calibrated_chars_per_token(
     *,
     prompt_tokens: int,
@@ -109,7 +100,7 @@ def calibrated_chars_per_token(
 
     Fixed token charges (an image's exact figure) are subtracted from the provider's
     count before dividing, and documents contribute to budgeting without polluting
-    the text ratio, matching the foreground estimator's established accounting.  If
+    the text ratio, matching the session estimator's established accounting.  If
     the provider count cannot yield a positive text denominator, retain ``fallback``.
     ``lane_tokens`` is the part of the fixed charges that is a provider's reported
     figure (the replayed lanes' counts, summed over ``messages``): a request that
@@ -118,7 +109,7 @@ def calibrated_chars_per_token(
     request never carried, so subtracting it as exact would leave too small a text
     remainder and send the ratio, and every later estimate, far off.  The ratio keeps
     its value, which is the default when nothing had calibrated it yet (a reopened or
-    forked workstream whose live history holds a search turn, a task agent whose first
+    forked workstream whose live history holds a search turn, a sub-agent whose first
     reply is one), until compaction removes the lane from the history or a request is
     served by another replay family.
     """
@@ -184,12 +175,10 @@ def measured_tokens(
     text_chars: int, fixed_tokens: int, document_chars: int, *, chars_per_token: float
 ) -> int:
     """One message's token estimate from its measure: the characters at the ratio, plus the
-    fixed tokens as they are, never below one.  The arithmetic
-    :meth:`PromptTokenEstimator._message_tokens` applies to every message and
-    :func:`accepted_turn_tokens` applies to a turn with no completion count, so that fallback
-    charge and the estimator's re-estimate cannot drift apart.  The session's own per-message
-    re-estimate converts fixed tokens to characters at the ratio and divides them back out,
-    which can land one token under this figure at ratios other than the default.
+    fixed tokens as they are, never below one.  The arithmetic :func:`accepted_turn_tokens` applies
+    to a turn with no completion count.  The session's own per-message re-estimate converts fixed
+    tokens to characters at the ratio and divides them back out, which can land one token under
+    this figure at ratios other than the default.
     """
     return max(1, int((text_chars + document_chars) / chars_per_token) + fixed_tokens)
 
@@ -208,8 +197,7 @@ def resolve_context_usage(
     completion builder. Charging it there keeps the anchored estimate and the re-estimate from
     characters equal. ``local_request_estimate`` is called only when the provider left the
     request's size unknown, so callers pay for the estimate, and touch the state it reads, only
-    then. One rule for every lane and every consumer: the session's calibration, the task-agent
-    estimator, and the agent context badge all read this.
+    then.
     """
 
     if not usage.prompt_tokens_cumulative:
@@ -221,134 +209,6 @@ def resolve_context_usage(
         served = usage.served_prompt_tokens
         return ContextUsage(anchor=served, served=served)
     return ContextUsage(anchor=max(0, local_request_estimate()), served=None)
-
-
-@dataclass(slots=True)
-class PromptTokenEstimator:
-    """One immutable-lane trajectory's provider-anchored prompt estimate.
-
-    A successful provider call anchors the exact object-identity prefix it saw.
-    Locally appended turns are estimated with the calibrated ratio.  Structural
-    replacement (compaction) invalidates only the anchor; the learned ratio and
-    most recently served tool-definition size remain useful.
-    """
-
-    measure: MessageMeasure
-    tool_def_chars: int
-    chars_per_token: float = 4.0
-    lane_measure: LaneMeasure = no_lane_tokens
-    _prompt_tokens: int | None = None
-    _prefix_ids: tuple[int, ...] = ()
-
-    def _message_tokens(self, message: dict[str, Any] | Turn) -> int:
-        return measured_tokens(*self.measure(message), chars_per_token=self.chars_per_token)
-
-    def estimate(self, messages: Sequence[dict[str, Any] | Turn]) -> int:
-        prefix_len = len(self._prefix_ids)
-        if (
-            self._prompt_tokens is not None
-            and prefix_len <= len(messages)
-            and self._prefix_ids == tuple(id(message) for message in messages[:prefix_len])
-        ):
-            return self._prompt_tokens + sum(
-                self._message_tokens(message) for message in messages[prefix_len:]
-            )
-        tool_tokens = int(self.tool_def_chars / self.chars_per_token)
-        return sum(self._message_tokens(message) for message in messages) + tool_tokens
-
-    def estimate_with_tool_defs(
-        self,
-        messages: Sequence[dict[str, Any] | Turn],
-        *,
-        tool_def_chars: int,
-    ) -> int:
-        """Estimate an exact request shape with a different tool envelope.
-
-        The live provider anchor includes the tool definitions served on that
-        request.  A caller preparing a differently shaped next request (task
-        turn-limit synthesis uses no tools) must therefore rebase the anchor,
-        not merely estimate the same messages and ignore the discarded schema.
-        The calibrated ratio is the only provider-specific conversion available
-        before that next request is served, so apply the tool-character delta to
-        either the anchored or standalone estimate.
-        """
-
-        estimate = self.estimate(messages)
-        tool_delta = int((tool_def_chars - self.tool_def_chars) / self.chars_per_token)
-        return max(0, estimate + tool_delta)
-
-    def observe(
-        self,
-        *,
-        usage: UsageInfo,
-        messages: Sequence[dict[str, Any] | Turn],
-        wire_messages: Sequence[dict[str, Any]] | None = None,
-        tool_def_chars: int | None = None,
-    ) -> int:
-        """Anchor to one successful call before its assistant turn is appended.
-
-        The call's usage goes through :func:`resolve_context_usage` with this estimator's own
-        pre-call estimate of ``messages`` standing in when the provider reported only cumulative
-        totals; the ratio is recalibrated only when the provider said what the request carried.
-        The anchor covers exactly ``messages``; what the provider appended is the assistant
-        turn's cost and reaches the estimate through :meth:`append_accepted`.  Returns the
-        anchor it installs, so a caller paints the figure the estimator uses; the accepted
-        turn's replay charge is that turn's own cost, which the caller adds for the badge and
-        :meth:`append_accepted` adds for the estimate.
-        """
-
-        if tool_def_chars is not None:
-            self.tool_def_chars = tool_def_chars
-        context = resolve_context_usage(
-            usage, local_request_estimate=lambda: self.estimate(messages)
-        )
-        if context.served is not None:
-            measured_messages: Sequence[dict[str, Any] | Turn] = (
-                wire_messages if wire_messages is not None else messages
-            )
-            self.chars_per_token = calibrated_chars_per_token(
-                prompt_tokens=context.served,
-                messages=measured_messages,
-                tool_def_chars=self.tool_def_chars,
-                measure=self.measure,
-                fallback=self.chars_per_token,
-                lane_tokens=sum(self.lane_measure(message) for message in measured_messages),
-            )
-        self._prompt_tokens = context.anchor
-        self._prefix_ids = tuple(id(message) for message in messages)
-        return context.anchor
-
-    def append_exact(self, message: dict[str, Any] | Turn, tokens: int) -> None:
-        """Extend a live provider anchor with one accepted completion turn."""
-
-        if self._prompt_tokens is None:
-            return
-        self._prompt_tokens += max(1, tokens)
-        self._prefix_ids += (id(message),)
-
-    def append_accepted(self, turn: dict[str, Any] | Turn, completion_tokens: int | None) -> int:
-        """Extend the anchor with one accepted turn charged by :func:`accepted_turn_tokens`.
-
-        Returns the charge so the caller can paint or assert the same figure.
-        """
-
-        tokens = accepted_turn_tokens(
-            turn,
-            completion_tokens=completion_tokens,
-            measure=self.measure,
-            chars_per_token=self.chars_per_token,
-        )
-        self.append_exact(turn, tokens)
-        return tokens
-
-    def invalidate(self) -> None:
-        self._prompt_tokens = None
-        self._prefix_ids = ()
-
-    def tokens_for(self, messages: Sequence[dict[str, Any] | Turn]) -> int:
-        """Estimate a standalone sequence without tool definitions or anchoring."""
-
-        return sum(self._message_tokens(message) for message in messages)
 
 
 SummaryCompletion = Callable[[str, str, int], ModelTurnResult]

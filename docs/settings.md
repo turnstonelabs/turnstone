@@ -423,9 +423,8 @@ the fourth call fails. `/health` and the metrics show how many are running.
 
 `tools.web_fetch_alias` (Models → Roles → Web fetch) names the model that reads
 what `web_fetch` fetches and answers the question asked about it, in
-conversations and task agents alike. When it's empty, the model that called
-`web_fetch` reads the page: the session's model, or the task agent's model at
-the effort its own turns use. A set alias reads with its own sampling settings
+conversations and sub-agents alike. When it's empty, the model that called
+`web_fetch` reads the page. A set alias reads with its own sampling settings
 and `max_tokens`, even when it is the session's alias. While it can't be used
 (it isn't loaded, or its client can't be built), `web_fetch` refuses the call
 before asking for approval and never reads with another model instead. That

@@ -734,14 +734,6 @@ class TestSessionIntegration:
         assert len(session._tools) == len(INTERACTIVE_TOOLS) + 1
         assert session._tools[-1]["function"]["name"] == "mcp__test__search"
 
-    def test_task_tools_include_mcp(self, tmp_db):
-        from turnstone.core.tools import TASK_AGENT_TOOLS
-
-        mock_mcp = MagicMock()
-        mock_mcp.get_tools.return_value = [_fake_openai_tool()]
-        session = self._make_session(mcp_client=mock_mcp)
-        assert len(session._task_tools) == len(TASK_AGENT_TOOLS) + 1
-
     def test_prepare_mcp_tool(self, tmp_db):
         mock_mcp = MagicMock()
         mock_mcp.get_tools.return_value = [_fake_openai_tool()]
@@ -1586,10 +1578,9 @@ class TestSessionRefresh:
             if str(tool.get("function", {}).get("name", "")).startswith("mcp__")
         }
 
-    def _assert_actor_projection(self, session, actor: str, *, coordinator: bool) -> None:
+    def _assert_actor_projection(self, session, actor: str) -> None:
         expected = {f"mcp__{actor}__tool{i}" for i in range(25)}
         assert self._mcp_names(session._tools) == expected
-        assert self._mcp_names(session._task_tools) == (set() if coordinator else expected)
         assert session._tool_search is not None
         token = "alphacatalogtoken" if actor == "actor-a" else "bravocatalogtoken"
         results = session._tool_search.search(token)
@@ -1636,9 +1627,6 @@ class TestSessionRefresh:
         ]
         session._on_mcp_tools_changed()
         assert len(session._tools) == initial_count + 1
-        task_names = {tool["function"]["name"] for tool in session._task_tools}
-        assert {"mcp__test__a", "mcp__test__b"} <= task_names
-        assert "memory" not in task_names
 
     @pytest.mark.parametrize("kind", ["interactive", "coordinator"])
     def test_actor_handoff_discards_stalled_prior_catalog(self, tmp_db, kind):
@@ -1672,20 +1660,12 @@ class TestSessionRefresh:
             stale.start()
             assert started.wait(timeout=5)
             session.bind_acting_user("actor-b")
-            self._assert_actor_projection(
-                session,
-                "actor-b",
-                coordinator=kind == "coordinator",
-            )
+            self._assert_actor_projection(session, "actor-b")
             release.set()
             stale.join(timeout=5)
 
         assert not stale.is_alive()
-        self._assert_actor_projection(
-            session,
-            "actor-b",
-            coordinator=kind == "coordinator",
-        )
+        self._assert_actor_projection(session, "actor-b")
 
     def test_actor_handoff_aba_discards_first_actor_epoch(self, tmp_db):
         started = threading.Event()
@@ -1727,7 +1707,7 @@ class TestSessionRefresh:
             stale.join(timeout=5)
 
         assert not stale.is_alive()
-        self._assert_actor_projection(session, "actor-a", coordinator=False)
+        self._assert_actor_projection(session, "actor-a")
         assert not self._mcp_names(session._tools) & {f"mcp__stale-a__tool{i}" for i in range(25)}
 
     def test_same_actor_epoch_refresh_publishes(self, tmp_db):
@@ -1742,7 +1722,7 @@ class TestSessionRefresh:
 
         session._on_mcp_tools_changed()
 
-        self._assert_actor_projection(session, "actor-b", coordinator=False)
+        self._assert_actor_projection(session, "actor-b")
 
     def test_same_actor_callbacks_publish_in_start_order(self, tmp_db):
         """A slower older callback cannot overwrite a newer same-actor read."""
@@ -1781,12 +1761,12 @@ class TestSessionRefresh:
         assert older_started.wait(timeout=5)
 
         assert session._on_mcp_tools_changed() is True
-        self._assert_actor_projection(session, "actor-b", coordinator=False)
+        self._assert_actor_projection(session, "actor-b")
 
         release_older.set()
         older.join(timeout=5)
         assert not older.is_alive()
-        self._assert_actor_projection(session, "actor-b", coordinator=False)
+        self._assert_actor_projection(session, "actor-b")
         assert not self._mcp_names(session._tools) & {f"mcp__stale__tool{i}" for i in range(25)}
 
     def test_stalled_refresh_cannot_republish_after_surface_replacement(self, tmp_db):
@@ -1823,7 +1803,7 @@ class TestSessionRefresh:
         stale.join(timeout=5)
 
         assert not stale.is_alive()
-        self._assert_actor_projection(session, "actor-b", coordinator=False)
+        self._assert_actor_projection(session, "actor-b")
 
     def test_stalled_refresh_cannot_publish_after_close(self, tmp_db):
         started = threading.Event()
@@ -1853,7 +1833,7 @@ class TestSessionRefresh:
         stale.join(timeout=5)
 
         assert not stale.is_alive()
-        self._assert_actor_projection(session, "actor-a", coordinator=False)
+        self._assert_actor_projection(session, "actor-a")
 
     @pytest.mark.parametrize(
         ("callback_name", "catalog_method", "stale_row"),
@@ -1936,7 +1916,7 @@ class TestSessionRefresh:
 
         assert session._publication_shutdown is False
         assert session._mcp_projection_dirty is False
-        self._assert_actor_projection(session, "actor-b", coordinator=False)
+        self._assert_actor_projection(session, "actor-b")
 
     def test_failed_soft_close_refresh_failure_retries_at_next_admission(self, tmp_db):
         """A failed rollback refresh remains dirty until the admission fence retries."""
@@ -1977,7 +1957,7 @@ class TestSessionRefresh:
 
         assert reads == 2
         assert session._mcp_projection_dirty is True
-        self._assert_actor_projection(session, "actor-a", coordinator=False)
+        self._assert_actor_projection(session, "actor-a")
 
         # This is the first operation in the provider-attempt admission path;
         # it must converge before active tools are derived for the wire.
@@ -1985,7 +1965,7 @@ class TestSessionRefresh:
 
         assert reads == 3
         assert session._mcp_projection_dirty is False
-        self._assert_actor_projection(session, "actor-b", coordinator=False)
+        self._assert_actor_projection(session, "actor-b")
 
     @pytest.mark.parametrize(
         ("callback_name", "catalog_method", "fresh_row", "marker"),

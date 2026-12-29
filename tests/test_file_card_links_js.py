@@ -108,33 +108,22 @@ start('write_file', '/workspace/report.html');
     )
 
 
-def test_history_and_nested_replay_keep_full_file_targets() -> None:
+def test_history_replay_keeps_full_file_targets() -> None:
     _run(r"""
 const path = '/workspace/' + 'directory/'.repeat(12) + 'report.html';
-const nestedPath = '/tmp/<script>.txt';
 const calls = [
   {id: 'write', name: 'write_file', arguments: JSON.stringify({path, content: '<h1>Report</h1>'})},
-  {id: 'agent', name: 'task_agent', arguments: '{}', agent_steps: [
-    {id: 'child', name: 'edit_file', arguments: '{"path": "truncated', file_path: nestedPath,
-      output: 'File updated', is_error: false},
-    {id: 'failed-child', name: 'write_file', arguments: '{"path":"/tmp/failed"}',
-      output: 'Failed', is_error: true},
-    {id: 'pending-child', name: 'write_file', arguments: '{"path":"/tmp/pending"}',
-      output: '', is_error: false},
-  ]},
+  {id: 'failed', name: 'write_file', arguments: '{"path":"/tmp/failed"}'},
 ];
 pane.replayHistory([
   {role: 'assistant', content: '', tool_calls: calls},
   {role: 'tool', tool_call_id: 'write', content: 'File updated', is_error: false},
-  {role: 'tool', tool_call_id: 'agent', content: 'Done', is_error: false},
+  {role: 'tool', tool_call_id: 'failed', content: 'Failed', is_error: true},
 ]);
-assert(chips().length === 2, 'history must link successful parent and nested file results only');
+assert(chips().length === 1, 'history must link successful file results only');
 assert(opened.length === 0, 'history must never auto-open files');
 for (const chip of chips()) chip.click();
 assert(opened.includes(path), 'replayed long path must not inherit the header truncation');
-assert(opened.includes(nestedPath), 'nested path must survive clipped arguments JSON');
-const nested = root.querySelector('.conv-agent');
-assert(nested && nested.querySelector('.conv-file-chip'), 'nested result link must remain inside its agent card');
 """)
 
 

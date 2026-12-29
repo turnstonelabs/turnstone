@@ -102,9 +102,7 @@ Task-agent harness (/taskagent/livepass.html): the task_agent card — a task
   and appendToolOutput finding the nested row by call_id) is exercised, not
   just the leaf builders.  Query flags: &theme=light; &collapsed=1 (all-auto,
   no approval -> the natural collapse-by-default state); &parallel=1 (card in a
-  2-tool batch, for the rail-bleed rules); &recall=1 (the RECALL path —
-  replayHistory rebuilding the card from a /history `agent_steps` overlay, i.e.
-  a reload while the ws is in memory); &expand=1 (open every card so a shot
+  2-tool batch, for the rail-bleed rules); &expand=1 (open every card so a shot
   shows the nested steps); &race=1 (child steps emitted BEFORE the task_agent
   row paints — the parallel-pool ordering window; the orphan buffer must nest
   them rather than let them escape to top-level); &orphan=1 (child steps whose
@@ -1394,26 +1392,7 @@ TASKAGENT_TEMPLATE = (
     + """
         const ev = (e) => pane.handleEvent(e);
 
-        // ?recall=1: exercise the RECALL path — replayHistory rebuilding the
-        // card from the /history `agent_steps` overlay (a reload / reopen while
-        // the ws is still in memory), as opposed to the live SSE path below.
-        const recall = q.get("recall") === "1";
-        if (recall) {
-          pane.replayHistory([
-            { role: "user", content: "Find all call sites of resolve_alias and summarize them" },
-            { role: "assistant", tool_calls: [{
-              name: "task_agent", id: "task1",
-              arguments: JSON.stringify({ prompt: "Find call sites of resolve_alias" }),
-              agent_steps: [
-                { id: "task1::c1", name: "search", arguments: JSON.stringify({ query: "resolve_alias" }), output: "12 matches across 4 files", is_error: false },
-                { id: "task1::c2", name: "read_file", arguments: JSON.stringify({ path: "core/registry.py" }), output: "4.1 KB read", is_error: false },
-                { id: "task1::c3", name: "bash", arguments: JSON.stringify({ command: "pytest -k registry" }), output: "12 passed in 1.2s", is_error: false },
-                { id: "task1::c4", name: "notify", arguments: JSON.stringify({ channel: "#eng", message: "post summary" }), output: "posted to #eng", is_error: false },
-              ],
-            }] },
-            { role: "tool", tool_call_id: "task1", content: "resolve_alias has 4 call sites (registry.py:120, session.py:12200, model_registry.py:88, eval.py:54); all pass a validated alias before use." },
-          ]);
-        } else if (q.get("race") === "1") {
+        if (q.get("race") === "1") {
           // ?race=1: reproduce the parallel-pool ordering window — each
           // sub-tool's tool_pending is emitted exactly once (as in production)
           // but AHEAD of the task_agent row paint, as happens when a pooled
@@ -1502,7 +1481,7 @@ TASKAGENT_TEMPLATE = (
         }
 
         // ?expand=1: open every card so a screenshot shows the nested steps
-        // (cards collapse by default; recall has no approval to auto-expand).
+        // (cards collapse by default).
         if (q.get("expand") === "1") {
           document.querySelectorAll(".conv-agent").forEach(function (c) {
             c.dataset.collapsed = "false";
@@ -2152,7 +2131,7 @@ PERF_TEMPLATE = """<!doctype html>
       }
       // History in the canonical projected wire shape replayHistory consumes
       // (user / assistant content / assistant tool_calls / tool result), with
-      // periodic reasoning bubbles and task_agent cards (agent_steps overlay).
+      // periodic reasoning bubbles and cards of finished sub-agents.
       function buildHistory(n) {
         const msgs = [];
         let i = 0;
@@ -2171,17 +2150,6 @@ PERF_TEMPLATE = """<!doctype html>
             msgs.push({ role: "assistant", tool_calls: [{
               name: "task_agent", id: callId,
               arguments: JSON.stringify({ prompt: "subtask " + i }),
-              agent_steps: [
-                { id: callId + "::c1", name: "search",
-                  arguments: JSON.stringify({ query: "q" + i }),
-                  output: sentence(8), is_error: false },
-                { id: callId + "::c2", name: "read_file",
-                  arguments: JSON.stringify({ path: "core/f" + i + ".py" }),
-                  output: sentence(6), is_error: false },
-                { id: callId + "::c3", name: "bash",
-                  arguments: JSON.stringify({ command: "pytest -k t" + i }),
-                  output: sentence(7), is_error: false },
-              ],
             }] });
           } else {
             msgs.push({ role: "assistant", tool_calls: [{
@@ -2191,6 +2159,7 @@ PERF_TEMPLATE = """<!doctype html>
           }
           if (msgs.length >= n) break;
           msgs.push({ role: "tool", tool_call_id: callId,
+            ...(i % 8 === 0 ? { agent_ws_id: "sub" + i } : {}),
             content: "output " + i + ":\\n" + sentence(20) });
         }
         return msgs;

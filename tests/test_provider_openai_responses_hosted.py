@@ -531,7 +531,7 @@ def test_effort_update_lands_after_a_hosted_turn():
     ]
 
 
-def test_hosted_replay_through_sdk_and_minted_tool_ids(sdk_boundary):
+def test_hosted_replay_through_sdk(sdk_boundary):
     client, requests, outputs = sdk_boundary
     provider = create_provider("openai")
     registry = MagicMock()
@@ -591,17 +591,14 @@ def test_hosted_replay_through_sdk_and_minted_tool_ids(sdk_boundary):
         ]
     )
     turns = [Turn.system("Base"), Turn.user("Weather in Paris?")]
-    wire_id_map = {}
     first = model_turn(
         lane,
         turns,
-        mint=lambda original: f"agent::{original}",
-        wire_id_map=wire_id_map,
         prepare_wire=_prepare,
     )
-    assert first.turn.tool_calls[0].id == "agent::call_test"
-    turns.extend([first.turn, Turn.tool("agent::call_test", "Paris: 18C")])
-    model_turn(lane, turns, wire_id_map=wire_id_map, prepare_wire=_prepare)
+    assert first.turn.tool_calls[0].id == "call_test"
+    turns.extend([first.turn, Turn.tool("call_test", "Paris: 18C")])
+    model_turn(lane, turns, prepare_wire=_prepare)
     assert requests[1]["input"] == [
         {"type": "message", "role": "user", "content": "Weather in Paris?"},
         {

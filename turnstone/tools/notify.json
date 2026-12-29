@@ -28,7 +28,6 @@
     },
     "required": ["message"]
   },
-  "task_agent": true,
   "coordinator": true,
   "interactive": true,
   "primary_key": "message"

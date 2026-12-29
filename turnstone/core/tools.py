@@ -10,7 +10,6 @@ from typing import Any
 
 _TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 _META_KEYS = {
-    "task_agent",
     "coordinator",
     "interactive",
     "primary_key",
@@ -50,7 +49,7 @@ def _load_tools() -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
     Returns (tool_defs, metadata) where:
       - tool_defs: list of OpenAI function-calling dicts
-      - metadata: dict mapping tool_name -> {task_agent, coordinator,
+      - metadata: dict mapping tool_name -> {coordinator,
                   interactive, primary_key, kind_variants}
     """
     tools = []
@@ -100,7 +99,6 @@ def _apply_kind_variant(tool: dict[str, Any], kind: str, meta: dict[str, Any]) -
 
 TOOLS, _META = _load_tools()
 
-TASK_AGENT_TOOLS = [t for t in TOOLS if _META[t["function"]["name"]].get("task_agent")]
 # COORDINATOR_TOOLS apply the ``coordinator`` kind variant (if any) so a
 # coord session sees the coord-tailored description + parameter schema.
 COORDINATOR_TOOLS = [
@@ -224,7 +222,7 @@ def apply_cwd_context(
     (unresolvable cwd, absent workspace) without conditional template syntax.
 
     Returns a NEW list.  Noted tools are deep-copied first: the fs tool dicts
-    are SHARED between ``TOOLS`` / ``INTERACTIVE_TOOLS`` / ``TASK_AGENT_TOOLS``
+    are SHARED between ``TOOLS`` and ``INTERACTIVE_TOOLS``
     and aliased through ``merge_mcp_tools`` output, so an in-place append
     would corrupt the module constants for every session.  Tools without
     notes (MCP, coordinator) pass through by reference.  NOT idempotent —

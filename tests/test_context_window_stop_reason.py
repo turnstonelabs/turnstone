@@ -140,7 +140,7 @@ def test_summary_shrinks_accepted_native_overflow(tmp_db, reject_first) -> None:
                 ]
             },
         )
-        runtime = session._build_summary_runtime(lane, continuation_overhead_tokens=0)
+        runtime = session._build_summary_runtime(lane)
         # A lone block shortens its head+tail; two blocks split in half.
         batch = ["one block " * 2000] if reject_first else ["left " * 1000, "right " * 1000]
         result = session._compaction_engine.summarize_batch("Summarize.", batch, 0, runtime)

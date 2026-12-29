@@ -544,6 +544,19 @@ class TestCompactBeforeTruncate:
         ids = [t["id"] for m in wire if m.get("tool_calls") for t in m["tool_calls"]]
         assert "call_1" in ids
 
+    def test_policy_boundaries_are_strict(self, session):
+        session.context_window = 100
+        session.auto_compact_pct = 0.8
+        policy = session._compaction_policy()
+
+        assert policy.over_soft(80) is False
+        assert policy.over_soft(81) is True
+        assert policy.over_hard(90) is False
+        assert policy.over_hard(91) is True
+        assert policy.owed(81, advised=False) is False
+        assert policy.owed(81, advised=True) is True
+        assert policy.owed(91, advised=False) is True
+
     def test_compaction_owed_predicate(self, session):
         policy = session._compaction_policy()
         # over hard ceiling (>9000) → owed regardless of the latch

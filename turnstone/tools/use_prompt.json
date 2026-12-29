@@ -18,6 +18,5 @@
   },
   "coordinator": true,
   "interactive": true,
-  "task_agent": true,
   "primary_key": "name"
 }

@@ -3,7 +3,6 @@
 from turnstone.core.tools import (
     _META,
     PRIMARY_KEY_MAP,
-    TASK_AGENT_TOOLS,
     TOOLS,
 )
 
@@ -44,16 +43,6 @@ class TestToolsSchema:
         names = [t["function"]["name"] for t in TOOLS]
         assert len(names) == len(set(names)), f"Duplicate tool names: {names}"
 
-    def test_task_agent_tools_subset(self):
-        tool_names = {t["function"]["name"] for t in TOOLS}
-        task_names = {t["function"]["name"] for t in TASK_AGENT_TOOLS}
-        assert task_names.issubset(tool_names), (
-            f"TASK_AGENT_TOOLS has names not in TOOLS: {task_names - tool_names}"
-        )
-
-    def test_task_agent_tools_not_empty(self):
-        assert len(TASK_AGENT_TOOLS) > 0
-
 
 class TestToolsMetadata:
     """Validate the metadata extracted from JSON files."""
@@ -62,9 +51,6 @@ class TestToolsMetadata:
         # 31 tool files total: 12 coordinator-only + the rest interactive,
         # with memory/skills/notify/read_resource/use_prompt dual-kind.
         assert len(TOOLS) == 31
-
-    def test_task_agent_tools_count(self):
-        assert len(TASK_AGENT_TOOLS) == 13
 
     def test_coordinator_tools_count(self):
         from turnstone.core.tools import COORDINATOR_TOOLS

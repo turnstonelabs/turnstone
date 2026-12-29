@@ -20,16 +20,9 @@ This module owns the provider-neutral lowering passes:
   ``deepseek_v4``, which ``json.loads`` the arguments at request-render time)
   can't reject the whole request.  Mutates the transient wire copy only — the
   canonical trajectory keeps the raw output.  See
-  :func:`sanitize_tool_call_arguments`.  The id sibling,
-  :func:`restore_provider_tool_ids`, maps session-minted sub-agent tool ids
-  (``{parent}::r{run}s{step}::{provider_id}``) back to the provider's OWN ids
-  on the wire copy, so the provider-native block lane — whose ``tool_use``
-  blocks carry the provider id verbatim, under a reasoning signature that must
-  never be touched — stays id-consistent with the top-level mirror and the
-  tool results.  It runs at the AGENT wire seam (``ChatSession._run_agent``'s
-  ``_api_call``) only — main-loop ids are provider-issued, uuid-filled or, where
-  a server repeats them, renumbered for good
-  (:func:`~turnstone.core.model_turn.renumber_repeated_calls`), and always
+  :func:`sanitize_tool_call_arguments`.  Tool ids need no such pass: they are
+  provider-issued, uuid-filled or, where a server repeats them, renumbered for
+  good (:func:`~turnstone.core.model_turn.renumber_repeated_calls`), and always
   consistent with their native lane.
 * **repair** (validity) — synthesizing cancellation results for orphaned client
   tool calls.  See :func:`repair_wire_messages`.
@@ -322,67 +315,6 @@ def sanitize_tool_call_arguments(messages: list[dict[str, Any]]) -> list[dict[st
             if out is None:
                 out = list(messages)
             out[idx] = {**msg, "tool_calls": repaired}
-    return messages if out is None else out
-
-
-def restore_provider_tool_ids(
-    messages: list[dict[str, Any]], id_map: dict[str, str]
-) -> list[dict[str, Any]]:
-    """Return *messages* with session-minted sub-agent tool ids mapped back to
-    the provider's own ids — the id half of the legalize pass, applied at the
-    AGENT wire seam.
-
-    *id_map* is the per-``_run_agent`` ``{minted_id: provider_original_id}``
-    record built at the mint site.  Rewriting assistant ``tool_calls[*].id``
-    and tool ``tool_call_id`` back to the provider originals makes every wire
-    representation agree: the provider-native ``tool_use`` block (which holds
-    the provider id verbatim and must never be rewritten — its bytes sit under
-    the turn's reasoning signature), the top-level ``tool_calls`` mirror, and
-    the ``tool_result``.  A translator that replays the native lane and one
-    that rebuilds from ``tool_calls`` therefore emit the same ids, so the
-    pairing holds on both paths.  The minted id stays the internal key
-    (registry / DOM / recall / cancel ledger) untouched — only the transient
-    wire copy is mapped.
-
-    Replaying the provider's own ids to the producing provider is the proven
-    prior behaviour, including the duplicate-ish ids a local server that
-    reissues per-response ids ("call_0") produces — an agent run is pinned to
-    one provider, so the ids always return to the backend that issued them.
-    Ids not in the map (uuid back-fills, an unparented run that never minted)
-    pass through untouched; recovery is by MAP ONLY, never by string-splitting
-    the mint suffix (provider ids can contain surprising characters,
-    including the mint's own delimiter).
-
-    Copy-on-write + identity-preserving, exactly like
-    :func:`sanitize_tool_call_arguments`: an empty map or a conversation with
-    no minted id returns the same object.
-    """
-    if not id_map:
-        return messages
-    out: list[dict[str, Any]] | None = None  # copy-on-write: None until first fix
-    for idx, msg in enumerate(messages):
-        role = msg.get("role")
-        if role == "assistant" and msg.get("tool_calls"):
-            repaired: list[dict[str, Any]] | None = None
-            for ci, tc in enumerate(msg["tool_calls"]):
-                tc_id = tc.get("id")
-                original = id_map.get(tc_id) if isinstance(tc_id, str) else None
-                if original is None or original == tc_id:
-                    continue
-                if repaired is None:
-                    repaired = list(msg["tool_calls"])
-                repaired[ci] = {**tc, "id": original}
-            if repaired is not None:
-                if out is None:
-                    out = list(messages)
-                out[idx] = {**msg, "tool_calls": repaired}
-        elif role == "tool":
-            tc_id = msg.get("tool_call_id")
-            original = id_map.get(tc_id) if isinstance(tc_id, str) else None
-            if original is not None and original != tc_id:
-                if out is None:
-                    out = list(messages)
-                out[idx] = {**msg, "tool_call_id": original}
     return messages if out is None else out
 
 

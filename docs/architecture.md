@@ -910,7 +910,6 @@ Example (`read_file.json`):
     },
     "required": ["path"]
   },
-  "task_agent": true,
   "primary_key": "path"
 }
 ```
@@ -921,7 +920,6 @@ from each schema and builds:
 - `TOOLS` -- list of `{"type": "function", "function": {...}}` dicts for the API
 - `INTERACTIVE_TOOLS` / `COORDINATOR_TOOLS` -- kind-filtered schemas with
   applicable variants already overlaid
-- `TASK_AGENT_TOOLS` -- subset with `task_agent: true`
 - `PRIMARY_KEY_MAP` -- `{name: primary_key}` for JSON fallback recovery
 - `merge_mcp_tools(builtin, mcp_tools)` -- merges built-in + MCP tools at session init
 
@@ -936,11 +934,11 @@ immutable bases:
 - `COORDINATOR_TOOLS` focuses on spawning, inspecting, messaging, waiting for,
   cancelling, and closing workstreams, plus cluster visibility and the shared
   memory/skills surfaces.
-- `TASK_AGENT_TOOLS` is the metadata-selected subset that the output-guard eval
-  gives its agent. Sub-agents have their persona's tools.
+
+A sub-agent starts from `INTERACTIVE_TOOLS` too, and has those of its persona.
 
 Kind variants narrow descriptions and enums before a session sees them. MCP
-tools are then appended to the applicable session/task-agent base, and dynamic
+tools are then appended to the session's base, and dynamic
 tool search may expose only the relevant subset to the model. Approval is
 decided from the prepared action, not merely its verb: for example, `skills`
 has read, activation, and write actions with different policy gates. A
@@ -999,36 +997,9 @@ Each level starts, stops and closes only its own sub-agents, and they do the
 same. A conversation gets its runner from the host's `InteractiveAdapter`, and a
 sub-agent from the one that starts it. There are two levels: a session on the
 last one has no runner, and so isn't offered `task_agent`. The general eval hands
-in a stub that starts none.
-
-### The Output-Guard Eval's Agent Loop
-
-`turnstone-eval --output-guard subagent` measures `_run_agent()`, which runs a
-multi-turn loop with a subset of tools and its own system prompt inside one
-session, then returns the final content.
-
-- **Tools**: `self._task_tools` (`TASK_AGENT_TOOLS` + MCP tools)
-- **Turn limit**: controlled by `agent_max_turns` (default: `-1`, unlimited).
-  When a limit is set and reached, the agent is forced to synthesize a final
-  response without tools. When unlimited, the loop only exits when the model
-  stops calling tools or hits `finish_reason: "length"`.
-- **Retry**: each API call in the agent loop uses the same retry+backoff logic
-  as the main loop's per-lane ladder (`_model_turn_with_retry`).
-- **Context compaction**: the task lane resolves its own context window and
-  applies the same soft warning, hard ceiling, recursive summarizer, and
-  compact-and-retry overflow backstop as the foreground. The immutable
-  system/skill/delegation prefix is reattached verbatim; only the autonomous
-  suffix is summarized. The replaceable model context is separate from a
-  purpose-built execution journal: it keeps the exact unresolved call batch,
-  aggregate effect dispositions across a bounded tool-name set, and the latest
-  100 clipped recall steps with bounded, digest-disambiguated identifiers.
-  Resolved raw provider blocks and large tool payloads can therefore be released
-  after compaction without erasing cancellation evidence. Successful replacement
-  clears that task's file-read set and adds a resume nudge requiring exact files
-  to be read again.
-- **Finish reason handling**: `finish_reason: "length"` stops the agent early
-  and returns whatever content was generated. `finish_reason: "content_filter"`
-  returns a placeholder.
+in a stub that starts none. `turnstone-eval --output-guard subagent` makes its
+session a sub-agent's with `become_sub_agent`, without a runner, and sends it the
+task itself.
 
 ### MCP Tool Integration
 
@@ -1071,7 +1042,7 @@ adds, removes, or reconnects servers as needed.
 
 When tools change, `_rebuild_tools()` creates new `_tools`/`_tool_map` objects
 (copy-on-write for thread safety) and notifies listener callbacks. Each `ChatSession`
-rebuilds its `_tools` and `_task_tools` lists and reconstructs `ToolSearchManager`
+rebuilds its `_tools` list and reconstructs `ToolSearchManager`
 (preserving expanded tools).
 
 **Tool naming:** `mcp__{server}__{tool}` — double underscore delimiter, validated
@@ -1733,7 +1704,7 @@ those settings names, unless it is the last enabled model.
 ### Tool Output Truncation
 
 `turnstone.core.truncation` provides the policy-free truncation primitive used
-across tool results, judge projections, compaction blocks, task-agent/recall
+across tool results, judge projections, compaction blocks, recall
 clips, skill guidance, web extraction/search snippets, reasoning display, and
 watch output. It returns both the bounded text and explicit source-coverage
 metadata (`original_chars`, `retained_chars`, `omitted_chars`); callers never
@@ -1761,8 +1732,7 @@ an estimate of that cap up front, so the ladder degrades to a tier the fold
 admits whole instead of the fold head/tail-clipping what the formatter kept on
 purpose. The estimate is made before siblings in the batch and a mid-turn
 compaction can move the cap, so it sizes what an executor produces and never
-replaces the fold's own decision; inside a task agent it is the agent's own
-clip, and an estimate too small to carry a counted marker predicts compaction,
+replaces the fold's own decision, and an estimate too small to carry a counted marker predicts compaction,
 so a ladder keeps its own budget there. A `bash_output` read is bounded the
 same way: it returns whole lines up to the estimate and leaves the rest unread
 for the next call, so a delta the fold has to cut, consuming its elided middle,
@@ -1772,7 +1742,7 @@ times what it can return, so each call is bounded and still advances the
 cursor. A `bash_output` result the fold must admit at an exhausted allowance
 takes the guaranteed floor rather than the drop notice, because its delta was
 consumed in producing it and could never be re-read. When a `bash_output`
-delta is cut nonetheless, by the fold or by a task agent's clip, its marker
+delta is cut nonetheless, its marker
 also says that the consumed output cannot be re-read, unless the cap is too
 tight to carry both the notice and some source text. The allowance is measured
 after the existing prompt, response reserve, and safety margin; parallel
@@ -1807,7 +1777,7 @@ is a different evidence transformation, not replay of the TOOL row.
 
 Streaming producers do not allocate their complete output before applying this
 policy. Foreground `bash` and `diff_file` retain half the session cap at each
-edge, and never less than a task agent's guard window, in a bounded
+edge, in a bounded
 prefix/suffix buffer, so the fold still cuts once at every size: below the
 retention the executor hands over the complete output, and above it the retained
 edges together with the true character count, from which the fold renders once,
@@ -1853,18 +1823,7 @@ remains the backstop for a batch that grew past its allowance. The drain keeps
 only its renderings across the guard, so an executor's complete result is
 released once rendered rather than held across the guard's judge round trips.
 
-A sub-agent's results pass here like any conversation's. The agent loop of the
-output-guard eval, on which no sub-agent runs, cuts them its own way: the guard
-scans a bounded window of a result that reaches past that loop's clip, so a
-credential straddling the clip boundary is seen whole and redacted while a tool
-server never controls how much text the guard scans; a capture's window is
-rendered from its source in the head mode the clip uses, so the text the agent
-receives is a prefix of the text the guard scanned. The window is itself clipped
-with the result's true size before the guard runs, so a redaction that shrinks
-it below the clip still leaves the result marked as cut, and the recall
-projection of the step carries that same size. Because the guard reads past the
-clip, a finding on a result the clip then cuts may concern text the agent never
-receives, and the agent's advisory says so.
+A sub-agent's results pass here like any conversation's.
 
 Provider tool names are normalized before any of these policies are looked up.
 
@@ -1876,7 +1835,7 @@ is not forced into one shape where doing so would discard semantics:
 | Surface | Policy | Why |
 |---|---|---|
 | tool results, including `bash`, `bash_output`, and `diff_file` | shared exact-cap head + tail; 20% of the batch's remaining input allowance in automatic mode | preserves setup and terminal disposition without letting one result crowd out its siblings or the model's turn; a result also rides the event stream as one bounded server-sent event |
-| eval-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; the eval agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
+| recall clips, skill guidance, watch/reasoning display | shared exact-cap head | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
 | judge conversation | shared exact-cap head + tail: the user's messages share their room, one tool result or notice has a fixed share of the judge's budget, a call of the assistant's is cut only without room | the judge rules on what the user said, so a cut there holds its approval, while a large result must not push out the turn |
 | compaction blocks | shared exact-cap 2/3 head + 1/3 tail; an earlier compaction's summary is read whole, with what was added to it, up to half of what one request of the summarizer holds | preserves more opening context while retaining the conclusion; an earlier summary is all there is left of what came before it |
@@ -2255,7 +2214,7 @@ runs, grace-gated).
 Every model call streams (#831). Product callers opt into one completion recovery policy through
 `model_turn(product_recovery=True)`; `ModelLane` retains provider configuration and request posture.
 
-- **Shared response recovery** — conversations, task agents, summaries, utilities, both judges,
+- **Shared response recovery** — conversations, summaries, utilities, both judges,
   and perception share at most two reissues per logical model call. Ordinary empty stops,
   including reasoning-only output, share this allowance with transient stream deaths and, for
   every product caller except the conversation loop, with transient HTTP-200 JSON error bodies
@@ -2320,8 +2279,7 @@ A sub-agent whose last reply ended in one of these two ways hasn't finished: the
 
 `CompactionEngine.summarize_once()` also checks the summary call's
 `finish_reason`; on `"length"` it emits a `summary_truncated` warning through
-the owner's compaction-progress callback for both foreground and task-agent
-compaction.
+the owner's compaction-progress callback.
 
 ### State Emission on Errors
 
@@ -2785,14 +2743,11 @@ summarizing the selected trajectory into a structured summary. Manual
 the send generation that triggered it. Both use the same cancellation,
 publication, and FIFO durability fences as a model turn.
 
-Foreground and task-agent compaction share the lifecycle-agnostic policy,
-provider-calibrated estimator, input packing, retry, and recursive summarizer in
-`turnstone/core/compaction.py`; their lifecycle owners remain separate.
-Foreground owns a durable conversation swap and checkpoint. So does a sub-agent
-in its own conversation, and each compaction of its run quotes its task, as what
-another agent wrote, and what a person has said to it. The agent of the
-output-guard eval owns only its private replaceable model context beside the
-bounded execution journal described above.
+The policy, the provider-calibrated token arithmetic, input packing, retry, and
+the recursive summarizer are in `turnstone/core/compaction.py`; the lifecycle,
+with its durable conversation swap and checkpoint, is the session's. A sub-agent
+compacts its own conversation, and each compaction of its run quotes its task, as
+what another agent wrote, and what a person has said to it.
 
 Each compaction pins one `ModelLane` for the complete operation. Blocks are
 packed to an estimated window budget; a real provider overflow recursively

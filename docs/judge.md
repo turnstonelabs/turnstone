@@ -80,8 +80,8 @@ the workstream runs on a different alias.
 
 The Smart Approvals enabled flag, threshold, and bounded verdict wait are
 captured as one immutable snapshot when each gate batch starts. A settings
-reload takes effect on the next batch, while concurrent main-loop and
-task-agent gates cannot mix fields from different reload generations. Stop
+reload takes effect on the next batch, and a gate cannot mix fields from
+different reload generations. Stop
 wakes a batch still waiting for verdicts and is linearized against the final
 auto-approval commit: if Stop wins, no `smart_approval` decision or audit row
 is recorded for tools that did not cross the gate.
@@ -762,9 +762,8 @@ written stay on the chip and in the audit rows. The advisory carries:
 - the lines the judge cited, as numbers only. The judge reads the output with
   each line numbered and may cite `[first, last]` ranges. A range reaches the
   model only if every line it names reads the same, at the same number, in the
-  text the model receives: the judge reads the redacted text, but the main loop
-  can re-cut a result and a task agent's guard reads past the cut the agent
-  receives, so a range after such a change is dropped rather than renumbered.
+  text the model receives: the judge reads the redacted text, but the loop
+  can re-cut a result, so a range after such a change is dropped rather than renumbered.
   Ranges merge where they overlap, at most four per finding, and the sentence
   says the numbers count from the first line of the result, because tool
   output such as `read_file` prints line numbers of its own. It points without

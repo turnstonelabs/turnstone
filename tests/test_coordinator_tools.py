@@ -195,8 +195,6 @@ def test_coordinator_session_uses_coordinator_tools(coord_session):
         # what the carry truncated, so a coordinator has to be sent it.
         "recall",
     }
-    # Sub-agent tool set is zeroed on coordinator sessions.
-    assert sess._task_tools == []
 
 
 # ---------------------------------------------------------------------------

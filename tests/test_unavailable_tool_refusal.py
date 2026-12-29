@@ -8,17 +8,14 @@ the tools the request offers, leaving deferred tools to tool search.
 
 from __future__ import annotations
 
-import dataclasses
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import make_result, make_session, prepare_call, tool_offer
-from turnstone.core.model_turn import ToolOffer
+from tests._session_helpers import make_session, prepare_call, tool_offer
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.providers._protocol import ModelCapabilities
-from turnstone.core.trajectory import Role, Turn
 
 GONE = "mcp__gone__lookup"
 
@@ -141,40 +138,6 @@ def test_deferred_tools_are_left_to_tool_search(tmp_db, native: bool) -> None:
     # Client-side search is itself an offered tool; native search is the provider's.
     assert ("tool_search" in listed) is not native
     assert "More tools may be found with tool search." in error
-
-
-def test_a_task_agent_is_shown_its_own_tools(tmp_db) -> None:
-    session = make_session()
-    contexts: list[list[Turn]] = []
-    responses = [
-        make_result("", tool_calls=[_call()], finish_reason="tool_calls"),
-        make_result("done"),
-    ]
-
-    def plant(_lane: Any, turns: list[Turn], **kwargs: Any) -> Any:
-        contexts.append(list(turns))
-        # As the plant call does: the tools it was handed are the offer its reply is held to.
-        return dataclasses.replace(responses.pop(0), offer=ToolOffer.of(kwargs["tools"]))
-
-    with (
-        patch.object(session, "_context_window_for_lane", return_value=1_000_000),
-        patch("turnstone.core.session.model_turn", side_effect=plant),
-    ):
-        session._run_agent(
-            [Turn.system("task identity"), Turn.user("look it up")],
-            label="task",
-            tools=[_tool("read_file"), _tool(GONE)],
-            parent_call_id="task-parent",
-            principal_id="user-a",
-        )
-
-    assert responses == []
-    [result] = [turn for turn in contexts[1] if turn.role == Role.TOOL]
-    assert f"Tool '{GONE}' is not available now." in result.text
-    # The agent was offered that exact name, so it is no misspelling.
-    assert "misspelled" not in result.text
-    # The agent's list, not the session's: the session offers bash, the agent does not.
-    assert "Other tools offered now: read_file." in result.text
 
 
 def test_an_agents_offer_does_not_outlive_its_call(tmp_db) -> None:

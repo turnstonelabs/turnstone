@@ -60,7 +60,6 @@ from turnstone.core.deadline import DeadlineCancelledError
 from turnstone.core.history_decoration import attach_vllm_chat_reasoning_field
 from turnstone.core.log import get_logger
 from turnstone.core.lowering import (
-    restore_provider_tool_ids,
     sanitize_tool_call_arguments,
 )
 
@@ -533,8 +532,8 @@ class ModelLane:
     Binds the per-run-stable half of a call (provider, client, model,
     capabilities, extra_params) and carries *registry* so ``model_turn``
     can re-resolve the live per-call operator flags.  Frozen: a lane is a
-    binding, not a mutable session.  Build one per loop (a ``_run_agent``
-    invocation, a judge construction, a utility call site) — a model
+    binding, not a mutable session.  Build one per loop (a judge
+    construction, a utility call site) — a model
     switch or a registry rebind is just a different ``ModelLane``.
 
     *alias* is the registry alias used for config resolution, ``""`` when
@@ -845,11 +844,10 @@ def resolve_lane(
 ) -> ModelLane:
     """Build a :class:`ModelLane`, resolving what the caller didn't supply.
 
-    *capabilities* / *extra_params* accept pre-resolved values so callers
-    that already ran the resolution (the session's cached primary caps, an
-    agent run's per-alias resolution) don't pay for or drift from a second
-    pass.  ``...`` (the sentinel default) means "resolve for me" —
-    ``None`` is a valid resolved value for *extra_params*.
+    *capabilities* / *extra_params* accept pre-resolved values so callers that already ran the
+    resolution (the session's cached primary caps) don't pay for or drift from a second pass.
+    ``...`` (the sentinel default) means "resolve for me" — ``None`` is a valid resolved value for
+    *extra_params*.
 
     The lane sampling knobs resolve through the shared operator rungs
     (:func:`resolve_temperature_setting` / :func:`resolve_effort_setting`
@@ -972,8 +970,7 @@ def backfill_blank_native_tool_ids(
 
     Pairing is positional: the native client tool blocks and the
     ``tool_calls`` mirror are built from the same response in the same
-    iteration on every lane (the #825 pairing invariant, the same 1:1
-    ordering the durable-subturn re-mint design relies on).  Only a BLANK
+    iteration on every lane (the #825 pairing invariant).  Only a BLANK
     id is ever written — a non-blank provider id may sit under a reasoning
     signature and is never rewritten, which inherently protects the
     signed-lane providers (Anthropic never emits blank ids; the observed
@@ -1125,8 +1122,8 @@ def finalize_provider_blocks(
     design, and real-world blank-id servers are Chat-Completions locals
     whose reasoning IS that loose text.
 
-    The ONE builder every harness shares: the main-loop stream accumulator,
-    the sub-agent loop, and (via :func:`model_turn`) the judges finalize
+    The ONE builder every harness shares: the main-loop stream accumulator
+    and (via :func:`model_turn`) the judges finalize
     their captured blocks here, so native-lane assembly cannot drift.
     Returns a possibly-empty list; callers attach it only when non-empty.
     """
@@ -1195,10 +1192,10 @@ class ToolOffer:
 class ModelTurnResult:
     """One plant call's outcome.
 
-    *turn* is the canonical product — an assistant Turn with minted tool
+    *turn* is the canonical product — an assistant Turn with its tool
     ids and the finalized native lane, ready to append to the caller's
     trajectory.  *tool_calls* is the raw wire-shaped mirror (the same
-    post-mint dict objects) kept for execution dispatch, which consumes
+    dict objects) kept for execution dispatch, which consumes
     ``function.name`` / ``function.arguments`` dicts everywhere today.
     *finish_reason* / *usage* are transport facts, not trajectory content
     — which is why they ride the result, not the Turn.
@@ -1448,8 +1445,6 @@ def _ingest_completion(
     result: CompletionResult,
     lane: ModelLane,
     *,
-    mint: Callable[[str], str] | None,
-    wire_id_map: dict[str, str] | None,
     acting_principal_id: str,
     cfg: Any | None,
     wire_msgs: list[dict[str, Any]],
@@ -1465,27 +1460,13 @@ def _ingest_completion(
     had_blank_ids = any(not tc.get("id") for tc in raw_calls)
     ensure_tool_call_ids(raw_calls)
     if had_blank_ids and backfill_blank_native_tool_ids(result.provider_blocks, raw_calls):
-        # The native client blocks now carry the manufactured ids — the
-        # mirror, the native lane, and (via the map-restored wire) the tool
-        # results agree again, so the lane can be kept: thought_signature
-        # survives on Google's blank-id compat responses instead of the
-        # turn degrading to loose reasoning text.
+        # The native client blocks now carry the manufactured ids — the mirror, the native lane,
+        # and the tool results agree again, so the lane can be kept: thought_signature survives on
+        # Google's blank-id compat responses instead of the turn degrading to loose reasoning text.
         had_blank_ids = False
     if raw_calls and taken_call_ids is not None:
         paired = renumber_repeated_calls(raw_calls, result.provider_blocks, taken_call_ids())
         had_blank_ids = had_blank_ids or not paired
-    if mint is not None:
-        if wire_id_map is None:
-            raise ModelLaneInvariantError("tool-call id minting requires an id recovery map")
-        for tc in raw_calls:
-            original_id = tc["id"]
-            minted = mint(original_id)
-            if minted != original_id:
-                tc["id"] = minted
-                # Recovery is by MAP ONLY — never string-split the mint
-                # (parent and original are provider-controlled strings
-                # that may themselves contain the delimiter).
-                wire_id_map[minted] = original_id
 
     tool_calls = tuple(
         ToolCall(
@@ -1564,8 +1545,6 @@ def model_turn(
     max_tokens: int = 4096,
     temperature: float | None = None,
     reasoning_effort: str | None = None,
-    mint: Callable[[str], str] | None = None,
-    wire_id_map: dict[str, str] | None = None,
     taken_call_ids: Callable[[], set[str]] | None = None,
     resolve_attachments: Callable[[list[str]], dict[str, Any]] | None = None,
     cancel_ref: list[Any] | None = None,
@@ -1586,10 +1565,7 @@ def model_turn(
     Lowering runs the standard seam passes on every call —
     ``dicts_from_turns`` → ``sanitize_tool_call_arguments`` (a local model
     can emit unterminated/non-object ``arguments`` that a strict renderer
-    400s on every replay) → ``restore_provider_tool_ids`` (map minted
-    ``::`` sub-tool ids back to provider originals so the native
-    ``tool_use`` block, the ``tool_calls`` mirror, and the ``tool_result``
-    agree on the wire) → the Phase 5 vLLM reasoning attach.  Re-lowering
+    400s on every replay) → the Phase 5 vLLM reasoning attach.  Re-lowering
     per call is deliberate: the passes are deterministic and copy-on-write,
     so a caller's retry loop just calls again.
 
@@ -1618,15 +1594,8 @@ def model_turn(
     materialized and caller-prepared wire immediately before capacity admission;
     a failure propagates without touching backend health or transport state.
 
-    *mint* rewrites each returned tool call's id (provider-original →
-    caller-scoped) before the Turn is built; the native blocks keep the
-    provider ids verbatim (they are never rewritten — they may sit under a
-    reasoning signature).  Every ``minted → original`` pair is recorded
-    into *wire_id_map*, which is therefore REQUIRED with *mint* (caller-
-    owned, threaded back in on the next call so the restore pass can undo
-    the mint on the wire — minted ids without the map are unrestorable and
-    would orphan every tool result).  Blank provider ids are
-    uuid-back-filled first, then :func:`backfill_blank_native_tool_ids`
+    Blank provider ids of the returned calls are uuid-back-filled, then
+    :func:`backfill_blank_native_tool_ids`
     repairs the native lane's blank ids pairwise; only when that repair
     can't pair does the finalize gate drop the lane to its
     ``reasoning_text`` synth (see :func:`finalize_provider_blocks`).
@@ -1747,11 +1716,6 @@ def model_turn(
     effective owner credential principal; truly ownerless direct calls pass
     the empty string.
     """
-    if mint is not None and wire_id_map is None:
-        raise ValueError(
-            "model_turn: mint requires wire_id_map — minted ids are "
-            "unrestorable on the wire without the recovery map"
-        )
     _raise_if_aborted(cancel_ref, lane)
     # A lane no call may reach refuses here, before the admission hook,
     # attachment materialization, the capacity lease or a credential mint.
@@ -1760,10 +1724,7 @@ def model_turn(
     # registry hot-reload cannot hand the replay gate and the attach gate
     # different config generations within a single request.
     cfg = _get_config_or_none(lane.registry, lane.alias)
-    wire = restore_provider_tool_ids(
-        sanitize_tool_call_arguments(dicts_from_turns(list(turns))),
-        wire_id_map if wire_id_map is not None else {},
-    )
+    wire = sanitize_tool_call_arguments(dicts_from_turns(list(turns)))
     if admit_request is not None:
         try:
             admit_request(lane)
@@ -1936,8 +1897,6 @@ def model_turn(
                 completed = _ingest_completion(
                     result,
                     lane,
-                    mint=mint,
-                    wire_id_map=wire_id_map,
                     acting_principal_id=acting_principal_id,
                     cfg=cfg,
                     wire_msgs=dispatched_wire,

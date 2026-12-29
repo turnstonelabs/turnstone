@@ -890,16 +890,9 @@ def test_compact_presentation_live_replay_and_lifecycle_wiring() -> None:
     assert nested.index("setConvBatchExpanded(") < nested.index("lastRow.after(actions)")
     assert "this._markAgentStepExceptional(row" in nested
 
-    replay_agent = _extract_braced(body, "  _replayAgentCard(row, steps) {")
-    assert "const stepRow = buildToolDiv(" in replay_agent
-    assert "this._markAgentStepExceptional(stepRow" in replay_agent
-    assert "effectStatus: step.effect_status" in replay_agent
-    assert "exceptional: !!step.contains_exceptional" in replay_agent
-
     marker = _extract_braced(body, "  _markAgentStepExceptional(row, details) {")
     assert "!details.isError" in marker
     assert "!details.denied" in marker
-    assert "!details.exceptional" in marker
     assert 'effectStatus === "committed"' in marker
     assert 'card.dataset.agentStepExceptional = "true";' in marker
     assert "issue.hidden = false;" in marker

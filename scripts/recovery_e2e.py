@@ -4512,8 +4512,8 @@ def run_coord_heal_midturn(chrome: str) -> str:
     replayed after the render, so nothing paints into a transcript the render is about to wipe.
     G3's double-failure prologue leaves the latch stuck.  A server-origin idle edge starts the
     seedless backstop refetch and ``delay_history`` holds its /history.  While it is in flight the
-    recovery server publishes a real ``tool_pending`` envelope through
-    ``SessionUIBase.on_agent_step``; it is not persisted, so the /history response cannot carry
+    recovery server publishes a ``tool_pending`` envelope as
+    ``SessionUIBase`` serializes one; it is not persisted, so the /history response cannot carry
     it and only the stream can paint its shell.  This avoids using ``/send`` as a trigger; a send
     would project a live ``user_turn`` and start model activity inside the measured window.
 

@@ -111,18 +111,16 @@ def test_bounded_buffer_snapshots_never_lose_or_reorder_chunks() -> None:
     assert final.prefix == expected
 
 
-def test_executor_capture_retention_is_half_the_session_cap_or_the_agent_window() -> None:
+def test_executor_capture_retention_is_half_the_session_cap() -> None:
     """Each edge retains half the session cap, rounded up, so the two edges
     always cover the cap and a capture never holds more than a fold on that
-    session could show; and never less than a task agent's guard window."""
-    from turnstone.core.session import _AGENT_GUARD_WINDOW_CHARS
-
+    session could show."""
     session = make_session()
     session.tool_truncation = 100_001
     assert session._executor_capture_chars() == 50_001
 
     manual = make_session(tool_truncation=1000)
-    assert manual._executor_capture_chars() == _AGENT_GUARD_WINDOW_CHARS
+    assert manual._executor_capture_chars() == 500
 
 
 def test_foreground_stderr_long_line_gets_one_prefix():
