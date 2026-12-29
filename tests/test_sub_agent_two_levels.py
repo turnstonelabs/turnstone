@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from tests._sub_agent_node import by_prompt, call, hand_on, lines, nodes, wait_for
+from turnstone.api.server_schemas import DashboardWorkstream
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -89,6 +90,23 @@ def test_a_question_from_the_lowest_is_answered_in_the_conversation(node: Node) 
     assert "one" in results[0]
     assert "Denied by user" in results[1]
     node.quiet(chat)
+
+
+def test_the_published_shape_of_a_question_says_who_asks(node: Node) -> None:
+    """For a program that answers what waits: a sub-agent can ask for a tool that the conversation
+    was kept from."""
+    _two_levels(node, call("bash", command="echo one"))
+    chat = node.chat()
+    node.send(chat)
+    node.cards(chat)
+    c, _g = _levels(node, chat)
+
+    [row] = node.dashboard()
+    [question] = DashboardWorkstream.model_validate(row).pending_approval_details
+
+    assert (question.agent_ws_id, question.parent_call_id) == (c.id, "call_0")
+    [item] = question.items
+    assert (item.parent_call_id, item.step_call_id) == ("call_0", f"{c.id[:8]}:1::call_0")
 
 
 def test_always_covers_what_the_levels_below_ask_later(node: Node) -> None:

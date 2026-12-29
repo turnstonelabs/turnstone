@@ -3142,13 +3142,15 @@ def _tool_turn_meta(
     acting_principal: str = "",
     turn_time: TurnTime | None = None,
     early_finish: EarlyFinish | None = None,
+    agent_ws_id: str = "",
 ) -> str | None:
     """Serialize a tool turn's typed side-channels to the ``conversations.meta``
     JSON envelope: the effect disposition, the preview-pane descriptor, the
-    principal the turn executed under, the time its result arrived with how
-    long the call ran, and/or the Stop that broke the call off.  Role-exclusive
-    with ``source_meta`` (which rides SYSTEM turns); the decode + role routing
-    lives in ``reconstruct_turns``.  No channels → no meta.
+    sub-agent the call ran, the principal the turn executed under, the time its
+    result arrived with how long the call ran, and/or the Stop that broke the
+    call off.  Role-exclusive with ``source_meta`` (which rides SYSTEM turns);
+    the decode + role routing lives in ``reconstruct_turns``.  No channels → no
+    meta.
 
     ``acting_principal`` is the generation's bound acting principal — the same
     identity the accepted ASSISTANT row records as its provenance
@@ -3166,6 +3168,8 @@ def _tool_turn_meta(
         envelope["effect_status"] = status.value
     if preview:
         envelope["preview"] = preview
+    if agent_ws_id:
+        envelope["agent_ws_id"] = agent_ws_id
     if acting_principal:
         envelope["acting_principal"] = acting_principal
     if turn_time is not None:
@@ -11866,6 +11870,7 @@ class ChatSession:
         effect_status: str | None,
         projection_safe: bool,
         attachments: list[dict[str, Any]] | None = None,
+        agent_ws_id: str = "",
     ) -> int | None:
         """Publish one accepted TOOL row or request exceptional repair.
 
@@ -11893,6 +11898,7 @@ class ChatSession:
                             preview=preview,
                             effect_status=effect_status,
                             **({"attachments": attachments} if attachments else {}),
+                            **({"agent_ws_id": agent_ws_id} if agent_ws_id else {}),
                         )
                     )
                     if event_id is not None:
@@ -14557,6 +14563,7 @@ class ChatSession:
                             tool_preview[0] if tool_preview else None,
                             acting_principal=self._generation_principals.get(my_generation, ""),
                             turn_time=tool_time,
+                            agent_ws_id=tool_turn.agent_ws_id,
                         )
                         attachment_writes = _attachment_writes(tool_atts)
 
@@ -15122,6 +15129,7 @@ class ChatSession:
                     acting_principal=acting_principal,
                     turn_time=turn_time,
                     early_finish=cancelled_turn.early_finish,
+                    agent_ws_id=cancelled_turn.agent_ws_id,
                 )
                 attachment_writes = _attachment_writes(
                     () if preview_entry is None else (preview_entry[1],)
@@ -15360,6 +15368,7 @@ class ChatSession:
                 effect_status=effect_status,
                 projection_safe=projection_safe,
                 attachments=message.get("_attachments_meta"),
+                agent_ws_id=turn.agent_ws_id,
             )
             message["_event_id"] = event_id_ref[0]
             turn.meta.event_id = event_id_ref[0]

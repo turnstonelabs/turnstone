@@ -887,7 +887,7 @@ def test_compact_presentation_live_replay_and_lifecycle_wiring() -> None:
         body,
         "  _routeAgentItems(items, mode, judgePending, cycleId) {",
     )
-    assert nested.index("setConvBatchExpanded(") < nested.index("row.appendChild(actions)")
+    assert nested.index("setConvBatchExpanded(") < nested.index("lastRow.after(actions)")
     assert "this._markAgentStepExceptional(row" in nested
 
     replay_agent = _extract_braced(body, "  _replayAgentCard(row, steps) {")
@@ -909,7 +909,7 @@ def test_compact_presentation_live_replay_and_lifecycle_wiring() -> None:
 
     resolution = _extract_braced(
         body,
-        "  resolveApproval(approved, always, feedback, skipPost, cycleId) {",
+        "  _paintAnswer(approved, always, feedback, id) {",
     )
     marker_call = resolution.index("this._markAgentStepExceptional(")
     assert marker_call < resolution.index("buildConvStatus(")
@@ -997,9 +997,11 @@ def test_task_agent_context_badge_is_keyed_idempotent_and_terminal_safe() -> Non
         )
     ]
     assert "this._agentContexts.delete(callId);" in result
-    assert "this._resetAgentContextBadge(agentCard);" in result
-    assert 'agentCard.wrap.dataset.contextOnly === "true"' in result
-    assert "agentCard.wrap.hidden = true;" in result
+    assert "this._settleAgentCard(this._agentCards.get(callId), callId, isError);" in result
+    settle = _extract_braced(body, "  _settleAgentCard(card, callId, isError) {")
+    assert "this._resetAgentContextBadge(card);" in settle
+    assert 'card.wrap.dataset.contextOnly === "true"' in settle
+    assert "card.wrap.hidden = true;" in settle
 
     route = body[
         body.index("_routeAgentItems(items") : body.index(

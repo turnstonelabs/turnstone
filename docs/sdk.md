@@ -151,10 +151,13 @@ SSE events are deserialized into typed dataclasses. Use `event.type` to discrimi
 | `user_turn` | `UserTurnEvent` | `ws_id`, `content`, `attachments`, `sender`, `source`, `client_send_ids`, `_event_id` |
 | `content` | `ContentEvent` | `text` |
 | `reasoning` | `ReasoningEvent` | `text` |
+| `tool_pending` | `ToolPendingEvent` | `items`, `agent_ws_id` |
 | `tool_info` | `ToolInfoEvent` | `items`, `agent_ws_id` |
-| `approve_request` | `ApproveRequestEvent` | `cycle_id`, `items`, `agent_ws_id` |
+| `approve_request` | `ApproveRequestEvent` | `cycle_id`, `items`, `agent_ws_id`, `asked_by` |
 | `tool_result` | `ToolResultEvent` | `call_id`, `name`, `output`, `is_error`, `preview`, `accepted`, `effect_status`, `agent_ws_id`, `_event_id` |
 | `tool_output_chunk` | `ToolOutputChunkEvent` | `call_id`, `chunk`, `agent_ws_id` |
+| `intent_verdict` | `IntentVerdictEvent` | `verdict_id`, `call_id`, `risk_level`, `confidence`, `recommendation`, `reasoning`, `tier`, `agent_ws_id` |
+| `output_warning` | `OutputWarningEvent` | `call_id`, `risk_level`, `flags`, `agent_ws_id` |
 | `status` | `StatusEvent` | `prompt_tokens`, `total_tokens`, `pct`, `effort`, `cache_creation_tokens`, `cache_read_tokens` |
 | `error` | `ErrorEvent` | `message` |
 | `info` | `InfoEvent` | `message` |
@@ -167,9 +170,13 @@ SSE events are deserialized into typed dataclasses. Use `event.type` to discrimi
 | `cancelled` | `CancelledEvent` | — |
 | `history_resync` | `HistoryResyncEvent` | `reason`, optional `ws_id` |
 
-`agent_ws_id` names the sub-agent that an event is about: on the events of one
-that works for this workstream, and on the accepted result of a `task_agent`
-call. It is empty (Python) or absent (TypeScript) on everything else.
+`agent_ws_id` names the sub-agent right below this workstream that an event comes
+from, and on the accepted result of a `task_agent` call the one that ran for it.
+It is empty (Python) or absent (TypeScript) on everything else. A question can
+also come from further down. Each of its `items` then has a `step_call_id`: the
+id, in this stream, of the `task_agent` call that runs the one who asks.
+`asked_by` is the start of that one's task. A sub-agent can ask for a tool that
+this workstream doesn't have.
 
 The Python server `send()` and console `coordinator_send()` methods accept an
 optional `client_send_id`; TypeScript `send()` accepts the equivalent

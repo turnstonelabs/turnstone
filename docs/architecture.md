@@ -2366,7 +2366,8 @@ compaction.
   guarded by `_historyNavigation = true` to prevent re-entrant pushState.
 - **Pane focus**: `mousedown` and `focusin` events on pane containers update
   `focusedPaneId`. Approval shortcuts (y/n/a) work on the buttons of a
-  question; Enter and Escape answer it from an empty input line too.
+  question; Enter and Escape answer it from an empty input line too, unless a
+  sub-agent asks.
   `Ctrl+Alt+Arrow` cycles focus between panes.
 
 ### Eval Resilience

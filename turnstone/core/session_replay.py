@@ -60,7 +60,7 @@ def session_replay_preamble(
         # The visible attached-project display name (""=none) so the composer
         # can paint its project badge on connect, beside the model chip.
         "project_name": project_name,
-        "skip_permissions": getattr(ui, "auto_approve", False),
+        "skip_permissions": ui.standing_grants("").blanket,
     }
 
     last_usage = session._last_usage

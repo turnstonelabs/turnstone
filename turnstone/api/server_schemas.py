@@ -443,6 +443,17 @@ class PendingApprovalItem(BaseModel):
     """
 
     call_id: str = ""
+    parent_call_id: str = Field(
+        default="",
+        description="The ``task_agent`` call of this workstream whose sub-agent asks, if one does.",
+    )
+    step_call_id: str = Field(
+        default="",
+        description=(
+            "For a sub-agent further down: the call, as this workstream names it, that runs the "
+            "one who asks."
+        ),
+    )
     header: str = ""
     preview: str = ""
     func_name: str = ""
@@ -520,6 +531,25 @@ class PendingApprovalDetail(BaseModel):
     judge_pending: bool = Field(
         default=False,
         description="LLM judge tier still running; heuristic verdicts may already be present on items.",
+    )
+    agent_ws_id: str = Field(
+        default="",
+        description=(
+            "The sub-agent right below this workstream that asks, or through which one further "
+            "down does. Empty for the workstream's own question. A sub-agent can ask for a tool "
+            "that the workstream doesn't have."
+        ),
+    )
+    parent_call_id: str = Field(
+        default="",
+        description="The ``task_agent`` call that this sub-agent runs for.",
+    )
+    asked_by: str = Field(
+        default="",
+        description=(
+            "The start of its task, if a sub-agent asks, at whichever level below. "
+            "Empty when the workstream itself does."
+        ),
     )
     items: list[PendingApprovalItem] = Field(default_factory=list)
 

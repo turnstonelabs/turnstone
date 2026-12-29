@@ -4722,16 +4722,15 @@ def _resume_cursor_and_trim(
     can_replay = getattr(ui, "can_replay_from", None)
     if not callable(can_replay):
         return messages, None
-    resulted: set[str] = {
-        str(m.get("tool_call_id"))
-        for m in messages
-        if m.get("role") == "tool" and m.get("tool_call_id")
-    }
     # Locate the trailing assistant tool-call turn (break at the first
     # one from the end — mirrors project_history_messages' #610 gate) and
     # whether it still has an unresolved tool_call (an in-flight orphan).
+    # Only the results after it are its own: some servers repeat their ids.
     orphan_idx: int | None = None
+    resulted: set[str] = set()
     for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "tool":
+            resulted.add(str(messages[i].get("tool_call_id")))
         tcs = messages[i].get("tool_calls")
         if tcs:
             has_orphan = any(

@@ -995,10 +995,11 @@ export function buildConvCmd(item) {
   item = item || {};
   const frag = document.createDocumentFragment();
   // The server sends the header and preview as plain text: a control
-  // character in them is the model's, and shows.
+  // character in them is the model's, and shows.  Only the gear and the tool's
+  // name are left out, which stand above; the line of a stored call has none.
   const headerText = String(item.header || "");
-  const cleaned = headerText.replace(/^[^\s]+\s+\w+:\s*/, "");
-  const cmdText = cleaned || headerText;
+  const cmdText =
+    item.line || headerText.replace(/^\u2699\s+\w+:\s*/, "") || headerText;
   let redacted = false;
   if (cmdText) {
     const cmd = document.createElement("div");
@@ -1006,7 +1007,7 @@ export function buildConvCmd(item) {
     const shown = convShownText(cmdText);
     if (shown.redacted) redacted = true;
     const shownCmd = shown.text;
-    if (item.func_name === "bash") {
+    if (item.func_name === "bash" && !item.error) {
       const dollar = document.createElement("span");
       dollar.className = "conv-row-cmd-dollar";
       dollar.textContent = "$ ";
@@ -1351,6 +1352,7 @@ export function buildConvHiddenWarning(items) {
 //                   button (nothing to persist)
 //   kbd: {approve, deny, always}  -- per-pane keybinding hints
 //   glowRec      -- "approve"|"deny"|"review" -> recommended-button glow
+//   note         -- a few words ahead of the buttons, e.g. what they answer for
 //   withFeedback -- append the inline feedback input (interactive affordance)
 // Returns the .conv-actions element; the caller appends it to the batch.
 export function buildConvActions(opts) {
@@ -1369,6 +1371,14 @@ export function buildConvActions(opts) {
   }
   const warning = buildConvHiddenWarning(opts.items);
   if (warning) actions.appendChild(warning);
+  if (opts.note) {
+    actions.setAttribute("role", "group");
+    actions.setAttribute("aria-label", opts.groupLabel);
+    const note = document.createElement("span");
+    note.className = "conv-actions-note";
+    note.textContent = opts.note;
+    actions.appendChild(note);
+  }
   const spacer = document.createElement("div");
   spacer.className = "conv-actions-spacer";
   actions.appendChild(spacer);
@@ -1559,7 +1569,7 @@ const _SUMMARY_CLASSES = [
   "conv-redaction-note",
 ];
 
-function _noteDetailOpened(el) {
+export function noteConvDetailOpened(el) {
   if (typeof el.dispatchEvent !== "function") return;
   if (typeof CustomEvent !== "function") return;
   el.dispatchEvent(new CustomEvent("conv-detail-open", { bubbles: true }));
@@ -1607,10 +1617,16 @@ export function attachConvFullCall(row, argumentsText) {
   toggle.addEventListener("click", () => {
     const open = row.dataset.fullCall !== "open";
     setConvFullCallOpen(row, open);
-    if (open) _noteDetailOpened(toggle);
+    if (open) noteConvDetailOpened(toggle);
   });
   callLine.appendChild(toggle);
   _fullCalls.set(row, { text: argumentsText, toggle, panel: null });
+}
+
+// The arguments of a row's call as the model wrote them, "" when it has none.
+export function convRowArguments(row) {
+  const entry = row ? _fullCalls.get(row) : null;
+  return entry ? entry.text : "";
 }
 
 // A row's full-call panel, made on its first open: right after the summary,
@@ -2007,14 +2023,14 @@ export function buildConvResultExpand(box, opts) {
       _keepInView(control, () => show(false));
     } else {
       show(true);
-      _noteDetailOpened(control);
+      noteConvDetailOpened(control);
     }
   });
   if (fold) {
     box.addEventListener("click", () => {
       if (!box.classList.contains("collapsed") || _selectingText()) return;
       show(true);
-      _noteDetailOpened(box);
+      noteConvDetailOpened(box);
     });
   }
   return control;
@@ -2098,7 +2114,9 @@ export function buildFileChip(path, onOpen) {
 // returned `wrap` into the task_agent .conv-row and renders step rows (ordinary
 // .conv-row leaves, matched by call_id) into `body`; `label` shows the live
 // step count, `context` the visual token badge, and `toggle` owns their shared
-// accessible name.  House style: programmatic DOM, textContent only.
+// accessible name.  `open` leads to the sub-agent's own tab: beside the toggle,
+// because a button can't hold another, and hidden until the pane knows which
+// sub-agent it is.  House style: programmatic DOM, textContent only.
 let _agentCardSeq = 0;
 
 export function formatAgentContextTokens(value) {
@@ -2167,6 +2185,14 @@ export function buildAgentCardBody() {
   issue.textContent = "child issue";
   issue.title = "Contains an exceptional child step";
   toggle.append(caret, label, context, issue);
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "conv-agent-open";
+  open.textContent = "open ↗";
+  open.hidden = true;
+  const head = document.createElement("div");
+  head.className = "conv-agent-head";
+  head.append(toggle, open);
   const body = document.createElement("div");
   body.className = "conv-agent-body";
   body.id = bodyId;
@@ -2208,6 +2234,6 @@ export function buildAgentCardBody() {
     foldedFromEnd = true;
     _keepInView(wrap, () => setCollapsed(true), "bottom");
   });
-  wrap.append(toggle, body, foot);
-  return { wrap, body, label, context, issue, toggle };
+  wrap.append(head, body, foot);
+  return { wrap, body, label, context, issue, toggle, open };
 }

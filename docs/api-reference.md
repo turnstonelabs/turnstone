@@ -355,8 +355,9 @@ isn't loaded and its record can't be read.
 
 `skip_permissions` reflects the workstream's blanket auto-approve state. It is
 `true` if the server was started with `--skip-permissions` or the workstream was
-created with blanket approval. "Approve + Always" now remembers only the tool
-names from the resolved cycle and does not flip this field.
+created with blanket approval, and for a sub-agent also if that holds for a
+workstream above it. "Approve + Always" now remembers only the tool names from
+the resolved cycle and does not flip this field.
 
 2. **REST history bootstrap** -- the SSE stream does not carry the full
    transcript. Before opening a pane's initial event stream, fetch
@@ -575,17 +576,23 @@ questions of its sub-agent also appear on the stream of the workstream above it:
 `agent_context` and `compaction`. There they carry `agent_ws_id`, the
 sub-agent's workstream id. `parent_call_id` names the call that it runs for: on
 each item where the event has `items`, on the event itself otherwise, and not at
-all on `approval_resolved`, which goes by its `cycle_id`. The accepted
+all on `approval_resolved`, which goes by its `cycle_id`. In a question from a
+sub-agent of the sub-agent, each item also has `step_call_id`: the id, in this
+stream, of the `task_agent` call that runs the one who asks. A question also has
+`asked_by`, the start of the asking sub-agent's task. An `output_warning` about
+what a sub-agent of the sub-agent has read comes as well, with the id of the
+`task_agent` call that runs that one as its `call_id`. The accepted
 `tool_result` of the call itself has `agent_ws_id` and no `parent_call_id`. What
 the sub-agent writes is only on its own stream.
 
 **`agent_context`** -- latest prompt usage for one running `task_agent`, sent
 once with 0 tokens when its sub-agent starts, as the first event that names it,
-and then after each of that agent's model turns when the provider reports usage. The parent call ID targets the existing task-agent card; clients should replace the
-prior reading for that parent rather than append a new badge. No further event is
-sent when usage is unavailable. A matching `tool_result` (`call_id` equals
-`parent_call_id`) is the terminal signal: discard the reading then. Fresh and
-truncated recovery rebuild the active set from the synthetic readings they
+and then after each of that agent's model turns when the provider reports usage.
+The parent call ID targets the existing task-agent card; clients should replace
+the prior reading for that parent rather than append a new badge. No further
+event is sent when usage is unavailable. A matching `tool_result` (`call_id`
+equals `parent_call_id`) is the terminal signal: discard the reading then. Fresh
+and truncated recovery rebuild the active set from the synthetic readings they
 include, so an omitted parent is no longer active; completed readings are not
 persisted in conversation history.
 

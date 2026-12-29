@@ -16756,6 +16756,24 @@
             "title": "Judge Pending",
             "type": "boolean"
           },
+          "agent_ws_id": {
+            "default": "",
+            "description": "The sub-agent right below this workstream that asks, or through which one further down does. Empty for the workstream's own question. A sub-agent can ask for a tool that the workstream doesn't have.",
+            "title": "Agent Ws Id",
+            "type": "string"
+          },
+          "parent_call_id": {
+            "default": "",
+            "description": "The ``task_agent`` call that this sub-agent runs for.",
+            "title": "Parent Call Id",
+            "type": "string"
+          },
+          "asked_by": {
+            "default": "",
+            "description": "The start of its task, if a sub-agent asks, at whichever level below. Empty when the workstream itself does.",
+            "title": "Asked By",
+            "type": "string"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/PendingApprovalItem"
@@ -16773,6 +16791,18 @@
           "call_id": {
             "default": "",
             "title": "Call Id",
+            "type": "string"
+          },
+          "parent_call_id": {
+            "default": "",
+            "description": "The ``task_agent`` call of this workstream whose sub-agent asks, if one does.",
+            "title": "Parent Call Id",
+            "type": "string"
+          },
+          "step_call_id": {
+            "default": "",
+            "description": "For a sub-agent further down: the call, as this workstream names it, that runs the one who asks.",
+            "title": "Step Call Id",
             "type": "string"
           },
           "header": {

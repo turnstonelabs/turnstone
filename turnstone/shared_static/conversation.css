@@ -87,7 +87,9 @@
        .conv-warning      output-guard finding chip
        .conv-row-result   paired tool_result block under the row
        .conv-row-status   per-row pill (auto-approved / error)
-     .conv-actions        Approve / Deny / Approve all (+ feedback input)
+     .conv-actions        Approve / Deny / Approve all (+ feedback input);
+                          in a sub-agent's card once per question, after its
+                          last call
      .conv-status         resolved status pill (replaces actions)
 
    States (modifiers on the batch):
@@ -488,6 +490,13 @@
   font-size: 10px;
   font-weight: 500;
   color: color-mix(in srgb, var(--ok) 70%, var(--ink-3));
+}
+/* On a call that waits for an answer. */
+.conv-row-asks {
+  margin-left: 6px;
+  font-size: 10px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--warn) 70%, var(--ink-2));
 }
 
 /* Command + diff preview (interactive tool rows — bash `$ cmd`, edit/write
@@ -977,6 +986,13 @@
 .conv-actions .conv-actions-spacer {
   flex: 1;
 }
+/* What each button covers, and how the answer fares that was given. */
+.conv-actions-note,
+.conv-actions-answer {
+  flex-basis: 100%;
+  font-size: 11px;
+  color: var(--ink-2);
+}
 .conv-btn {
   padding: 6px 14px;
   font: inherit;
@@ -1168,9 +1184,14 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
 }
+.conv-agent-head {
+  display: flex;
+  align-items: center;
+}
 .conv-agent-toggle,
 .conv-agent-foot {
   display: flex;
+  flex-wrap: wrap; /* the badges, in a narrow pane */
   align-items: center;
   gap: 6px;
   width: 100%;
@@ -1198,6 +1219,46 @@
   outline: 2px solid var(--accent);
   outline-offset: -2px;
   border-radius: var(--r-sm);
+}
+/* The way to the sub-agent's own tab, and the retry in a note about it. */
+.conv-agent-open,
+.conv-agent-retry {
+  flex: none;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--hair);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+.conv-agent-open {
+  margin: 2px 6px;
+}
+.conv-agent-open[hidden] {
+  display: none;
+}
+.conv-agent-open:hover,
+.conv-agent-retry:hover {
+  border-color: var(--accent-dim);
+  color: var(--ink);
+}
+.conv-agent-open:focus-visible,
+.conv-agent-retry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* A line about its history: loading, not loaded, cut, deleted. */
+.conv-agent-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--ink-3);
 }
 .conv-agent-caret {
   display: inline-block;
@@ -1333,8 +1394,14 @@
 .conv-batch--parallel .conv-agent-body .conv-row {
   padding-left: 10px;
 }
-/* A nested sub-tool's approval gate binds to ITS step, not the whole card:
-   drop the right-floating spacer so Deny/Approve sit under the step's command. */
+/* A question from further down, below the call whose sub-agent asks. */
+.conv-agent-below {
+  margin-left: 16px;
+  border-top: 1px solid var(--hair);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 45%, var(--hair-2));
+}
+/* A question in the card is about the calls above it, not the whole card:
+   drop the right-floating spacer so Deny/Approve sit under their commands. */
 .conv-agent-body .conv-actions {
   align-items: stretch;
 }
@@ -1347,13 +1414,12 @@
   font-size: 11px;
   border-left-color: color-mix(in srgb, var(--accent) 45%, var(--hair-2));
 }
-.conv-agent-body .conv-row + .tool-output-stream,
-.conv-agent-body .tool-output-stream + .conv-row {
+.conv-agent-body .conv-row + .tool-output-stream {
   border-top: 1px solid var(--hair);
 }
-/* A step's result (and its "show all") ends before the next step starts. */
-.conv-agent-body .conv-result-wrap + .conv-row,
-.conv-agent-body .tool-output + .conv-row {
+/* Whatever follows a step (its result, a picture, an answered question) ends
+   before the next step starts. */
+.conv-agent-body > :not(.conv-row) + .conv-row {
   border-top: 1px solid var(--hair);
 }
 /* The last step's "show all" sits on the card's end control: keep a gap so a
@@ -1364,7 +1430,9 @@
 }
 @media (max-width: 700px) {
   .conv-agent-toggle,
-  .conv-agent-foot {
+  .conv-agent-foot,
+  .conv-agent-open,
+  .conv-agent-retry {
     min-height: 44px; /* WCAG 2.5.5 touch target */
   }
 }

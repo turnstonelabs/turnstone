@@ -240,8 +240,9 @@ def test_console_drops_an_unloaded_workstream_from_that_node_only():
     result = run_node_source(
         """
 import assert from 'node:assert/strict';
-let renders = 0, savedReloads = 0, paneCloses = 0;
-const window = { TS_SHELL: { notifySessionClosed: () => paneCloses++ } };
+let renders = 0, savedReloads = 0;
+const closed = [];
+const window = { TS_SHELL: { notifySessionClosed: (...args) => closed.push(args) } };
 const scheduleRender = () => renders++;
 const loadSavedCoordinators = () => savedReloads++;
 const showToast = () => {};
@@ -257,7 +258,12 @@ handleClusterEvent({ type: "ws_unloaded", ws_id: "ws1", node_id: "node-a" });
 assert.deepEqual(clusterState.nodes["node-a"].workstreams.map((w) => w.id), ["ws2"]);
 assert.deepEqual(clusterState.nodes["node-b"].workstreams.map((w) => w.id), ["ws1"]);
 assert.equal(renders, 1);
-assert.equal(savedReloads + paneCloses, 0);
+assert.deepEqual([savedReloads, closed], [0, []]);
+
+// Its panes go when it closes; the shell learns whether its sub-agents went with it.
+handleClusterEvent({ type: "ws_closed", ws_id: "ws1" });
+handleClusterEvent({ type: "ws_closed", ws_id: "ws2", reason: "deleted" });
+assert.deepEqual(closed, [["ws1", undefined], ["ws2", "deleted"]]);
 """
     )
     assert result.returncode == 0, result.stderr
@@ -285,6 +291,38 @@ onGlobal({ data: JSON.stringify({ type: "ws_unloaded", ws_id: "ws1" }), lastEven
 assert.deepEqual(Object.keys(workstreams), ["ws2"]);
 assert.equal(renders, 1);
 assert.equal(paneCloses + toasts + dashboards, 0);
+"""
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_node_ui_says_that_a_conversation_was_deleted_and_not_closed():
+    """A node's own page hears no ``ws_closed`` (the global stream wants a service token), so the
+    delete itself has to say it: the tabs of its sub-agents go as well."""
+    app = _NODE_APP.read_text()
+    source = ""
+    for name in ("executeDeleteWs()", "closeSessionPane(wsId, reason)"):
+        body = slice_braced_block(app, app.index(f"function {name} "))
+        assert body is not None
+        source += f"function {name} {body}\n"
+    result = run_node_source(
+        """
+import assert from 'node:assert/strict';
+const closed = [];
+const window = {TS_SHELL: {notifySessionClosed: (...args) => closed.push(args)},
+  TurnstoneHatch: {setBusy() {}}};
+const document = {getElementById: () => ({})};
+const _pendingDeleteWsId = 'ws1';
+const workstreams = {ws1: {name: 'a'}, ws2: {name: 'b'}};
+const authFetch = async () => ({ok: true, json: async () => ({})});
+const [cancelDeleteWs, fireRender, showToast] = [() => {}, () => {}, () => {}];
+"""
+        + source
+        + """
+executeDeleteWs();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.deepEqual(closed, [['ws1', 'deleted']]);
+assert.deepEqual(Object.keys(workstreams), ['ws2']);
 """
     )
     assert result.returncode == 0, result.stderr

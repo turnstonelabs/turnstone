@@ -355,6 +355,18 @@ Object.defineProperty(FakeElement.prototype, 'parentElement', {get() {
     for (let at = el; at; at = at.parentNode) if (hidden.has(at)) return false;
     return el.isConnected;
   };
+  const observed = [];
+  globalThis.MutationObserver = class {
+    constructor(fn) { this.fn = fn; this.records = []; }
+    observe(target, {attributeFilter}) { observed.push({by: this, target, attributeFilter}); }
+  };
+  const report = (target, attributeName) => {
+    for (const {by, target: at, attributeFilter} of observed) {
+      if (at !== target || !attributeFilter.includes(attributeName)) continue;
+      if (!by.records.length) queueMicrotask(() => by.fn(by.records.splice(0)));
+      by.records.push({type: 'attributes', target, attributeName});
+    }
+  };
   const takesFocus = el => isShown(el) && !disabled.has(el) &&
     (el.hasAttribute('tabindex') || el.tabIndex >= 0 || CONTROLS.includes(el.tagName) ||
       (el.tagName === 'A' && !!(el.href || el.getAttribute('href'))));
@@ -365,6 +377,7 @@ Object.defineProperty(FakeElement.prototype, 'parentElement', {get() {
   const flag = (name, set, lost) => Object.defineProperty(FakeElement.prototype, name, {
     get() { return set.has(this); },
     set(value) {
+      if (value || set.has(this)) report(this, name);
       if (value) set.add(this);
       else set.delete(this);
       if (value) lost(this);

@@ -41,7 +41,11 @@ import { readRefusal } from "./utils.js";
 // imported LAZILY in mountShell, gated on the orchestration capability: a
 // standalone turnstone-server has no /static/coordinator/* and a static import
 // would 404 and abort the whole shell module.
-import { createInteractivePane } from "./interactive.js";
+import {
+  AGENT_DELETED_TEXT,
+  createInteractivePane,
+  isAgentDeleted,
+} from "./interactive.js";
 import { createPreviewPane } from "./preview.js";
 import { createFilesystemPane } from "./filesystem.js";
 import { mountTranscriptPresentationToggle } from "./transcript_presentation.js";
@@ -243,14 +247,58 @@ function ensureInteractiveNode(caps, wsId, hint, openFirst) {
   return Promise.resolve({ nodeId: hint || nodeForWs(wsId) || null });
 }
 
+// What a node knows of a sub-agent: "running", "finished" or "deleted", or null
+// when nobody could say.  Only about a sub-agent: the same request opens any
+// other session that isn't loaded.
+function subAgentState(base, wsId) {
+  return authFetch(
+    base + "/v1/api/workstreams/" + encodeURIComponent(wsId),
+  )
+    .then((r) => {
+      if (r.ok) return "running";
+      // Somebody who may only read gets this for any session that isn't loaded.
+      if (r.status === 403) return "finished";
+      return readRefusal(r).then(({ data }) => {
+        if (data.code === "sub_agent_finished") return "finished";
+        return isAgentDeleted(r, data) ? "deleted" : null;
+      });
+    })
+    .catch(() => null);
+}
+
+// Where a sub-agent can be read, and how it stands: on its node, or else on the
+// one that the console names.  A node gets a new id with every start unless one
+// is configured, and any node can serve a finished sub-agent.
+async function findSubAgent(caps, wsId, nodeId) {
+  const at = async (node) => ({
+    nodeId: node,
+    state: await subAgentState(
+      node ? "/node/" + encodeURIComponent(node) : "",
+      wsId,
+    ),
+  });
+  const found = await at(nodeId);
+  if (found.state || !caps.cluster) return found;
+  const node = await authFetch(
+    "/v1/api/route?ws_id=" + encodeURIComponent(wsId),
+  )
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((route) => route.node_id)
+    .catch(() => null);
+  return node && node !== nodeId ? at(node) : found;
+}
+
 // Repaint conversational tabs from Tier-1 in ONE pass: a single findWs per
 // stateful tab feeds BOTH the live state glyph (one Tier-1 writer; the pane's
 // Tier-2 stream drives its body, not the tab) and the live workstream name.
 // The title only ever UPGRADES to a real name — never flickers a known name
 // back to the id-slice if the ws blips out of a frame; the glyph always
-// reflects the live state.
+// reflects the live state.  A sub-agent is never in Tier-1, so its tab paints
+// itself.
 function paintConvTabs(pm) {
   for (const t of pm.statefulTabs()) {
+    const own = pm.getPane("interactive", t.rawId);
+    if (own && own.subAgent) continue;
     const f = findWs(t.rawId, false);
     pm.setTabGlyph(t.id, glyph(f ? f.ws.state || "idle" : "idle"));
     const name = f && (f.ws.name || f.ws.title);
@@ -726,15 +774,23 @@ async function mountShell() {
   // invariant).  The owning node is resolved from the Tier-1 snapshot (or a
   // `{nodeId}` open-time hint from a rail click / coordinator child link), so a
   // rehydrated pane needs no persisted node_id.  No children/tasks sidebar —
-  // an interactive persona has no spawn affordance.  onActivate connects once +
+  // each of its sub-agents has a card.  onActivate connects once +
   // re-marks focus; onDeactivate stops focus-stealing while the stream stays
   // live; onClose tears down the stream + timers and detaches the DOM.
+  //
+  // A SUB-AGENT's tab (`{subAgent, name}`, from the card in its conversation)
+  // is different in one thing: nothing but the call that started it ever loads
+  // it.  So the tab asks how it stands instead of opening it, and once it is
+  // over shows its history to read.
   pm.registerType("interactive", (id, extra) => {
+    const subAgent = !!(extra && extra.subAgent);
     const pane = new ShellPane({
       type: "interactive",
-      title: wsTitle(id),
+      title: (extra && extra.name) || wsTitle(id),
       stateful: true, // tab shows live Tier-1 state (no static placeholder)
     });
+    pane.subAgent = subAgent;
+    let draft = (extra && extra.draft) || ""; // for the input line, once
     // The pane's CURRENT transport base for tab-menu verbs: the LIVE
     // controller's (exact), else the persisted node hint, else the live Tier-1
     // node; null = unresolved (node-verbs are omitted until the pane connects).
@@ -758,6 +814,8 @@ async function mountShell() {
       return live ? "/node/" + encodeURIComponent(live) : null;
     };
     pane.tabMenu = () => {
+      // The rest belongs to the conversation that a sub-agent works for.
+      if (subAgent) return convTabMenu(pane, pm, id, { base: menuBase });
       // Close workstream: the standalone's roster-managing global where it
       // exists, else end the session on its own node (confirm-first, like the
       // coordinator's End session) and drop the tab.  Hidden while the node is
@@ -804,7 +862,15 @@ async function mountShell() {
     // Persist the open-time node hint so a reload re-opens on the SAME node
     // (origin-first; avoids a re-route + duplicate load).  Updated to the
     // resolved node after ensureInteractiveNode settles, below.
-    if (extra && extra.nodeId) pane.meta = { nodeId: extra.nodeId };
+    const conversationId = subAgent && extra.conversationId;
+    if (subAgent) {
+      pane.meta = {
+        nodeId: extra.nodeId,
+        name: pane.title,
+        subAgent,
+        conversationId,
+      };
+    } else if (extra && extra.nodeId) pane.meta = { nodeId: extra.nodeId };
     pane.onMount = function () {
       // The controller is built LAZILY on first activate (see beginConnect) —
       // a node-proxied session may need its node resolved + (re)opened first.
@@ -812,15 +878,27 @@ async function mountShell() {
       // blank box.
       this._statusEl = make("div", "pane-status", "Connecting…");
       this.bodyEl.append(this._statusEl);
+      if (subAgent) {
+        new MutationObserver(streamWhileShown).observe(this.el, {
+          attributeFilter: ["hidden"],
+        });
+      }
+    };
+    // A sub-agent's stream is only for its tab: the conversation's card tells
+    // how it stands meanwhile.  With one for each open tab, four sub-agents
+    // would use up the six connections that a browser has for a server.
+    const streamWhileShown = () => {
+      if (pane._ctl) pane._ctl.pane.sync.setOnScreen(!pane.el.hidden);
     };
     // Build the controller on a resolved node, persist that node for the next
     // reload, and open the stream.  nodeId null = standalone-local (base="").
-    const buildController = (nodeId) => {
+    // `finished`: a sub-agent that is over, to read.
+    const buildController = (nodeId, finished) => {
       if (pane._closed) return; // resolved after the tab was closed
       // Persist the node so a reload restores onto the SAME node — but skip the
       // write when it already matches (no redundant sessionStorage round-trip).
       if (nodeId && (!pane.meta || pane.meta.nodeId !== nodeId)) {
-        pane.meta = { nodeId };
+        pane.meta = { ...pane.meta, nodeId };
         pm.setPaneMeta(pane.id, pane.meta);
       }
       if (pane._statusEl && pane._statusEl.parentNode) pane._statusEl.remove();
@@ -829,12 +907,41 @@ async function mountShell() {
         nodeId,
         onClose: () => pm.close(pane.id),
         onDead: () => paintDeadBanner(pane, () => revive()),
+        onState: (state) => {
+          if (subAgent) pm.setTabGlyph(pane.id, glyph(state));
+        },
+        subAgent,
+        conversationId,
+        finished,
+        draft,
       });
+      draft = "";
+      if (subAgent) {
+        watchSubAgent(pane._ctl);
+        streamWhileShown();
+      }
       pane._ctl.connect();
       if (window.TS_LOGIN && pane._ctl.onLogin) {
         pane._loginArmed = true;
         window.TS_LOGIN.subscribe(pane._ctl.onLogin);
       }
+    };
+    // A sub-agent's stream just ends when it is over.  The node still has it
+    // for a moment, so each try to get back asks again.
+    const watchSubAgent = (ctl) => {
+      ctl.pane.sync.on("status", (phase) => {
+        // Without a stream the tab can't tell how it stands.
+        if (phase === "paused") {
+          pm.setTabGlyph(pane.id, make("span", "ui-glyph"));
+        }
+        if (!["reconnecting", "backoff", "repairing"].includes(phase)) return;
+        subAgentState(ctl.base, id).then((state) => {
+          if (pane._closed || pane._ctl !== ctl) return;
+          if (state !== "finished" && state !== "deleted") return;
+          ctl.finish(state === "deleted");
+          pm.setTabGlyph(pane.id, glyph("idle"));
+        });
+      });
     };
     // Tear down the dead controller and re-run the resolve + connect path.
     // forceResolve: the session may need (re)opening on its node (POST /open)
@@ -852,7 +959,7 @@ async function mountShell() {
       pane._ctl.destroy();
       pane._ctl = null;
       if (freshNodeId && (!pane.meta || pane.meta.nodeId !== freshNodeId)) {
-        pane.meta = { nodeId: freshNodeId };
+        pane.meta = { ...pane.meta, nodeId: freshNodeId };
         pm.setPaneMeta(pane.id, pane.meta);
       }
       pane._statusEl = make("div", "pane-status", "Reconnecting…");
@@ -906,6 +1013,10 @@ async function mountShell() {
     // reuses a genuinely-live session in place rather than loading a second
     // copy on the old meta node.
     const beginConnect = (forceResolve) => {
+      if (subAgent) {
+        connectSubAgent();
+        return;
+      }
       const liveNode = caps.cluster ? nodeForWs(id) : null;
       if (!forceResolve && (liveNode || !caps.cluster)) {
         buildController(liveNode || null);
@@ -924,8 +1035,21 @@ async function mountShell() {
         buildController(res.nodeId);
       });
     };
+    const connectSubAgent = () => {
+      pane._resolving = true;
+      findSubAgent(caps, id, pane.meta.nodeId).then(({ nodeId, state }) => {
+        pane._resolving = false;
+        if (pane._closed) return;
+        if (state === "deleted") {
+          pane._statusEl.textContent = AGENT_DELETED_TEXT;
+        } else if (state) buildController(nodeId, state === "finished");
+        else showResolveError({ error: "This sub-agent couldn't be reached." });
+      });
+    };
     pane.onActivate = function () {
-      pm.setTabGlyph(pane.id, glyph(stateForWs(id))); // live Tier-1 state glyph
+      // Live Tier-1 state glyph; a sub-agent's follows its own stream.
+      if (!subAgent || !this._glyphEl)
+        pm.setTabGlyph(pane.id, glyph(stateForWs(id)));
       if (this._ctl) {
         if (this._ctl.isDead && this._ctl.isDead()) {
           // Visible terminal state; reviving is the user's call.
@@ -1163,9 +1287,15 @@ async function mountShell() {
   // interactive pane already does.  The dead-BANNER lane stays for streams
   // that die WITHOUT a ws_closed (a node or console crash or restart, the
   // network) where the session may still be revivable.
-  const notifySessionClosed = (wsId) => {
+  const notifySessionClosed = (wsId, reason) => {
     const p = pm.getPane("interactive", wsId) || pm.getPane("coordinator", wsId);
     if (p) pm.close(p.id);
+    if (reason !== "deleted") return;
+    // Its sub-agents went with it, and their tabs still show what they did.
+    for (const { rawId } of pm.statefulTabs()) {
+      const tab = pm.getPane("interactive", rawId);
+      if (tab && tab.meta && tab.meta.conversationId === wsId) pm.close(tab.id);
+    }
   };
   // `setRowBadge` lets a classic-script subsystem (the standalone consent badge
   // in ui/static/app.js) stamp a count chip on a Manage row without importing the

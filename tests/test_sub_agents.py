@@ -1047,17 +1047,18 @@ def test_its_parents_stream_names_it_before_its_first_reply(node: Node) -> None:
     chat = node.chat()
     stream = chat.ui._register_listener()
     node.send(chat)
+    [c] = node.below(chat)
 
-    def readings() -> list[tuple[int, int]]:
+    def readings() -> list[tuple[str, int, int]]:
         found = [e for e in list(stream.queue) if e["type"] == "agent_context"]
         assert {e["parent_call_id"] for e in found} <= {"call_0"}
-        return [(e["prompt_tokens"], e["context_window"]) for e in found]
+        return [(e["agent_ws_id"], e["prompt_tokens"], e["context_window"]) for e in found]
 
     assert wait_for(lambda: node.model.of("C:"))
-    assert readings() == [(0, 131_072)]
+    assert readings() == [(c.id, 0, 131_072)]
     replied.set()
     node.finish(chat)
-    assert readings() == [(0, 131_072), (700, 131_072)]
+    assert readings() == [(c.id, 0, 131_072), (c.id, 700, 131_072)]
 
 
 def test_a_wait_shows_in_the_conversation(make_node: MakeNode) -> None:
@@ -1075,6 +1076,7 @@ def test_a_wait_shows_in_the_conversation(make_node: MakeNode) -> None:
     [row] = [r for r in node.dashboard() if r["ws_id"] == chat.id]
     assert row["state"] == "attention"
     assert "Awaiting approval: bash" in row["activity"]
+    assert card["asked_by"] == "G: part"
     node.approve(chat, card)
     node.finish(chat)
 

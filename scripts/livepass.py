@@ -114,6 +114,17 @@ Task-agent harness (/taskagent/livepass.html): the task_agent card — a task
   TASKAGENT-READY-<steps> on
   success, TASKAGENT-FAILED-... / TASKAGENT-ERROR when routing breaks, so a
   broken card can't screenshot green.
+Sub-agent harness (/subagent/livepass.html): the card of a sub-agent and its
+  own tab, on the WHOLE real pane over a stubbed fetch and event stream.
+  ?state=running (default: a batch waits for one answer) · nested (questions
+  from two levels down, one answered) · finished (steps loaded from the
+  sub-agent's history: a picture, a preview, a warning, a denied and a failed
+  call) · shut (as after a reload) · notes (deleted, not loaded, no tools, cut)
+  · tab (a finished sub-agent's own tab) · typing (it finishes while somebody
+  types).  + &theme=light · &compact=1 · &parallel=1 (running and nested: a
+  second call beside it).  document.title stamps SUBAGENT-READY-<state>,
+  SUBAGENT-FAILED-<state> (the console says what isn't there as expected, or
+  that an event handler threw) or SUBAGENT-ERROR.
 
 Copy harness (/copy/livepass.html): the copy-to-clipboard affordances — the
   per-bubble copy button in .msg-actions and the floating block-copy button
@@ -1533,6 +1544,232 @@ TASKAGENT_TEMPLATE = (
 
 
 # --------------------------------------------------------------------------
+# Sub-agent harness — the card in the conversation and the tab of the
+# sub-agent, on the WHOLE real pane (createInteractivePane: transcript,
+# status bar, composer) over a stubbed fetch and event stream.  The page
+# frame is harness-only chrome.
+# --------------------------------------------------------------------------
+SUBAGENT_TEMPLATE = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sub-agent livepass</title>
+    <link rel="stylesheet" href="/shared/fonts.css" />
+    <link rel="stylesheet" href="shared/base.css" />
+    <link rel="stylesheet" href="shared/ui-base.css" />
+    <link rel="stylesheet" href="shared/chat.css" />
+    <link rel="stylesheet" href="shared/conversation.css" />
+    <link rel="stylesheet" href="shared/cards.css" />
+    <link rel="stylesheet" href="shared/shell.css" />
+    <link rel="stylesheet" href="shared/hatch.css" />
+    <link rel="stylesheet" href="shared/interactive.css" />
+    <style>
+      /* Harness-only framing (NOT under review): one cell of the shell. */
+      body { margin: 0; background: var(--bg); color: var(--ink); }
+      #cell { height: 100vh; display: flex; flex-direction: column; }
+    </style>
+  </head>
+  <body>
+    <div id="cell"></div>
+    <script>
+      const q = new URLSearchParams(location.search);
+      const state = q.get("state") || "running";
+      const root = document.documentElement;
+      if (q.get("theme") === "light") root.dataset.theme = "light";
+      if (q.get("compact") === "1")
+        root.dataset.transcriptPresentation = "compact";
+      sessionStorage.setItem("turnstone_scopes", "read,write");
+
+      // The node: who asks, and what it answers for each workstream's history.
+      const HISTORY = {};
+      const WHOAMI = { user_id: "u1", username: "you", scopes: "read,write", permissions: "files.read" };
+      window.fetch = async (url) => {
+        const id = (/workstreams\\/([^/]+)\\/history/.exec(String(url)) || [])[1];
+        const found = id ? HISTORY[id] : String(url).endsWith("/whoami") ? WHOAMI : {};
+        return new Response(JSON.stringify(found || { error: "Workstream not found" }), {
+          status: !found ? 404 : found.error ? 503 : 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      // The event stream: the scene below sends on it.
+      let stream = null;
+      window.EventSource = class {
+        constructor() {
+          this.readyState = 0;
+          stream = this;
+          setTimeout(() => {
+            this.readyState = 1;
+            if (this.onopen) this.onopen({ type: "open" });
+          });
+        }
+        addEventListener(type, fn) { this["on" + type] = fn; }
+        removeEventListener() {}
+        close() { this.readyState = 2; }
+      };
+      let eventId = 0;
+      const send = (...events) => events.forEach((event) => stream.onmessage(
+        { data: JSON.stringify(event), lastEventId: String((eventId += 1)) }));
+      const settled = (ms) => new Promise((done) => setTimeout(done, ms || 60));
+    </script>
+    <script type="module">
+      import { createInteractivePane } from "./shared/interactive.js";
+      const cell = document.getElementById("cell");
+      const SUB = "603d4bda77fa4108bd5d47b390c3662b";
+      const PROMPT = "Read the logs of the last night and say what failed.\\nStart with the disk.";
+
+      const task = (id, prompt) => ({
+        call_id: id, func_name: "task_agent", header: "\\u2699 task_agent (autonomous agent)",
+        preview: "    " + prompt.split("\\n")[0], needs_approval: false,
+        arguments: JSON.stringify({ prompt }),
+      });
+      const step = (n, id, name, line, extra) => Object.assign({
+        call_id: SUB.slice(0, 8) + ":" + n + "::" + id, parent_call_id: "call_0", func_name: name,
+        header: "\\u2699 " + name + ": " + line, preview: "", needs_approval: false,
+      }, extra);
+      const from = (event) => Object.assign({ agent_ws_id: SUB }, event);
+      const result = (item, output, extra) => from(Object.assign({
+        type: "tool_result", call_id: item.call_id, name: item.func_name, output,
+        parent_call_id: "call_0" }, extra));
+      const ask = (cycle, items) => from(
+        { type: "approve_request", cycle_id: cycle, judge_pending: false, items });
+      const verdict = (item, recommendation, risk_level, intent_summary) => Object.assign({}, item, {
+        needs_approval: true,
+        judge_verdict: { call_id: item.call_id, recommendation, risk_level, confidence: 0.86,
+          intent_summary, tier: "llm" },
+      });
+      // A stored call and its result.
+      const did = (id, name, args, output, call, row) => [
+        { role: "assistant", content: "", denied: !!(row && row.denied), tool_calls: [Object.assign(
+          { id, name, arguments: JSON.stringify(args) }, call)] },
+        Object.assign({ role: "tool", tool_call_id: id, content: output }, row),
+      ];
+      const handedOn = (id, agent, prompt, answer, row) => did(
+        id, "task_agent", { prompt }, answer, {}, Object.assign({ agent_ws_id: agent }, row));
+
+      const STEPS = [
+        { role: "user", content: PROMPT },
+        ...did("c1", "bash", { command: "df -h /var" }, "/dev/sda2  40G  40G  0  100% /var"),
+        ...did("c2", "read_file", { path: "/var/plots/disk.png" }, "image/png, 640 x 400", {}, {
+          attachments: [{ attachment_id: "att-image", kind: "image", mime_type: "image/png",
+            filename: "disk.png" }] }),
+        ...did("c3", "open_preview", { target: "report.html" },
+          "Preview shown to the user: Disk report (web, 81 bytes)", {},
+          { preview: { kind: "web", title: "Disk report", blob: "b1" } }),
+        ...did("c4", "web_fetch", { url: "https://status.example.com" }, "All systems are up.", {
+          output_assessment: { risk_level: "medium", flags: ["prompt_injection"],
+            reasoning: "The page asks its reader to run a command." } }),
+        ...did("c5", "bash", { command: "rm -rf /var/log/old" }, "Denied by user: keep them",
+          { verdict: { risk_level: "high", recommendation: "deny", confidence: 0.94,
+            intent_summary: "Deletes logs that nobody saved." } }, { denied: true }),
+        ...did("c6", "bash", { command: "journalctl -u backup" }, "exit code 1", {},
+          { is_error: true }),
+        { role: "assistant", content: "The backup failed because `/var` was full at 02:10." },
+      ];
+      const LONG = [];
+      while (LONG.length < 500)
+        LONG.push(...did("c" + LONG.length, "bash", { command: "echo " + LONG.length }, "ok"));
+      Object.assign(HISTORY, {
+        [SUB]: { messages: STEPS }, long: { messages: LONG }, busy: { error: "busy" },
+        idle: { messages: [{ role: "user", content: "Say hello." }, { role: "assistant", content: "Hello." }] },
+      });
+
+      // Every scene: the rows it starts with, what then happens on the page, and how
+      // many of what a person has to see at the end.
+      const seen = (selector) => [...cell.querySelectorAll(selector)]
+        .filter((el) => el.checkVisibility({ visibilityProperty: true })).length;
+      const GO = { role: "user", content: "Why did the backup fail last night?" };
+      const first = step(1, "a", "bash", "df -h /var");
+      const second = step(1, "b", "read_file", "/var/log/backup.log");
+      const open = async () => {
+        cell.querySelectorAll(".conv-agent-toggle").forEach((toggle) => toggle.click());
+        await settled();
+      };
+      const start = () => {
+        const other = q.get("parallel") === "1" ? [task("call_1", "Check the network too.")] : [];
+        const items = [task("call_0", PROMPT), ...other];
+        send({ type: "state_change", state: "running" }, { type: "tool_pending", items },
+          { type: "tool_info", items: items.map((it) => Object.assign({}, it, { auto_approved: true })) },
+          from({ type: "agent_context", parent_call_id: "call_0", prompt_tokens: 86400,
+            context_window: 100000 }),
+          from({ type: "tool_pending", items: [first, second] }),
+          result(second, "02:10 write error: no space left on device"),
+          result(first, "/dev/sda2  40G  40G  0  100% /var"));
+      };
+      const SCENES = {
+        running: { rows: [GO], want: { ".conv-agent-open": 1, ".conv-agent-body .conv-row": 5,
+          ".conv-agent-body .tool-output": 2, ".conv-row-asks": 2, ".conv-actions": 1 }, async play() {
+          start();
+          const batch = [
+            verdict(step(2, "a", "bash", "du -sh /var/*"), "approve", "low", "Lists the largest folders."),
+            verdict(step(2, "b", "bash", "rm -rf /var/tmp/cache"), "review", "medium", "Deletes a cache."),
+            step(2, "c", "read_file", "/etc/backup.conf")];
+          send(from({ type: "tool_pending", items: batch }), ask("cycle-1", batch));
+        } },
+        nested: { rows: [GO], want: { ".conv-agent-body .conv-row": 4, ".conv-actions": 1,
+          ".conv-agent-body > .conv-row + .conv-agent-below .conv-actions": 1 }, async play() {
+          start();
+          const lower = step(2, "a", "task_agent", "Check the old logs");
+          const of = { step_call_id: lower.call_id };
+          const one = verdict(step(2, "b73664d9:1::x", "bash", "zcat /var/log/*.gz", of), "approve", "low", "Reads logs.");
+          const two = verdict(step(2, "b73664d9:2::x", "bash", "rm /var/log/*.gz", of), "deny", "high", "Deletes the logs.");
+          send(from({ type: "tool_pending", items: [lower] }), ask("cycle-1", [one]),
+            from({ type: "approval_resolved", cycle_id: "cycle-1", approved: true, feedback: "" }),
+            ask("cycle-2", [two]));
+        } },
+        finished: { rows: [GO, ...handedOn("call_0", SUB, PROMPT, "The disk was full."),
+          { role: "assistant", content: "The backup failed because the disk was full." }],
+          want: { ".conv-agent-open": 1, ".conv-agent-body .conv-row": 6,
+            ".conv-agent-body .tool-output": 6, ".conv-content-chip": 1, ".conv-preview-chip": 1,
+            ".conv-warning": 1, ".conv-agent-step-issue": 1 }, play: open },
+        shut: { rows: [GO, ...handedOn("call_0", SUB, PROMPT, "The disk was full."),
+          ...handedOn("call_1", "idle", "Try the backup again.", "It failed again.", { is_error: true }),
+          { role: "assistant", content: "The backup failed because the disk was full." }],
+          want: { ".conv-agent-open": 2, ".conv-agent-body": 0 }, play() {} },
+        notes: { rows: [GO, ...handedOn("a", "gone", "Deleted with its chat.", "ok"),
+          ...handedOn("b", "busy", "The node is busy.", "ok"),
+          ...handedOn("c", "idle", "Say hello.", "Hello."),
+          ...handedOn("d", "long", "Count to a hundred.", "Done.")],
+          want: { ".conv-agent-open": 3, ".conv-agent-note": 4, ".conv-agent-retry": 1,
+            ".conv-agent-body .conv-row": 250 }, play: open },
+        tab: { id: SUB, finished: true, want: { ".conv-row": 6, ".tool-output": 5,
+          ".pane-finished button": 1, ".composer-input": 0 }, play() {} },
+        typing: { id: SUB, rows: STEPS.slice(0, 5), want: { ".conv-row": 6, ".composer-input": 0,
+          ".pane-finished button": 1, ".pane-finished-draft": 1 }, async play(ctl) {
+          cell.querySelector(".composer-input").focus();
+          cell.querySelector(".composer-input").value = "and check the swap";
+          ctl.finish();
+        } },
+      };
+
+      const scene = SCENES[state];
+      try {
+        const id = scene.id || "conversation";
+        if (scene.rows) HISTORY[id] = { messages: scene.rows, cursor: 0, handoff_token: "t" };
+        const ctl = createInteractivePane(cell, id,
+          { finished: scene.finished, subAgent: id === SUB });
+        ctl.connect();
+        await settled(120);
+        if (scene.id) HISTORY[id] = { messages: STEPS };
+        await scene.play(ctl);
+        await settled(400);
+        const wrong = Object.entries(scene.want).filter(([selector, n]) => seen(selector) !== n)
+          .map(([selector, n]) => selector + ": " + seen(selector) + ", not " + n);
+        // The stream catches what an event handler throws, and counts it.
+        if (ctl.pane.sync.inspect().health.renderThrows) wrong.push("an event handler threw");
+        if (wrong.length) console.error(wrong.join("\\n"));
+        document.title = "SUBAGENT-" + (wrong.length ? "FAILED-" : "READY-") + state;
+      } catch (e) {
+        cell.textContent = "HARNESS ERROR: " + e.message + "\\n" + (e.stack || "");
+        document.title = "SUBAGENT-ERROR";
+      }
+    </script>
+  </body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------
 # Copy harness — the copy-to-clipboard affordances over the REAL pane.  The
 # bubbles come from the REAL replayHistory / handleEvent paths so the copy
 # sources are the ones production stashes (_copySource, the mermaid / table
@@ -2244,6 +2481,10 @@ def _fixture_for(path: str) -> tuple[bytes, str] | None:
         if "wav" not in _FIXTURE_CACHE:
             _FIXTURE_CACHE["wav"] = _wav()
         return _FIXTURE_CACHE["wav"], "audio/wav"
+    if path.endswith("/content") and "att-image" in path:
+        if "photo" not in _FIXTURE_CACHE:
+            _FIXTURE_CACHE["photo"] = _png_photo()
+        return _FIXTURE_CACHE["photo"], "image/png"
     return None
 
 
@@ -2304,6 +2545,12 @@ def build(out: Path) -> None:
     symlink(ta / "shared", ROOT / "turnstone/shared_static")
     (ta / "livepass.html").write_text(TASKAGENT_TEMPLATE, encoding="utf-8")
     print(f"{ta}/livepass.html — task_agent card (real Pane.handleEvent routing)")
+
+    sub = out / "subagent"
+    sub.mkdir(parents=True, exist_ok=True)
+    symlink(sub / "shared", ROOT / "turnstone/shared_static")
+    (sub / "livepass.html").write_text(SUBAGENT_TEMPLATE, encoding="utf-8")
+    print(f"{sub}/livepass.html — a sub-agent's card and tab (whole real pane)")
 
     cp = out / "copy"
     cp.mkdir(parents=True, exist_ok=True)

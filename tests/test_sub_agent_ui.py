@@ -144,7 +144,7 @@ class _Conversation:
         )
         if above is not None:
             self.holds[ws_id] = []
-            ui.attach(above, call_id, hold=self.holds[ws_id].append)
+            ui.attach(above, call_id, hold=self.holds[ws_id].append, name=f"task of {ws_id[0]}")
         return ui
 
     def ask(self, ui: SessionUIBase, *items: dict[str, Any]) -> _Gate:
@@ -361,6 +361,34 @@ def test_a_question_is_answered_once_at_whichever_level(
         assert (asked["ws_id"], resolved["ws_id"]) == (ui.ws_id, ui.ws_id)
         assert resolved["approved"] is True
         assert ui.pending_approval_cards() == []
+
+
+def test_of_two_answers_at_the_same_moment_one_counts(
+    three_levels: tuple[Any, Any, Any], conversation: _Conversation
+) -> None:
+    """A yes in the conversation and a no in the sub-agent's tab, both past the look for the
+    question before either is taken."""
+    p, _c, g = three_levels
+    stream = p._register_listener()
+    gate = conversation.ask(g, _call("call_0"))
+    [cycle] = g._approval_cycles.values()
+    cycle.publication_done.clear()
+    said: dict[bool, str | None] = {}
+
+    def answer(ui: Any, approved: bool) -> None:
+        said[approved] = ui.resolve_approval(approved, cycle_id=gate.cycle_id)
+
+    threads = [threading.Thread(target=answer, args=pair) for pair in ((p, True), (g, False))]
+    for thread in threads:
+        thread.start()
+    _until(lambda: g._active_approval_admissions == 2)
+    cycle.publication_done.set()
+    for thread in threads:
+        thread.join(PATIENCE)
+
+    [counted] = [approved for approved, cycle_id in said.items() if cycle_id]
+    assert [e["approved"] for e in _events(stream, "approval_resolved")] == [counted]
+    assert gate.wait()[0] is counted
 
 
 def test_an_id_of_another_sub_agent_matches_nothing(
@@ -699,6 +727,23 @@ def test_the_details_of_a_question_below_carry_its_verdicts_under_the_names_used
         assert detail["items"][1]["judge_verdict"] is None
 
 
+@pytest.mark.parametrize("everything", [True, False], ids=["skip-permissions", "nothing-approved"])
+def test_its_own_page_learns_that_something_runs_unasked(
+    conversation: _Conversation, everything: bool
+) -> None:
+    """Skip-permissions was said to the conversation.  Somebody who writes to the sub-agent has to
+    see the warning too."""
+    top = conversation.workstream("a" * 32)
+    below = conversation.workstream("b" * 32, above=top)
+    top.auto_approve = everything
+    ws, _mock, request = make_replay_mocks()
+    ws.session = conversation.sessions["b" * 32]
+
+    [connected, *_rest] = _interactive_events_replay(ws, below, request)
+
+    assert (connected["type"], connected["skip_permissions"]) == ("connected", everything)
+
+
 def test_a_question_nests_under_the_task_call_of_each_level(
     three_levels: tuple[Any, Any, Any], conversation: _Conversation
 ) -> None:
@@ -713,6 +758,32 @@ def test_a_question_nests_under_the_task_call_of_each_level(
     # The pane takes ``::`` in a call id to mean a sub-agent's call.
     assert parent["items"][0]["call_id"] == "gggggggg:1::call_0"
     assert top["items"][0]["call_id"].endswith("::gggggggg:1::call_0")
+    # The card at the top has a row for the call of C that runs G, and the question belongs there.
+    assert "step_call_id" not in parent["items"][0]
+    assert top["items"][0]["step_call_id"] == c._name_above("task-g")
+
+
+def test_a_question_says_above_which_sub_agent_asks(
+    three_levels: tuple[Any, Any, Any], conversation: _Conversation
+) -> None:
+    """Its card names a tool, which the conversation may not even have, and two sub-agents can be
+    at work.  The one that asks is named on every level, not the one it works for."""
+    streams = [ui._register_listener() for ui in three_levels]
+    for ui in reversed(three_levels):
+        conversation.ask(ui, _call("call_0"))
+
+    askers = ["task of g", "task of c", None]
+    for ui, stream, expected in zip(
+        three_levels, streams, (askers, ["task of g", None], [None]), strict=True
+    ):
+        for shown in (
+            _events(stream, "approve_request"),
+            ui.pending_approval_cards(),
+            ui.serialize_pending_approval_details(),
+        ):
+            assert [question.get("asked_by") for question in shown] == expected
+    node = _events(WebUI._global_queue, "approve_request")
+    assert [event["detail"].get("asked_by") for event in node] == askers
 
 
 def test_a_sub_agents_own_steps_show_on_its_parents_stream_only(
@@ -733,7 +804,7 @@ def test_a_sub_agents_own_steps_show_on_its_parents_stream_only(
     g.on_stream_end()
     g.on_status({"prompt_tokens": 70, "completion_tokens": 5}, 1000, "")
 
-    assert _events(streams[p]) == []
+    assert [e["type"] for e in _events(streams[p])] == ["output_warning"]
     steps = _events(streams[c])
     assert [e["type"] for e in steps] == [
         "tool_pending",
@@ -754,8 +825,32 @@ def test_a_sub_agents_own_steps_show_on_its_parents_stream_only(
             assert call["call_id"] == "gggggggg:1::call_0"
             assert call["parent_call_id"] == "task-g"
         assert (step["agent_ws_id"], step["ws_id"]) == (g.ws_id, c.ws_id)
-    assert steps[-1]["parent_call_id"] == "task-g"
-    assert (steps[-1]["prompt_tokens"], steps[-1]["context_window"]) == (70, 1000)
+    # The reading comes with the first reply, so it can be the first to name the sub-agent.  A
+    # client that connects later gets it as well.
+    [replayed] = c._snapshot_agent_contexts()
+    for reading in (steps[-1], replayed):
+        assert (reading["parent_call_id"], reading["agent_ws_id"]) == ("task-g", g.ws_id)
+        assert (reading["prompt_tokens"], reading["context_window"]) == (70, 1000)
+
+
+def test_a_warning_from_further_down_stands_where_the_next_question_will(
+    three_levels: tuple[Any, Any, Any], conversation: _Conversation
+) -> None:
+    """The guard warns of what a sub-agent has just read, and the person who is asked next has to
+    know it.  Above, the row of that call is the one of the call that runs the sub-agent."""
+    p, c, g = three_levels
+    top, parent = p._register_listener(), c._register_listener()
+    c.approve_tools([{**_call("task-g", "task_agent"), "needs_approval": False}])
+
+    g.on_output_warning("call_0", {"risk_level": "high", "flags": ["prompt_injection"]})
+    conversation.ask(g, _call("call_1"))
+
+    [near], [far] = _events(parent, "output_warning"), _events(top, "output_warning")
+    assert (near["call_id"], near["parent_call_id"]) == ("gggggggg:0::call_0", "task-g")
+    assert (far["call_id"], far["parent_call_id"]) == ("cccccccc:1::task-g", "task-c")
+    assert (far["agent_ws_id"], far["flags"]) == (c.ws_id, ["prompt_injection"])
+    [card] = p.pending_approval_cards()
+    assert card["items"][0]["step_call_id"] == far["call_id"]
 
 
 def test_a_call_stopped_before_it_showed_changes_no_row_above(
@@ -793,6 +888,26 @@ def test_a_step_that_reports_no_result_of_its_own_ends_above_too(
     [result] = _events(stream, "tool_result")
     assert (result["call_id"], result["output"]) == ("cccccccc:1::call_0", "Found 2 tools")
     assert (result["accepted"], result["parent_call_id"]) == (True, "task-c")
+
+
+def test_a_sub_agents_call_of_another_ends_above_as_its_own_step(
+    three_levels: tuple[Any, Any, Any], conversation: _Conversation
+) -> None:
+    """Its result names the sub-agent one level further down, whose steps don't show here."""
+    p, c, g = three_levels
+    stream, own = p._register_listener(), c._register_listener()
+    p.auto_approve_tools = {"bash", "task_agent"}
+    assert c.approve_tools([_call("task-g", "task_agent")]) == (True, None)
+    assert g.approve_tools([_call("call_0")]) == (True, None)
+    g.on_tool_result("call_0", "bash", "found")
+
+    c.on_tool_turn_accepted("task-g", "task_agent", "the answer", agent_ws_id=g.ws_id)
+
+    [_step, settled] = _events(own, "tool_result")
+    assert (settled["call_id"], settled["agent_ws_id"]) == ("task-g", g.ws_id)
+    [result] = _events(stream, "tool_result")
+    assert (result["call_id"], result["output"]) == ("cccccccc:1::task-g", "the answer")
+    assert (result["parent_call_id"], result["agent_ws_id"]) == ("task-c", c.ws_id)
 
 
 def test_a_step_that_asks_nobody_is_announced_once(

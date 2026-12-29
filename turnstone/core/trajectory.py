@@ -326,7 +326,8 @@ class TurnMeta:
     generation / acting-principal tuple captured by the successful attempt) and
     ``"finish"`` (what ended the turn early, see :class:`EarlyFinish`) and, on
     ASSISTANT turns, ``"native_tokens"`` (the provider-native lane's replay cost, see
-    :data:`NATIVE_TOKENS_META_KEY`).
+    :data:`NATIVE_TOKENS_META_KEY`) and, on TOOL turns, ``"agent_ws_id"`` (the sub-agent
+    that the call ran).
     Two keys live in memory only, for the compactions of one run: ``"said"`` (what the user said, as
     turns: all that a summary quotes, a sub-agent's task in front, or on an ASSISTANT turn that they
     refused its calls) and ``"comment"`` (a USER turn typed with an approval, which adds to the
@@ -392,6 +393,15 @@ class Turn:
             # non-string value (e.g. a dict survived into the meta). Mirror the
             # meta decoders and degrade to None rather than crash a consumer.
             return None
+
+    @property
+    def agent_ws_id(self) -> str:
+        """The sub-agent that this TOOL turn's call ran, or ``""``.
+
+        A page finds the sub-agent and its steps by this id, never by the call's: some servers
+        number the calls of every reply from ``call_0``.  The model doesn't see it."""
+        raw = self.meta.extra.get("agent_ws_id")
+        return raw if isinstance(raw, str) else ""
 
     @property
     def early_finish(self) -> EarlyFinish | None:
@@ -582,6 +592,10 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
     pv = msg.get("_preview")
     if pv:
         meta.extra["preview"] = pv
+    # The sub-agent that ran for the call, for the frontend as well.
+    agent = msg.get("_agent_ws_id")
+    if agent:
+        meta.extra["agent_ws_id"] = agent
     # Per-message sender identity for shared workstreams (who actually sent this
     # user turn). Wire-invisible side channel — folded into the model-visible
     # content at :meth:`ChatSession._prepare_wire_messages` only when the
@@ -676,6 +690,8 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
     pv = turn.meta.extra.get("preview")
     if pv:
         msg["_preview"] = pv
+    if turn.agent_ws_id:
+        msg["_agent_ws_id"] = turn.agent_ws_id
     sndr = turn.meta.extra.get("sender")
     if sndr:
         msg["_sender"] = sndr
