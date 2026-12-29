@@ -11755,7 +11755,7 @@ class TestMetacognitiveBuffers:
                 "policy",
             ),
             (
-                "Denied by user: Approval timed out after 5s",
+                "Blocked: nobody answered the approval request within 5s, so this call did not run.",
                 "Approval timed out after 5s",
                 "timeout",
             ),
