@@ -41,5 +41,5 @@ def unescape(text: str) -> str:
 
 
 def as_one_line(text: str) -> str:
-    """*text* with its line breaks turned into spaces, as a card shows it."""
-    return " ".join(text.splitlines()).strip()
+    """*text* as a card shows it: on one line, and with U+FEFF, which nobody sees, named."""
+    return " ".join(text.splitlines()).strip().replace(chr(0xFEFF), "[U+FEFF]")

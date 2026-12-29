@@ -113,6 +113,9 @@ one workstream; each round owns a `cycle_id`, event, result, and verdict set.
 Remote clients resolve the exact round by `cycle_id` (or a member `call_id`).
 
 - The UI displays each tool's header and preview to the user.
+- A character that a reader couldn't see, because it turns the reading order or is
+  drawn as nothing, shows as its code point, such as `[U+2067]`, except where the
+  script uses it: Persian, Hindi and emoji, for example, keep their joiners.
 - Items where `needs_approval` is `False` (auto-approved tools) are shown
   but do not block execution.
 - Items where `needs_approval` is `True` require the user to accept or deny.

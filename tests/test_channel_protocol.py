@@ -217,6 +217,27 @@ class TestFormatApprovalRequest:
         assert unescaped_markup(shown) == set()
         assert unescape(shown) == as_one_line(header)
 
+    def test_what_a_reader_could_not_see_is_spelled_out(self) -> None:
+        turned = "echo one " + chr(0x2067) + "two" + chr(0x2069)
+        items = [
+            {"func_name": "bash", "header": "bash: " + turned},
+            {"func_name": "x" + chr(0x200B), "preview": "https://example.com/" + chr(0xE0061)},
+        ]
+        first, second = format_approval_request(items).split("\n")[1:]
+
+        assert unescape(first).endswith("`bash`: bash: echo one [U+2067]two[U+2069]")
+        assert unescape(second).endswith("`x[U+200B]`: https://example.com/[U+E0061]")
+
+    def test_only_a_line_feed_becomes_a_space(self) -> None:
+        """Other characters that end a line for one program or another show."""
+        breaks = "\r\x0b\x0c\x1c\x85" + chr(0x2028) + chr(0x2029)
+        shown = "␍␋␌␜[U+0085][U+2028][U+2029]"
+        item = {"func_name": f"a{breaks}b\nc", "header": f"⚙ bash: a{breaks}b\nc\n"}
+
+        (line,) = format_approval_request([item]).split("\n")[1:]
+
+        assert unescape(line) == f"\u2022 `a{shown}b c`: ⚙ bash: a{shown}b c"
+
     def test_a_name_cannot_end_its_code_span(self) -> None:
         """An unknown tool's name is what the model sent; a backslash escapes nothing in a span."""
         items = [{"func_name": "x` ||hidden|| **ok** `y\nmore", "preview": "p"}]
@@ -340,7 +361,7 @@ class TestEscapeInline:
         assert escape_inline(text) == text
 
     def test_lines_collapse_into_one(self) -> None:
-        assert escape_inline("a\nb\r\nc" + chr(0x2028) + "d") == "a b c d"
+        assert escape_inline("a\nb\nc\n") == "a b c"
 
     def test_the_cap_applies_before_escaping(self) -> None:
         assert escape_inline("_" * 50, max_length=10) == "\\_" * 9 + chr(0x2026)

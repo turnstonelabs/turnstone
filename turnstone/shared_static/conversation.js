@@ -30,31 +30,89 @@ export function stripAnsi(s) {
   );
 }
 
-// Control characters in the model's own words (a command, a preview, the full
-// call), shown rather than stripped: an escape sequence or carriage return
+// What a reader can't see: the characters that turn the reading order, and
+// those that are drawn as nothing or as a gap.  These are Unicode's
+// Default_Ignorable_Code_Point, and what browsers draw no better: the C1
+// controls, the line and paragraph separators, the empty braille cell, the
+// annotation marks and the object replacement character.  The terminal and the
+// chats have the same list and exceptions (turnstone/ui/colors.py).
+const _UNSEEN =
+  "\u0080-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f" +
+  "\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff" +
+  "\uffa0\ufff0-\ufffc\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}";
+const _RIGHT_TO_LEFT =
+  "\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}";
+const _NEAR = "[^" + _RIGHT_TO_LEFT + _UNSEEN + "\n]{0,40}";
+const _MARK = "[\u061c\u200e\u200f]";
+// Where ordinary writing has them, and they stay as they are.  Each is bound to
+// a character that is seen, so no row of them passes.
+const _ORDINARY = [
+  // A keycap, and the flags of England, Scotland and Wales.
+  "[#*0-9]\ufe0f\u20e3",
+  "\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}" +
+    "|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f}",
+  // After an emoji, or a letter of Asia or Africa: what joins it to the next
+  // one, keeps the two apart, or picks its form.
+  "(?![" + _UNSEEN + "\\s])" +
+    "[\u00a9\u00ae\u0590-\u1dff\u203c\u2049\u2122\u2139\u2190-\u{10ffff}]" +
+    "(?:\ufe0f\u200d|[\u034f\u180b-\u180f\u200b-\u200d\u2060\ufe00-\ufe0f])",
+  // After a Chinese character: the forms of it that Japanese names ask for.
+  "[\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{3ffff}][\u{e0100}-\u{e01ef}]",
+];
+// Near a letter of a script that runs from right to left, the marks that hold
+// punctuation, numbers and foreign words in their places.  One of them changes
+// the order in which numbers and signs are drawn, so only prose keeps them.
+const _MARKS_OF_PROSE = [
+  "[" + _RIGHT_TO_LEFT + "](?:" + _NEAR + _MARK + "){1,2}",
+  _MARK + "(?=" + _NEAR + "(?:" + _MARK + _NEAR + ")?[" + _RIGHT_TO_LEFT + "])",
+];
+const _orUnseen = (kept) =>
+  new RegExp(kept.join("|") + "|([" + _UNSEEN + "])", "gu");
+const _ORDINARY_OR_UNSEEN = _orUnseen(_ORDINARY);
+const _PROSE_OR_UNSEEN = _orUnseen(_ORDINARY.concat(_MARKS_OF_PROSE));
+
+// The tools whose preview is a task or a message and nothing else.  Any other
+// preview can hold a line that decides: a command, an address, or where a file
+// that is a link leads.
+const _PROSE_PREVIEWS = new Set([
+  "task_agent",
+  "spawn_workstream",
+  "send_to_workstream",
+  "notify",
+]);
+// The arguments that hold that text in the full call.
+const _PROSE_ARGUMENTS = new Set(["prompt", "initial_message", "message"]);
+
+// The model's own words (a command, a preview, the full call) with everything
+// shown that its reader couldn't see: an escape sequence or carriage return
 // could otherwise hide what follows it from the reader while a shell still
-// runs it.  Each becomes its Control Pictures symbol (ESC shows as U+241B);
-// line feed and tab stay as they are.  Tool output goes through stripAnsi.
-// The terminal client's show_controls (turnstone/ui/colors.py) shows the same
-// symbols, C1 controls as well, which some terminals act on, and lone
-// surrogates as U+FFFD, as a browser shows them anyway.
-function _showControls(text) {
-  return text.replace(
-    // eslint-disable-next-line no-control-regex
-    /[\x00-\x08\x0b-\x1f\x7f]/g,
-    (c) =>
-      String.fromCharCode(c === "\x7f" ? 0x2421 : 0x2400 + c.charCodeAt(0)),
-  );
+// runs it.  A control character becomes its Control Pictures symbol (ESC shows
+// as U+241B); line feed and tab stay as they are.  What has no symbol shows as
+// its code point, [U+2067]; `prose` keeps its direction marks.  Tool output
+// goes through stripAnsi.
+function _showControls(text, prose) {
+  return text
+    .replace(prose ? _PROSE_OR_UNSEEN : _ORDINARY_OR_UNSEEN, (seen, unseen) => {
+      if (!unseen) return seen;
+      const hex = unseen.codePointAt(0).toString(16).toUpperCase();
+      return "[U+" + hex.padStart(4, "0") + "]";
+    })
+    .replace(
+      // eslint-disable-next-line no-control-regex
+      /[\x00-\x08\x0b-\x1f\x7f]/g,
+      (c) =>
+        String.fromCharCode(c === "\x7f" ? 0x2421 : 0x2400 + c.charCodeAt(0)),
+    );
 }
 
 // A call's text as the cards show it (its command line, preview or approval
-// block): credentials redacted, then the model's control characters shown.
+// block): credentials redacted, then what a reader couldn't see shown.
 // `redacted` says whether redaction changed it, so a bash card can say part
 // of its command is hidden.
-export function convShownText(text) {
+export function convShownText(text, prose) {
   const raw = String(text == null ? "" : text);
   const hidden = redactCredentials(raw);
-  return { text: _showControls(hidden), redacted: hidden !== raw };
+  return { text: _showControls(hidden, prose), redacted: hidden !== raw };
 }
 
 // Structured `.msg.watch-result` card for a `watch_triggered` operator-context
@@ -905,7 +963,7 @@ export function buildConvRow(item, opts) {
   }
   const name = document.createElement("span");
   name.className = "conv-row-name";
-  name.textContent = item.func_name || "(unknown tool)";
+  name.textContent = convShownText(item.func_name).text || "(unknown tool)";
   if (item.auto_approved) {
     const auto = document.createElement("span");
     auto.className = "conv-row-auto";
@@ -971,7 +1029,10 @@ export function buildConvCmd(item) {
     // Redact credentials ONCE on the full text before splitting, rather than
     // running 7 regex sweeps per line (~2800 passes at 400 lines).
     const MAX_PREVIEW_LINES = 400;
-    const shown = convShownText(item.preview);
+    const shown = convShownText(
+      item.preview,
+      _PROSE_PREVIEWS.has(item.func_name),
+    );
     if (shown.redacted) redacted = true;
     let lines = shown.text.split("\n");
     const omitted = lines.length - MAX_PREVIEW_LINES;
@@ -1021,7 +1082,10 @@ export function buildConvCmd(item) {
 // Null when the item carries neither.
 export function buildConvApprovalPreview(item) {
   item = item || {};
-  const shown = convShownText(item.preview || item.header || "");
+  const shown = convShownText(
+    item.preview || item.header,
+    !!item.preview && _PROSE_PREVIEWS.has(item.func_name),
+  );
   if (!shown.text) return null;
   const frag = document.createDocumentFragment();
   const pre = document.createElement("pre");
@@ -1099,16 +1163,17 @@ export function buildConvVerdict(verdict, opts) {
     detail = document.createElement("div");
     detail.className = "conv-verdict-detail";
     detail.style.display = "none";
+    // A rule's sentence quotes the call, and the judge's words can.
     if (verdict.intent_summary) {
       const s = document.createElement("div");
       s.className = "conv-verdict-summary";
-      s.textContent = verdict.intent_summary;
+      s.textContent = _showControls(String(verdict.intent_summary));
       detail.appendChild(s);
     }
     if (verdict.reasoning) {
       const r = document.createElement("div");
       r.className = "conv-verdict-reasoning";
-      r.textContent = verdict.reasoning;
+      r.textContent = _showControls(String(verdict.reasoning));
       detail.appendChild(r);
     }
     const evidence = verdict.evidence || [];
@@ -1117,7 +1182,7 @@ export function buildConvVerdict(verdict, opts) {
       ev.className = "conv-verdict-evidence";
       for (const e of evidence) {
         const erow = document.createElement("div");
-        erow.textContent = "• " + e;
+        erow.textContent = "• " + _showControls(String(e));
         ev.appendChild(erow);
       }
       detail.appendChild(ev);
@@ -1284,13 +1349,10 @@ export function buildConvActions(opts) {
   actions.appendChild(deny);
 
   if (opts.alwaysLabel) {
-    const always = buildConvButton(
-      "always",
-      "Approve all",
-      kbd.always,
-      opts.alwaysLabel,
-    );
-    always.title = opts.alwaysLabel;
+    // It names what is allowed from now on: a resource by its address.
+    const label = convShownText(opts.alwaysLabel).text;
+    const always = buildConvButton("always", "Approve all", kbd.always, label);
+    always.title = label;
     if (opts.onAlways) wireConvAnswer(always, opts.onAlways);
     actions.appendChild(always);
   }
@@ -1690,17 +1752,17 @@ function _redactionNote(what) {
 }
 
 // One string as the full call shows it: redacted alone and by the name it is
-// under ("password": …), then its control characters shown.
+// under ("password": …), then what a reader couldn't see shown.
 function _redactArgumentString(key, value, state) {
   let hidden = redactCredentials(value);
   if (key !== null) hidden = redactNamedValue(key, hidden);
   if (hidden !== value) state.redacted = true;
-  return _showControls(hidden);
+  return _showControls(hidden, _PROSE_ARGUMENTS.has(key));
 }
 
 // The parsed arguments with every string redacted on its own, under its
 // nearest key, so no rule runs over text spanning two values and swallows a
-// neighbour.  Keys below the top level print as written.
+// neighbour.  Keys below the top level aren't redacted.
 function _redactArguments(value, key, state) {
   if (typeof value === "string") {
     return _redactArgumentString(key, value, state);
@@ -1726,8 +1788,11 @@ function _fullCallEntries(raw) {
   const entry = (key, value) => {
     const state = { redacted: false };
     const shown = _redactArguments(value, key, state);
+    // Printed, an object has its own keys in the text too.
     const text =
-      typeof shown === "string" ? shown : JSON.stringify(shown, null, 2);
+      typeof shown === "string"
+        ? shown
+        : _showControls(JSON.stringify(shown, null, 2));
     return { key, text, redacted: state.redacted };
   };
   let parsed;
