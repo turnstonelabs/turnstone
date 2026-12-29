@@ -762,6 +762,30 @@ class TestAttachVllmChatReasoningField:
         assert out[4] is msgs[4]
 
 
+def test_a_reload_shows_the_judges_verdict_and_not_the_rules(storage_backend) -> None:
+    """Also where both were stored in one second, which is all that their times tell."""
+    common = {
+        "ws_id": "ws-1",
+        "call_id": "call_0",
+        "func_name": "bash",
+        "func_args": "{}",
+        "intent_summary": "",
+        "confidence": 0.9,
+        "reasoning": "",
+        "evidence": "[]",
+        "judge_model": "",
+        "latency_ms": 0,
+    }
+    storage_backend.create_intent_verdict(
+        **common, verdict_id="v2", tier="heuristic", risk_level="low", recommendation="approve"
+    )
+    storage_backend.create_intent_verdict(
+        **common, verdict_id="v1", tier="llm", risk_level="high", recommendation="deny"
+    )
+    verdicts, _assessments = load_verdict_indexes("ws-1")
+    assert verdicts["call_0"]["recommendation"] == "deny"
+
+
 class TestLoadVerdictIndexesMerge:
     """load_verdict_indexes + the merge, against real storage — pins the
     vanishing-chip fix (failed-judge row must not hide a heuristic finding)

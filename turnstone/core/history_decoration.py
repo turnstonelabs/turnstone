@@ -39,7 +39,8 @@ def load_verdict_indexes(
     Returns ``(verdicts_by_call_id, assessments_by_call_id)``.
 
     ``verdicts_by_call_id`` keeps the newest intent verdict per call_id
-    (DESC ordering + first-seen-wins; LLM upgrade beats heuristic).
+    (DESC ordering + first-seen-wins), and the judge's rather than the
+    heuristic's: a quick judge answers in the second that both are stored under.
 
     ``assessments_by_call_id`` maps call_id → a SLOT
     ``{"heuristic": row|None, "llm": row|None}`` holding the newest row of
@@ -67,7 +68,8 @@ def load_verdict_indexes(
             return verdicts_by_call_id, assessments_by_call_id
         for v in storage.list_intent_verdicts(ws_id=ws_id, limit=10000):
             cid = v.get("call_id") or ""
-            if cid and cid not in verdicts_by_call_id:
+            shown = verdicts_by_call_id.get(cid)
+            if cid and (not shown or (v["tier"] == "llm" and shown["tier"] == "heuristic")):
                 verdicts_by_call_id[cid] = v
         for a in storage.list_output_assessments(ws_id=ws_id, limit=10000):
             cid = a.get("call_id") or ""

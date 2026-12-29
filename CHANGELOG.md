@@ -29,6 +29,9 @@ retired. See [the release process](docs/releasing.md).
   the new id too. A reply that gives two calls the same id runs them both; it used
   to end the turn with an error. Calls saved before keep their ids, so theirs can
   still be mixed up.
+- **A reload shows the judge's verdict, also from a quick judge.** Where the judge
+  answered within a second, the page could go back to the verdict of the built-in
+  rules after a reload.
 
 ## [2026-12-26]
 
