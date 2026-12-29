@@ -1132,6 +1132,44 @@ class TestConfigurablePatterns:
         assert "[REDACTED:test_secret]" in result.sanitized
         assert "SECRET_ABCDEF1234567890" not in result.sanitized
 
+    @pytest.mark.parametrize(
+        "category",
+        [
+            "prompt_injection",
+            "credentials",
+            "encoded_payloads",
+            "adversarial_urls",
+            "info_disclosure",
+        ],
+    )
+    def test_a_credential_pattern_in_any_category_leaves_the_other_redactions(self, category):
+        """The categories run one after another over one text, so what one of them redacts stays
+        redacted whichever of them an operator files a credential pattern under."""
+        import re
+
+        from turnstone.core.output_guard import OutputGuardPatternDef
+
+        own = OutputGuardPatternDef(
+            name="acme",
+            category=category,
+            risk_level="high",
+            compiled=re.compile(r"acme-[a-z0-9]{12,}"),
+            flag_name="acme_leak",
+            annotation="Output contains an Acme key.",
+            is_credential=True,
+            redact_label="acme",
+        )
+        patterns = _builtin_registry_patterns()
+        patterns = {**patterns, category: (*patterns.get(category, ()), own)}
+        text = "key sk-Zq4Rt8Lm9Kx7Pw3Bn5Vc2 for acme-7f3k9m2p8q4r\nDB_PASSWORD=swordfish-91\n"
+
+        r = evaluate_output(text, patterns=patterns)
+
+        assert r.sanitized == (
+            "key [REDACTED:api_key] for [REDACTED:acme]\nDB_PASSWORD=[REDACTED:secret]\n"
+        )
+        assert {"credential_leak", "acme_leak", "env_file_leak"} <= set(r.flags)
+
 
 class TestCamouflagedInjection:
     """Domain-camouflaged injection detection (arXiv:2605.22001).

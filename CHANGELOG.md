@@ -13,6 +13,16 @@ retired. See [the release process](docs/releasing.md).
 
 ## [2026-12-28]
 
+### Security
+
+- **An output-guard pattern of your own no longer undoes other redactions.** The
+  categories of patterns ran one after another, and each redacted the tool's own
+  text again. So a credential pattern filed under a category other than
+  Credentials either brought back what the built-in rules had redacted, such as
+  API keys and passwords, or was undone by them. The finding still said that
+  credentials had been redacted. Each category now redacts what the one before
+  it left.
+
 ### Fixed
 
 - **Long answers with code arrive whole in Discord and Slack.** Where a code
