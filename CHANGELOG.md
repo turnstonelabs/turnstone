@@ -75,6 +75,23 @@ retired. See [the release process](docs/releasing.md).
   quoted by itself in a compaction right after the answer, for instance when an
   earlier compaction had already replaced your request. When a watch or another
   notice woke the agent later, it read that message as still to do.
+- **A key or a click that was meant for something else no longer answers a
+  question about a tool call.** That could run the call.
+  - The cursor stays in the input line when a question comes, and the line stays
+    open: what you write there is your message, and you can send it once the
+    question is answered. While nothing is written or attached there, and the
+    only question is in view, Enter approves and Esc denies. The line says so. On
+    a touch screen, where Enter is a new line, it doesn't approve.
+  - y, n and a count on the buttons of a question and nowhere else.
+  - In a question's feedback field Enter approves only while nothing is written
+    there. With feedback, press a button; Esc still denies.
+  - For half a second after any question came or went, none takes an answer. A
+    key that is held down answers once and sends nothing. The Enter that ends a
+    word of an input method answers nothing.
+  - On a coordinator's page a new question takes the cursor to its head, not to
+    Approve, and only if nobody has it. Enter approves there, D and Esc deny, and
+    anything else you type goes into the input line. Shift+A counts on the two
+    buttons that approve.
 
 ## [2026-12-26]
 

@@ -1211,6 +1211,26 @@ export function buildConvWarning(assessment) {
   return chip;
 }
 
+// What comes too early was meant for what stood there before.  So a button
+// answers its question only half a second after the last time that any question
+// came or went: each may move the others, and another one under the pointer.
+const _ANSWER_DELAY_MS = 500;
+let _questionsMovedAt = -_ANSWER_DELAY_MS;
+
+export function convQuestionsMoved() {
+  _questionsMovedAt = performance.now();
+}
+
+// Make `btn` a button that answers a question.
+export function wireConvAnswer(btn, answer) {
+  // A click leaves the cursor where it is.  On the button, after a click that
+  // came too early, the first letter of a message could be an answer.
+  btn.addEventListener("mousedown", (e) => e.preventDefault());
+  btn.addEventListener("click", () => {
+    if (performance.now() - _questionsMovedAt >= _ANSWER_DELAY_MS) answer();
+  });
+}
+
 // One action button (.conv-btn--{role}).  role: "approve" | "always" | "deny".
 // kbdHint renders as a .conv-kbd chip -- the pane passes its OWN keybinding so
 // muscle memory is preserved (the look converges; the keys stay per-pane).
@@ -1258,8 +1278,9 @@ export function buildConvActions(opts) {
   spacer.className = "conv-actions-spacer";
   actions.appendChild(spacer);
 
+  convQuestionsMoved();
   const deny = buildConvButton("deny", "Deny", kbd.deny, "Deny");
-  if (opts.onDeny) deny.addEventListener("click", opts.onDeny);
+  if (opts.onDeny) wireConvAnswer(deny, opts.onDeny);
   actions.appendChild(deny);
 
   if (opts.alwaysLabel) {
@@ -1270,19 +1291,19 @@ export function buildConvActions(opts) {
       opts.alwaysLabel,
     );
     always.title = opts.alwaysLabel;
-    if (opts.onAlways) always.addEventListener("click", opts.onAlways);
+    if (opts.onAlways) wireConvAnswer(always, opts.onAlways);
     actions.appendChild(always);
   }
 
   const approve = buildConvButton("approve", "Approve", kbd.approve, "Approve");
-  if (opts.onApprove) approve.addEventListener("click", opts.onApprove);
+  if (opts.onApprove) wireConvAnswer(approve, opts.onApprove);
   actions.appendChild(approve);
 
   if (opts.withFeedback) {
     const fb = document.createElement("input");
     fb.type = "text";
     fb.className = "conv-feedback";
-    fb.placeholder = "feedback (optional)";
+    fb.placeholder = "feedback (optional): write it, then press Deny or Approve";
     actions.appendChild(fb);
   }
   return actions;
@@ -1608,23 +1629,18 @@ export function restoreConvFullCalls(root, captured) {
   }
 }
 
-// While a call awaits approval, both panes read Enter as approve and Escape as
-// deny.  A key aimed at a control in the transcript is that control's: Enter
-// on a button, link, disclosure, select or role=button element (rendered
-// markdown's image placeholder is one) runs it, and Escape on a full call or a
-// "show all" does nothing, so neither key decides the call from there.
-// True when the approval shortcuts should leave `key` alone.  A text field is
-// not such a control: the interactive pane's feedback field approves on
-// Enter.
-const _ENTER_CONTROLS = 'button, a[href], summary, select, [role="button"]';
-const _READING_CONTROLS =
-  ".conv-row-full, .conv-row-full-toggle, .conv-result-expand";
-
-export function convKeyBelongsToControl(key, el) {
-  if (!el || typeof el.closest !== "function") return false;
-  if (key === "Enter") return !!el.closest(_ENTER_CONTROLS);
-  if (key === "Escape") return !!el.closest(_READING_CONTROLS);
-  return false;
+// A key answers a question by pressing the button it stands for in the
+// question's row (`actions`): "approve", "always" or "deny", or none.  The
+// panes call this only for keys pressed where they can be meant for the
+// question.  A key that an input method takes, such as the Enter that ends a
+// word, answers nothing (229: in a browser that ends the word before it reports
+// the key).  Neither does a key that is still held down: the browser reports
+// it again and again, to the button that has the focus as well.
+export function pressConvAnswer(e, actions, role) {
+  if (e.isComposing || e.keyCode === 229) return;
+  const button = role && actions.querySelector('[data-role="' + role + '"]');
+  if (button || (e.repeat && e.key === "Enter")) e.preventDefault();
+  if (button && !e.repeat) button.click();
 }
 
 // Whether an automatic focus move would take focus from no one: nothing has

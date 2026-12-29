@@ -218,6 +218,7 @@ if (surface === 'interactive') {
     this.el = document.createElement('div'); this.messagesEl = document.createElement('div');
     this.el.appendChild(this.messagesEl); html.appendChild(this.el);
     this.inputEl = document.createElement('textarea'); this.sendBtn = document.createElement('button');
+    this.composer = {setSendBlocked() {}};
   };
   pane = new InteractivePane(wsId, {base: '/node/lab'});
   pane.isNearBottom = () => false;

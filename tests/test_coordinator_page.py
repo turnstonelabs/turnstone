@@ -134,12 +134,9 @@ def test_coordinator_js_exposes_inline_approval_helpers():
 
 
 def test_coordinator_js_approval_keyboard_shortcuts():
-    """Step 7 designer P2 (the console twin of the interactive.js fix): a pending
-    tool-batch's kbd hints (Enter approve / D deny / Shift+A approve-all) must
-    actually fire.  Pane-owned keydown on `root` routing to _resolveBatchAction
-    via _currentPendingBatch (the last un-resolved pending batch), with a focus
-    guard (don't hijack composer typing) and the disabled-button double-fire guard.
-    Asserts string presence only (no JS framework for coord.js)."""
+    """The keys of a pending tool-batch (Enter approve / D deny / Shift+A
+    approve-all) are a pane-owned keydown on `root`; what they do, and where, is
+    executed in test_accidental_approvals_js.py.  Asserts string presence only."""
     from pathlib import Path
 
     body = (
@@ -155,17 +152,10 @@ def test_coordinator_js_approval_keyboard_shortcuts():
     assert body.count("{ signal: rootListeners.signal }") == 2
     destroy = _extract_braced(body, "  function destroy() {")
     assert "rootListeners.abort();" in destroy
-    assert "function _currentPendingBatch()" in body, (
-        "the keydown must resolve the current pending batch (not a stale/resolved one)"
-    )
-    # The double-fire guard: skip a batch whose actions are already disabled.
-    assert "btn.disabled) continue" in body
-    # Routes the three verbs to the existing resolve path.
+    # The buttons that the keys press route the three verbs to the resolve path.
     assert "_resolveBatchAction(batch, true, false)" in body  # Enter -> approve
     assert "_resolveBatchAction(batch, false, false)" in body  # D/Esc -> deny
     assert "_resolveBatchAction(batch, true, true)" in body  # Shift+A -> approve-all
-    # Focus guard so the keys never hijack composer/input typing.
-    assert 'ae.tagName === "TEXTAREA"' in body and "ae.isContentEditable" in body
     # Child approves must round-trip through the routing proxy at
     # /v1/api/route/workstreams/{ws_id}/approve — the bare
     # /v1/api/workstreams/.../approve path only works for the
@@ -1160,10 +1150,9 @@ def test_coordinator_js_status_bar_approval_chip():
     transcript at every place that state can change: a pending batch paint
     (either return path, gated on ``opts.pending`` so a history render's
     per-batch calls never scan the transcript), the resolve morph, and the
-    history wipe.  The click targets ``_currentPendingBatch`` — the SAME
-    batch the keyboard shortcuts act on — and focuses its head, never an
-    action button.  Asserts string presence only (no JS framework for
-    coord.js)."""
+    history wipe.  The click targets ``_currentPendingBatch`` and focuses its
+    head, never an action button.  Asserts string presence only (no JS
+    framework for coord.js)."""
     from pathlib import Path
 
     from tests._js_harness_helpers import extract_braced
@@ -1175,11 +1164,6 @@ def test_coordinator_js_status_bar_approval_chip():
     assert 'id: "coord-sb-approval",' in body
     assert 'class: "warn-chip ws-sb-approval",' in body
     assert "_revealPendingApproval();" in body, "the chip click must route to the reveal"
-    # The chip is a button INSIDE root, which carries the approval keydown
-    # handler: without a guard, Enter on the focused chip approves the batch.
-    assert "if (ae && ae === sbApprovalEl) return;" in body, (
-        "the approval keydown handler must ignore keys originating on the chip"
-    )
     sync = extract_braced(body, "function _syncApprovalChip() {")
     assert '".conv-batch.conv-batch--pending"' in sync, (
         "the count must derive from the transcript's pending batches"
@@ -1208,14 +1192,14 @@ def test_coordinator_js_status_bar_approval_chip():
     assert wipe < render.index("_syncApprovalChip();", wipe), (
         "the history wipe must recount (a history render never paints a pending batch)"
     )
-    # Click target == keyboard target, and that target must really be pending.
+    # The click's target must really be pending.
     current = extract_braced(body, "function _currentPendingBatch() {")
     assert 'if (!b.classList.contains("conv-batch--pending")) continue;' in current, (
         "a resolved batch keeps data-needs-approval on its rows and has no button, "
         "so without the class check it outranks an older still-pending batch"
     )
     reveal = extract_braced(body, "function _revealPendingApproval() {")
-    assert "_currentPendingBatch()" in reveal, "click target must equal the keyboard target"
+    assert "_currentPendingBatch()" in reveal
     assert "setConvBatchExpanded(batch, true, { blocker: true });" in reveal
     assert "StatusBar.scrollToApprovalTarget(batch);" in reveal
     assert "focusConvBatchHead(batch);" in reveal, (
