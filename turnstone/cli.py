@@ -407,8 +407,10 @@ class TerminalUI(SessionUI):
                 item = _shown(raw)
                 header = item.get("header") or item.get("func_name", "")
                 if item.get("error"):
+                    # It can quote the call, so what follows a line break stands further in.
+                    error = item["error"].replace("\n", "\n      ")
                     lines.append(f"  {red(header)}\n")
-                    lines.append(f"  {red(item['error'])}\n")
+                    lines.append(f"  {red(error)}\n")
                 else:
                     lines.append(f"  {yellow(header)}\n")
                 if item.get("preview"):

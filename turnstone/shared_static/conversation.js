@@ -1075,24 +1075,32 @@ export function buildConvCmd(item) {
 }
 
 // What a call awaiting approval does, as the coordinator's children tree
-// shows it: its preview, or its header line when it has none (a one-line
-// bash command), shown as the cards show it.  Whole, not cut at the cards'
+// shows it: its header line above its preview, or alone when it has none (a
+// one-line bash command), shown as the cards show it.  Only the header has the
+// path of a file change or the skill of a task.  Whole, not cut at the cards'
 // line count: the block has no full call to open, and its box scrolls.  A
 // bash call whose text redaction changed says part of the command is hidden.
 // Null when the item carries neither.
 export function buildConvApprovalPreview(item) {
   item = item || {};
-  const shown = convShownText(
-    item.preview || item.header,
-    !!item.preview && _PROSE_PREVIEWS.has(item.func_name),
+  const header = convShownText(item.header);
+  const preview = convShownText(
+    item.preview,
+    _PROSE_PREVIEWS.has(item.func_name),
   );
-  if (!shown.text) return null;
+  if (!header.text && !preview.text) return null;
   const frag = document.createDocumentFragment();
+  if (header.text && preview.text) {
+    const line = document.createElement("div");
+    line.className = "conv-row-cmd";
+    line.textContent = header.text;
+    frag.appendChild(line);
+  }
   const pre = document.createElement("pre");
   pre.className = "approval-preview";
-  pre.textContent = shown.text;
+  pre.textContent = preview.text || header.text;
   frag.appendChild(pre);
-  if (shown.redacted && item.func_name === "bash") {
+  if ((header.redacted || preview.redacted) && item.func_name === "bash") {
     frag.appendChild(_redactionNote("command"));
   }
   return frag;

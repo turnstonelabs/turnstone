@@ -516,6 +516,31 @@ assert(!banner.includes(key) && !banner.includes(ESC) && banner.includes(ch(0x24
     )
 
 
+def test_child_approval_block_shows_a_calls_header_above_its_preview() -> None:
+    """The preview of a file change has no path, and that of a task no skill."""
+    _child_approval_block(
+        r"""
+const call = (id, name, header, preview) => ({call_id: id, func_name: name, needs_approval: true,
+  header, preview});
+const items = [
+  call('c1', 'write_file', '⚙ write_file: /srv/site/index.html', '    <p>hello</p>'),
+  call('c2', 'task_agent', '⚙ task_agent (autonomous agent, skill: deploy)', '    Ship it.'),
+  call('c3', 'bash', '⚙ bash: make', ''),
+];
+const block = renderApprovalBlock({ws_id: 'ws-1', name: 'child'}, {call_id: 'c1', items});
+const stacked = block.querySelectorAll('.approval-sub-item');
+const parts = el => ['.conv-row-cmd', '.approval-preview'].map(selector => el.querySelectorAll(selector)
+  .filter(part => el !== block || !stacked.some(sub => sub.contains(part))).map(text));
+const shown = [block, ...stacked].map(parts);
+assert(JSON.stringify(shown) === JSON.stringify([
+  [['⚙ write_file: /srv/site/index.html'], ['    <p>hello</p>']],
+  [['⚙ task_agent (autonomous agent, skill: deploy)'], ['    Ship it.']],
+  [[], ['⚙ bash: make']],
+]), JSON.stringify(shown));
+"""
+    )
+
+
 def test_open_full_calls_survive_a_rebuild() -> None:
     _builders(
         r"""

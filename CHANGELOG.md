@@ -120,6 +120,19 @@ retired. See [the release process](docs/releasing.md).
   is left out, with the reason. In the terminal, the line that asks for the
   approval now names a call only when its name is a single word; the card above
   it always does.
+- **A question shows commands, values and tasks whole.** A watch showed only the
+  first line of its command, and the values given to an MCP tool, a web search,
+  the question put to a web page and the prompt of a task agent were cut after
+  200 or 300 characters. The terminal and the coordinator's list of its
+  workstreams show nothing but that text. It now holds all of them, and that
+  list shows the header too, with the path of a file change. An edit shows each
+  line in one piece, says when it adds or removes the line break at the end,
+  and says which line it changes when `near_line` picks one of several places.
+  Where a header or the list of a `spawn_batch` still shortens a text, it says how
+  much is left out. A line break in a value, a path or the description of a skill
+  no longer starts a line of the card's own. Settings such as the number of polls
+  of a watch or the model of a new workstream, and the text of a skill that is
+  created or changed, are still only in the web UI's full call.
 
 ## [2026-12-26]
 
