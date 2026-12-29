@@ -135,11 +135,34 @@ _RE_ENV_SECRET_LINE = re.compile(
     r"([A-Z_0-9](?<![A-Z_0-9]{2})"
     r"(?:(?<=[A-Z])[A-Z_0-9]++|(?<=[_0-9])[_0-9]*+[A-Z][A-Z_0-9]++))=\S+"
 )
+_ENV_SECRET_WORDS = r"(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|DSN|KEY)"
+_ENV_SECRET_URLS = r"(?:DATABASE_URL|TURNSTONE_DB_URL|DB_URL)"
 _RE_ENV_SECRET_KEY = re.compile(
-    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|DSN)(?:_|$)"
-    r"|(?:^|_)KEY(?:_|$)"
-    r"|^(?:DATABASE_URL|TURNSTONE_DB_URL|DB_URL)$",
+    r"(?:^|_)" + _ENV_SECRET_WORDS + r"(?:_|$)|^" + _ENV_SECRET_URLS + r"$",
     re.IGNORECASE,
+)
+# A secret inside a harmless key's value.  With no whitespace between two
+# assignments, as in a compact JSON list of them or a NUL-separated
+# environment, the line rule above takes the second for part of the first
+# one's value.  Group 1 is a key that _env_key_is_secret accepts, its "=" and
+# an opening quote, and group 2 is the value.  A "." in front makes it a
+# constant in code instead: ``S.KEY_LOADING="loading"``.  Whitespace may be far
+# off in such text, so this value also ends at a quote, a NUL, an escaped line
+# break or tab, a closing tag, or a separator with another assignment right
+# behind it.  In a form body or one line of CSV none of these may come, so one
+# of over 300 characters ends at its first delimiter.  A quote after the "="
+# opens a value only when a character that can't follow a closing quote comes
+# next: ``"DB_PASSWORD=","TZ=UTC"`` sets nothing.  The lookahead for the "="
+# keeps a long run of keywords with none linear.
+_ENV_VALUE_PART = (
+    r"(?:[^\s\"'\\\0<,;&|]|<(?!/)|[,;&|](?![A-Z_][A-Z_0-9]+=)|\\++(?![\"'nrt0]|u00[01]))"
+)
+_RE_ENV_SECRET_IN_VALUE = re.compile(
+    r"((?<![A-Z_0-9.])(?=[A-Z_0-9]++=)"
+    r"(?:(?:[A-Z_0-9]*_|[_0-9]*)" + _ENV_SECRET_WORDS + r"(?:_[A-Z_0-9]*)?"
+    r"|[_0-9]*" + _ENV_SECRET_URLS + r")="
+    r"(?:\\*[\"'](?=[^\s\"'\\\0,;:&|<>)\]}]))?)"
+    r"(" + _ENV_VALUE_PART + r"{1,300}+(?!" + _ENV_VALUE_PART + r")|[^\s\"'\\\0<>,;&|]++)"
 )
 
 
@@ -162,17 +185,25 @@ def _is_redaction_marker(text: str, start: int, end: int) -> bool:
     return _RE_REDACTION_MARKER.fullmatch(text, start, end) is not None
 
 
+def _env_secret_values(text: str) -> Iterator[tuple[int, int]]:
+    """Where each value under a secret-bearing env key starts and ends."""
+    for m in _RE_ENV_SECRET_LINE.finditer(text):
+        start, end = m.end(1) + 1, m.end()
+        if _env_key_is_secret(m.group(1)):
+            yield start, end
+        else:
+            yield from (s.span(2) for s in _RE_ENV_SECRET_IN_VALUE.finditer(text, start, end))
+
+
 def _has_env_secret(text: str) -> bool:
-    # A match's value runs from after its "=" to its end.
-    return any(
-        _env_key_is_secret(m.group(1)) and not _is_redaction_marker(text, m.end(1) + 1, m.end())
-        for m in _RE_ENV_SECRET_LINE.finditer(text)
-    )
+    return any(not _is_redaction_marker(text, *value) for value in _env_secret_values(text))
 
 
 def _redact_env(m: re.Match[str]) -> str:
     key = m.group(1)
-    return key + "=[REDACTED:secret]" if _env_key_is_secret(key) else m.group()
+    if _env_key_is_secret(key):
+        return key + "=[REDACTED:secret]"
+    return _RE_ENV_SECRET_IN_VALUE.sub(r"\1[REDACTED:secret]", m.group())
 
 
 # Keys, matched without regard to case, whose value of eight or more characters

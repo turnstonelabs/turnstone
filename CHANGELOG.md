@@ -22,6 +22,12 @@ retired. See [the release process](docs/releasing.md).
   API keys and passwords, or was undone by them. The finding still said that
   credentials had been redacted. Each category now redacts what the one before
   it left.
+- **The output guard finds a password behind a harmless setting.** With no
+  whitespace between assignments, as in a compact JSON list of environment
+  variables or in `/proc/<pid>/environ`, the first name's value ran to the next
+  whitespace and took the others with it. So the value of a `DB_PASSWORD` behind
+  `LANG=C` reached the model without a finding. The guard now reads on inside a
+  harmless value, and the browser's copy of the rules does the same.
 
 ### Fixed
 

@@ -528,15 +528,21 @@ def test_redaction_is_linear_in_a_long_run(text, expected) -> None:
         ("9KEY=x", "9KEY=[REDACTED:secret]"),
         ("_DATABASE_URL=x", "_DATABASE_URL=[REDACTED:secret]"),
         ("ABC_def_TOKEN=x y", "ABC_def_TOKEN=[REDACTED:secret] y"),
+        ("API_KEY_2=x", "API_KEY_2=[REDACTED:secret]"),
+        ("DB_URL=x", "DB_URL=[REDACTED:secret]"),
         ("MONKEY=banana", "MONKEY=banana"),
+        ("TOKENS=4", "TOKENS=4"),
+        ("MY_DB_URL=x", "MY_DB_URL=x"),
     ],
 )
-def test_an_env_key_names_a_secret_from_any_start_of_its_run(text, expected) -> None:
+@pytest.mark.parametrize("before", ["", "LANG=C;"])
+def test_an_env_key_names_a_secret_from_any_start_of_its_run(text, expected, before) -> None:
     # The env rule takes a whole run of key characters at once.  A run that
     # starts with "_" or digits names a secret as its letters do, as it did when
-    # a match could start at any letter.
-    assert redact_credentials(text) == expected
-    assert ("env_file_leak" in evaluate_output(text).flags) == (expected != text)
+    # a match could start at any letter.  The names behind a harmless one are
+    # the same.
+    assert redact_credentials(before + text) == before + expected
+    assert ("env_file_leak" in evaluate_output(before + text).flags) == (expected != text)
 
 
 def test_a_cut_off_private_key_runs_to_the_next_begin() -> None:
@@ -644,6 +650,104 @@ _SECRET_SAMPLES = pytest.mark.parametrize(
 )
 
 
+# A constant's name can end in a secret word.
+CODE_CONSTANTS = 'S.IDLE="idle",S.KEY_LOADING="keyLoading",S.PARSED="parsed"'
+
+_PUNCTUATED = "x9,K;q&z|w!7<k>"
+# A secret behind a harmless name, with no whitespace between them, and what the guard leaves of it.
+ENV_RUNS = {
+    "list": (
+        json.dumps(["LANG=C", f"DB_PASSWORD={_PUNCTUATED}", "TZ=UTC"], separators=(",", ":")),
+        '["LANG=C","DB_PASSWORD=[REDACTED:secret]","TZ=UTC"]',
+    ),
+    "list-of-reprs": (
+        f"['LANG=C','DB_PASSWORD={_PUNCTUATED}','TZ=UTC']",
+        "['LANG=C','DB_PASSWORD=[REDACTED:secret]','TZ=UTC']",
+    ),
+    "list-with-unicode-escapes": (
+        r'["LANG=C","DB_PASSWORD=x9,K\u0026z\u003ck\u003e7","TZ=UTC"]',
+        '["LANG=C","DB_PASSWORD=[REDACTED:secret]","TZ=UTC"]',
+    ),
+    "list-in-a-json-string": (
+        json.dumps(f'["LANG=C","DB_PASSWORD={_PUNCTUATED}","TZ=UTC"]'),
+        r'"[\"LANG=C\",\"DB_PASSWORD=[REDACTED:secret]\",\"TZ=UTC\"]"',
+    ),
+    "lines-in-a-json-string": (
+        json.dumps({"text": f"LANG=C\nDB_PASSWORD={_PUNCTUATED}\nTZ=UTC\n"}).replace(" ", ""),
+        r'{"text":"LANG=C\nDB_PASSWORD=[REDACTED:secret]\nTZ=UTC\n"}',
+    ),
+    "nul-separated": (
+        f"LANG=C\0DB_PASSWORD={_PUNCTUATED}\0TZ=UTC\0",
+        "LANG=C\0DB_PASSWORD=[REDACTED:secret]\0TZ=UTC\0",
+    ),
+    "nul-separated-in-a-json-string": (
+        json.dumps(f"LANG=C\0DB_PASSWORD={_PUNCTUATED}\0TZ=UTC\0"),
+        r'"LANG=C\u0000DB_PASSWORD=[REDACTED:secret]\u0000TZ=UTC\u0000"',
+    ),
+    "commas": (
+        "LANG=C,DB_PASSWORD=swordfish-91,TZ=UTC",
+        "LANG=C,DB_PASSWORD=[REDACTED:secret],TZ=UTC",
+    ),
+    "semicolons": (
+        "LANG=C;DB_PASSWORD=swordfish-91;TZ=UTC",
+        "LANG=C;DB_PASSWORD=[REDACTED:secret];TZ=UTC",
+    ),
+    "form-body": (
+        "LANG=C&DB_PASSWORD=swordfish-91&TZ=UTC",
+        "LANG=C&DB_PASSWORD=[REDACTED:secret]&TZ=UTC",
+    ),
+    # Nothing but its length tells that this value ends at the first "&".
+    "long-form-body": (
+        "PAGE=1&SORT_KEY=name" + "&column=wide" * 30,
+        "PAGE=1&SORT_KEY=[REDACTED:secret]" + "&column=wide" * 30,
+    ),
+    "database-url": (
+        "LANG=C,DATABASE_URL=sqlite:///var/app.db,TZ=UTC",
+        "LANG=C,DATABASE_URL=[REDACTED:secret],TZ=UTC",
+    ),
+    "tags": (
+        "<e>LANG=C</e><e>DB_PASSWORD=swordfish-91</e><e>TZ=UTC</e>",
+        "<e>LANG=C</e><e>DB_PASSWORD=[REDACTED:secret]</e><e>TZ=UTC</e>",
+    ),
+    "quoted-value": (
+        "LANG=C;DB_PASSWORD='swordfish-91';TZ=UTC",
+        "LANG=C;DB_PASSWORD='[REDACTED:secret]';TZ=UTC",
+    ),
+    "two-secrets": (
+        '["LANG=C","DB_PASSWORD=swordfish-91","TZ=UTC","SMTP_PASSWORD=copper-94"]',
+        '["LANG=C","DB_PASSWORD=[REDACTED:secret]","TZ=UTC","SMTP_PASSWORD=[REDACTED:secret]"]',
+    ),
+}
+
+
+@pytest.mark.parametrize("mode", ["builtin", "configurable"])
+@pytest.mark.parametrize(("text", "redacted"), ENV_RUNS.values(), ids=ENV_RUNS)
+def test_a_harmless_name_does_not_hide_the_secrets_behind_it(text, redacted, mode) -> None:
+    patterns = _builtin_registry_patterns() if mode == "configurable" else None
+    r = evaluate_output(text, patterns=patterns)
+    assert r.sanitized == redacted
+    assert r.flags == ["credential_leak", "env_file_leak"]
+    assert evaluate_output(redacted, patterns=patterns).flags == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '["LANG=C","DB_PASSWORD=","TZ=UTC"]',
+        '["LANG=C","DB_PASSWORD="]',
+        '{"env":["LANG=C","DB_PASSWORD="]}',
+        r'{"run":"LANG=C;DB_PASSWORD=\"\";run"}',
+        "['LANG=C','DB_PASSWORD=']",
+        "LANG=C,DB_PASSWORD=,TZ=UTC",
+        '["LANG=C","MONKEY=banana","TZ=UTC"]',
+        CODE_CONSTANTS,
+    ],
+)
+def test_an_unset_password_behind_a_harmless_name_is_no_leak(text) -> None:
+    r = evaluate_output(text)
+    assert r.flags == [] and r.sanitized is None
+
+
 @pytest.mark.parametrize("mode", ["builtin", "configurable"])
 class TestRedactedValues:
     """A value a redaction already replaced holds no secret, so reading it again flags nothing.
@@ -707,6 +811,10 @@ def test_both_modes_flag_and_redact_a_secret_alike(text) -> None:
         "postgresql://u:[REDACTED:password]@h " * 10_000,
         '"password": "[REDACTED:secret]", ' * 10_000,
         "API_KEY=[REDACTED:secret]\n" * 10_000,
+        "LANG=C" + ",API_KEY=[REDACTED:secret]" * 10_000,
+        '"LANG=C",' * 30_000,
+        "LANG=C,API_KEY=" + "\\" * 300_000 + '"',
+        "LANG=C," + "KEY_" * 75_000,
         '"password": "' + "a" * 300_000,
         '"password":"' * 30_000,
     ],
@@ -717,6 +825,10 @@ def test_both_modes_flag_and_redact_a_secret_alike(text) -> None:
         "redacted-passwords",
         "redacted-json",
         "redacted-env",
+        "redacted-env-run",
+        "harmless-env-run",
+        "backslashes",
+        "keywords-without-an-equals-sign",
         "unterminated-json",
         "json-openings",
     ],
