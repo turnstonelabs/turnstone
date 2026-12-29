@@ -99,6 +99,10 @@ retired. See [the release process](docs/releasing.md).
   beginning. Only an `n` or `no` in front is left out. What you type before the
   question is there is no answer any more: the terminal throws it away, half a line
   too, says so, and asks once you have stopped typing for half a second.
+- **When nobody answers a question about a tool call in time, the model no longer
+  reads that the user denied it.** It told people that they had refused something
+  they never saw. It now reads that nobody answered and that the call did not run.
+  This concerns servers with `tools.approval_timeout_seconds` set.
 
 ## [2026-12-26]
 
