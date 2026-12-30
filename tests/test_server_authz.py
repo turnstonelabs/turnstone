@@ -3854,13 +3854,20 @@ class TestWatchRoutesFollowWorkstreamAccess:
             )
         return storage
 
+    # Trusted-team callers: the tests' assertions encode cluster-wide view of
+    # unfiled workstreams (an outsider reads a project-less watch), which is
+    # exactly what workstreams.view_all grants.  Migration 092 gives every
+    # role the flag; these minted tokens stand in for role holders, so they
+    # carry it explicitly (no backdoor — the flag is never implied).
+    _TRUSTED_PERMS = frozenset({"workstreams.view_all"})
+
     @staticmethod
     def _listed(
         client: TestClient, user: str, *, scopes: frozenset[str], query: str = ""
     ) -> set[str]:
         resp = client.get(
             f"/v1/api/watches{query}",
-            headers=_auth(user, scopes=scopes, permissions=frozenset()),
+            headers=_auth(user, scopes=scopes, permissions=TestWatchRoutesFollowWorkstreamAccess._TRUSTED_PERMS),
         )
         assert resp.status_code == 200, resp.text
         return {watch["watch_id"] for watch in resp.json()["watches"]}
@@ -3870,7 +3877,7 @@ class TestWatchRoutesFollowWorkstreamAccess:
         return client.post(
             f"/v1/api/watches/{watch_id}/cancel",
             json={},
-            headers=_auth(user, scopes=scopes, permissions=frozenset()),
+            headers=_auth(user, scopes=scopes, permissions=TestWatchRoutesFollowWorkstreamAccess._TRUSTED_PERMS),
         )
 
     def test_node_list_leaves_out_watches_the_caller_cannot_reach(self, app_client) -> None:
@@ -3896,7 +3903,7 @@ class TestWatchRoutesFollowWorkstreamAccess:
         self._seed(client)
         resp = client.get(
             "/v1/api/watches?ws_id=secret-ws",
-            headers=_auth("outsider", scopes=self._READ, permissions=frozenset()),
+            headers=_auth("outsider", scopes=self._READ, permissions=self._TRUSTED_PERMS),
         )
         assert resp.status_code == 403
         assert "aa11" not in resp.text
@@ -3952,7 +3959,7 @@ class TestWatchRoutesFollowWorkstreamAccess:
         assert self._listed(client, "member-user", scopes=self._READ) == set()
         resp = client.get(
             "/v1/api/watches?ws_id=secret-ws",
-            headers=_auth("member-user", scopes=self._READ, permissions=frozenset()),
+            headers=_auth("member-user", scopes=self._READ, permissions=self._TRUSTED_PERMS),
         )
         assert resp.status_code == 503
         resp = self._cancel(client, "member-user", "aa11", scopes=self._WRITE)

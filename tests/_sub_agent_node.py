@@ -294,7 +294,16 @@ def headers(user_id: str = "alice") -> dict[str, str]:
         user_id=user_id,
         scopes=frozenset({"read", "write", "approve"}),
         permissions=frozenset(
-            {"tools.approve", "workstreams.create", "workstreams.close", "conversation.modify"}
+            {
+                "tools.approve",
+                "workstreams.create",
+                "workstreams.close",
+                "conversation.modify",
+                # Trusted-team harness: the flag is granted explicitly (never
+                # implied) so tests exercise the sub-agent rules, not the
+                # exclusive-mode unfiled-workstream gate.
+                "workstreams.view_all",
+            }
         ),
         source="test",
         secret=SECRET,

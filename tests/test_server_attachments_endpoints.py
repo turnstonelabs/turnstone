@@ -45,6 +45,10 @@ def _make_jwt(user_id: str, scopes: frozenset[str] = frozenset({"read", "write"}
         source="test",
         secret=_TEST_JWT_SECRET,
         audience=JWT_AUD_SERVER,
+        # Trusted-team fixture: the flag is granted explicitly (never implied
+        # by scopes) so the tests' cross-user/unowned-workstream assertions
+        # describe visibility rules, not the exclusive-mode gate.
+        permissions=frozenset({"workstreams.view_all"}),
     )
 
 
