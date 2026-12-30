@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.metadata
 import logging
 import os
 import shutil
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+from packaging.version import Version
 
 
 def stop_loop_thread(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
@@ -215,6 +217,31 @@ logging.raiseExceptions = False
 # the whole run (a leaked event loop / server that never stops). This grace
 # lets a legitimately-finishing quick daemon settle before we judge a leak.
 _THREAD_LEAK_GRACE = 5.0
+
+# From anyio 4.17 the asyncio worker threads are one pool for the whole process,
+# and an idle worker stays for 10 seconds. Before, a worker stopped with its
+# event loop. Left alone, the check below would take the idle worker that a
+# request for a file leaves behind for a leak. It would also miss a real one: a
+# worker left over from an earlier test counts as there before the test, so a
+# test could leave it busy in a job unseen. So an idle worker leaves at once
+# here, and as before only a worker that is still busy outlives its test.
+# anyio has no public setting for this time, so this writes to the pool itself.
+# If a later anyio renames the pool or its setting, the suite stops here.
+_ANYIO_WORKER_IDLE_TIME = 0.05
+
+
+def _let_idle_anyio_workers_leave() -> None:
+    if Version(importlib.metadata.version("anyio")) < Version("4.17"):
+        return  # no pool yet: a worker stops with its event loop
+    from anyio._backends import _asyncio
+
+    pool = _asyncio._threadpool
+    if not hasattr(pool, "max_idle_time"):
+        raise RuntimeError("anyio's worker pool no longer has max_idle_time")
+    pool.max_idle_time = _ANYIO_WORKER_IDLE_TIME
+
+
+_let_idle_anyio_workers_leave()
 
 
 @pytest.fixture(autouse=True)
