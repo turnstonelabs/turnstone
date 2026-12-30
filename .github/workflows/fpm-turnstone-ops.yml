@@ -114,9 +114,9 @@ jobs:
           image="${IMAGE}@${IMAGE_DIGEST}"
           docker pull "$image"
           docker run --rm --entrypoint /bin/sh "$image" -ec \
-            'id turnstone && for b in tini kubectl helm kustomize kubeconform yq logcli promtool gh gh-bin prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
+            'id turnstone && for b in tini kubectl helm kustomize kubeconform yq logcli promtool gh prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
           docker run --rm --entrypoint /bin/sh "$image" -ec \
-            'test -x /usr/local/bin/gh && test -x /usr/local/bin/git && test -x /usr/local/bin/gh-bin && gh --version >/dev/null && git --version >/dev/null'
+            'gh --version >/dev/null && git --version >/dev/null'
           docker run --rm --entrypoint /bin/sh "$image" -ec \
             'test -x /usr/local/bin/entrypoint.sh'
           docker run --rm --entrypoint /bin/sh "$image" -ec \

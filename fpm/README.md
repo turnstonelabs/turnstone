@@ -4,8 +4,9 @@ This fork stays synchronized with `turnstonelabs/turnstone:main` and builds a
 derivative image at `ghcr.io/fpm-git/turnstone-ops` (`fpm/Dockerfile`), extending
 the upstream `ghcr.io/turnstonelabs/turnstone:<version>` image with the ops,
 observability and Git CLIs (`tini`, `kubectl`, `helm`, `kustomize`, `kubeconform`,
-`yq`, `logcli`, `promtool`, `gh`), a dev toolchain (`git`, `nodejs`, `npm`, `gcc`/`make`, `pytest`,
-`ruff`, ...) and the `prom-query` / `loki-query` wrappers in `bin/`.
+`yq`, `logcli`, `promtool`, `gh`, `git`), a dev toolchain (`nodejs`, `npm`,
+`gcc`/`make`, `pytest`, `ruff`, ...) and the `prom-query` / `loki-query`
+wrappers in `bin/`.
 
 ## Image tags
 
@@ -103,22 +104,16 @@ merge; these commits sit on top of it):
   does not pass them - logcli's kingpin refuses a repeated flag ("flag cannot
   be repeated"), so `loki-query '<q>' --since 1h --limit 50` used to error
   (found in the 2026-12-21 capability-probe session).
-- **GitHub token wrappers** (`fpm/bin/gh`, `fpm/bin/git`; `fpm/Dockerfile`):
-  Turnstone's bash tool runs commands with a scrubbed env (`core/env.py` drops
-  `*_TOKEN`), so `GH_TOKEN` never reaches a tool call. The real `gh` binary is
-  installed as `/usr/local/bin/gh-bin`; `/usr/local/bin/gh` is a wrapper that
-  reads the token from the read-only Secret mount
-  `/run/turnstone-github/token` (Secret `turnstone-github`, key `token`, in ns
-  `turnstone`) when the env has no `GH_TOKEN`/`GITHUB_TOKEN`, then execs
-  `gh-bin`. `/usr/local/bin/git` is a wrapper that, when that token is mounted,
-  exports `GH_TOKEN` and adds the `credential.https://github.com.helper =
-  !/usr/local/bin/gh auth git-credential` config through `GIT_CONFIG_COUNT`
-  (scoped to github.com; caller-provided `GIT_CONFIG_*` is preserved), then
-  execs `/usr/bin/git`. The token never goes to argv and nothing prints it.
-  One token, for GitHub repo reads (API, git): the token is a fine-grained PAT
-  and has no `read:packages`, so GitHub Packages / ghcr.io is not set up. If it
-  is wanted later, use a classic PAT with `read:packages` for the same Secret
-  (`gh api`, `npm.pkg.github.com`, `ghcr.io`) — the wrappers need no change.
+- **GitHub access is the typed MCP path, not shell wrappers** (2026-12-30):
+  the image ships the stock `gh` and `git` binaries with no token wrappers.
+  GitHub reads and PR/branch writes go through the `github` MCP server
+  (`mcp__github__*`, per-request `Authorization: Bearer <fpm-turnstone App
+  installation token>`); git clone/fetch/push credentials come from the
+  workload's `credential.helper` env (`/run/turnstone-github-config/github-credential`)
+  and the fixed `fpm-turnstone[bot]` git identity. The old `fpm/bin/gh` /
+  `fpm/bin/git` wrappers (which read a PAT from `/run/turnstone-github/token`
+  and injected a `gh auth git-credential` helper) are REMOVED: do not
+  reintroduce them during an upstream merge.
 - **Slack @mentions and alert channels** (`turnstone/channels/slack/bot.py`,
   `config.py`, `channels/cli.py`; tests in `tests/test_channel_slack.py`):
   - an @mention in an allowed channel (`<@BOTID>` in a `message.channels`

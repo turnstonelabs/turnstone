@@ -105,20 +105,11 @@ RUN if command -v uv >/dev/null 2>&1; then \
 # Copy static ops & observability CLIs
 COPY --from=tools-builder /out/bin/ /usr/local/bin/
 
-# GitHub CLI: keep the real binary as gh-bin; /usr/local/bin/gh is the wrapper
-# (fpm/bin/gh) that reads the token from the read-only Secret mount
-# /run/turnstone-github/token when the bash tool's scrubbed env has no GH_TOKEN.
-RUN mv /usr/local/bin/gh /usr/local/bin/gh-bin
-
 # Install read-only observability CLI wrappers (Section 7 fallback)
 # (build context is the repo root, file fpm/Dockerfile)
 COPY fpm/bin/prom-query /usr/local/bin/prom-query
 COPY fpm/bin/loki-query /usr/local/bin/loki-query
-# GitHub wrappers: gh (token from the Secret mount) and git (adds gh's
-# credential helper for github.com HTTPS clone/fetch when the token is mounted).
-COPY fpm/bin/gh /usr/local/bin/gh
-COPY fpm/bin/git /usr/local/bin/git
-RUN chmod 0755 /usr/local/bin/prom-query /usr/local/bin/loki-query /usr/local/bin/gh /usr/local/bin/git
+RUN chmod 0755 /usr/local/bin/prom-query /usr/local/bin/loki-query
 
 # Preserve upstream 'turnstone' user ownership on persistent mount points
 RUN mkdir -p /data /workspace /run/turnstone /run/secrets /tmp && \

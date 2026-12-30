@@ -10,7 +10,7 @@ the same PR as any change to a listed item.
 | Sensitive writes | `turnstone/core/session.py` | Emit `write_file:sensitive` for paths requiring explicit approval | Upstream or retain as a thin hook |
 | LiteLLM discovery | `turnstone/core/model_registry.py` | Discover wildcard model IDs and context-window metadata from a LiteLLM gateway | Upstream the provider behavior |
 | Slack operations | `turnstone/channels/slack/` | Auto-link users and create workstreams for configured alert channels | Convert to supported configuration or upstream |
-| Ops image | `fpm/`, `.github/workflows/fpm-turnstone-ops.yml` | Add operational CLIs, credential wrappers, and publish the derivative image | Permanent deployment layer |
+| Ops image | `fpm/`, `.github/workflows/fpm-turnstone-ops.yml` | Add operational CLIs (stock `gh`/`git`, no GitHub token wrappers - see Retired), the `prom-query`/`loki-query` wrappers, and publish the derivative image | Permanent deployment layer |
 | Upstream synchronization | Manual `turnstone/` PR | Keep fork updates reviewable without granting a bot workflow-write access | Reconsider automation only when a dedicated maintained identity is available |
 
 ## Retired fork workarounds
@@ -21,7 +21,12 @@ Do not reintroduce these during an upstream merge:
 - the `_PinnedBackend(equivalent_port=...)` port workaround;
 - the additional Unicode lookalike range in `fence.py`;
 - `_MID_STREAM_RETRIES = 1`;
-- the PyJWT `PYSEC-2025-183` audit suppression.
+- the PyJWT `PYSEC-2025-183` audit suppression;
+- the `fpm/bin/gh` / `fpm/bin/git` GitHub token wrappers (gh-bin rename +
+  `/run/turnstone-github/token` PAT read + `gh auth git-credential` helper
+  injection), removed 2026-12-30: GitHub access is the typed `github` MCP
+  (`mcp__github__*`) and the workload's `credential.helper` env; the image
+  ships stock `gh`/`git`.
 
 ## Merge procedure
 
