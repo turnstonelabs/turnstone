@@ -373,9 +373,11 @@ from turnstone.core.workstream import (
 )
 from turnstone.prompts import (
     INTERACTIVE_CONSENT_CLIENT_TYPES,
+    SESSION_CONTEXT_HEADING,
     ClientType,
     SessionContext,
     build_operator_instruction_declaration,
+    build_session_context,
     build_shared_workstream_declaration,
     compose_system_message,
 )
@@ -1324,6 +1326,16 @@ _IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 _IMAGE_SIZE_CAP = _ATTACH_IMAGE_SIZE_CAP
 
 
+def is_session_context(message: dict[str, Any]) -> bool:
+    """Whether a prefix message is the session context sent on its own."""
+    content = message.get("content")
+    return (
+        message.get("role") == "user"
+        and isinstance(content, str)
+        and content.startswith(f"{SESSION_CONTEXT_HEADING}\n")
+    )
+
+
 def _prefix_sender_label(content: Any, sender: str, nonce: str) -> Any:
     """Return *content* with an authenticated sender-label block prepended.
 
@@ -2075,6 +2087,8 @@ class _SystemPrefixPlan:
     shared_state: tuple[set[str], bool]
     has_memory_index: bool
     system_messages: list[dict[str, Any]]
+    # What closes the system message and differs per workstream; the memory index goes before it.
+    system_tail: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7524,6 +7538,10 @@ class ChatSession:
         declaration, and synthetic ``tool_search`` benefits from its discovery
         hint. Add only facts missing from the primary composition; a native
         lane may harmlessly retain the primary's stricter declarations.
+
+        A primary that takes operator turns inline sends the session context as
+        its own user message. A lane that doesn't gets it in the system message,
+        because its template may refuse two user messages in a row.
         """
         primary_additions = self._capability_prompt_additions(self._get_capabilities())
         missing = [
@@ -7531,9 +7549,13 @@ class ChatSession:
             for addition in self._capability_prompt_additions(caps)
             if addition not in primary_additions
         ]
-        if not missing or not system_messages:
+        if not system_messages:
             return system_messages
         messages = list(system_messages)
+        if not caps.supports_mid_conversation_system and is_session_context(messages[-1]):
+            missing.insert(0, messages.pop()["content"])
+        if not missing:
+            return system_messages
         head = messages[0]
         content = head.get("content")
         if not isinstance(content, str):
@@ -7707,7 +7729,8 @@ class ChatSession:
     ) -> _SystemPrefixPlan:
         """Attach exact candidate bytes without performing any storage reads."""
         head, *rest = plan.system_messages
-        head = {**head, "content": f"{head['content']}\n\n{snapshot['content']}"}
+        stable = head["content"].removesuffix(plan.system_tail)
+        head = {**head, "content": f"{stable}\n\n{snapshot['content']}{plan.system_tail}"}
         return dataclasses.replace(plan, has_memory_index=True, system_messages=[head, *rest])
 
     @contextlib.contextmanager
@@ -7998,15 +8021,29 @@ class ChatSession:
             # prompt policies ride on top of every persona.
             base_override=self._persona_prompt or None,
             sub_agent=self._is_sub_agent,
+            include_context=False,
         )
         dev_parts = [composed]
+        # Per-workstream text (ids, start time, nonces) goes after everything that workstreams
+        # share, the memory index included: a server's prefix cache ends at the first difference,
+        # so in front it makes every new workstream read its whole prompt again.
+        #
+        # Some chat templates render the tool definitions after the system message.  There only a
+        # system message without such text keeps the tools cached, so where the lane takes
+        # operator turns inline (and so needs no nonce here) the context is a message of its own.
+        # Other lanes keep it in the system message: the operator nonce has to stay there anyway,
+        # and their templates may refuse two user messages in a row.
+        session_context = build_session_context(ctx, WorkstreamKind.from_raw(self._kind))
+        tail_parts: list[str] = []
+        if not caps.supports_mid_conversation_system:
+            tail_parts.append(session_context)
         # Operator-instruction trust anchor — declared only on the fold path.
         # Another lane whose posture needs it gets it on the transient prefix
         # in ``_system_messages_for_lane`` without mutating this cached primary
         # prefix.
         operator_addition = self._operator_prompt_addition(caps)
         if operator_addition:
-            dev_parts.append("\n\n" + operator_addition)
+            tail_parts.append(operator_addition)
         # Shared-workstream trust declaration — pins the authentic sender-label
         # nonce in the cached prefix so a participant's typed `[message from …]`
         # look-alike cannot forge another sender's attribution.  Gated on the
@@ -8015,7 +8052,7 @@ class ChatSession:
         # lane (labels ride the wire content, not the fold), unlike the
         # fold-only operator declaration above.
         if planned_shared:
-            dev_parts.append("\n\n" + build_shared_workstream_declaration(self._sender_label_nonce))
+            tail_parts.append(build_shared_workstream_declaration(self._sender_label_nonce))
         # Tool search hint (client-side mode only — native mode needs no
         # hint). Persona visibility sets force client-side mode even on
         # native-capable providers (see _get_active_tools), so they get
@@ -8122,11 +8159,14 @@ class ChatSession:
             dev_parts.append("")
             dev_parts.append(self.instructions)
         index_required = self._persona_memory and "memory" in tool_names
-        new_system_messages = [{"role": "system", "content": "\n".join(dev_parts)}]
+        system_tail = "".join(f"\n\n{part}" for part in tail_parts)
+        new_system_messages = [{"role": "system", "content": "\n".join(dev_parts) + system_tail}]
         # Applied-skill body rides its own capability message, off the cached
         # identity prefix (see skill_context above).
         if skill_context:
             new_system_messages.append({"role": "user", "content": skill_context})
+        if caps.supports_mid_conversation_system:
+            new_system_messages.append({"role": "user", "content": session_context})
 
         plan = _SystemPrefixPlan(
             composition_epoch=composition_epoch,
@@ -8134,6 +8174,7 @@ class ChatSession:
             shared_state=shared_state_plan,
             has_memory_index=False,
             system_messages=new_system_messages,
+            system_tail=system_tail,
         )
         if index_required and bound_memory_index is not None:
             return self._attach_memory_index_to_plan(plan, bound_memory_index)

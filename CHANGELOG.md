@@ -11,6 +11,21 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [Unreleased]
+
+### Changed
+
+- **A new workstream can reuse the cached prompt of the one before it** (#1554).
+  The workstream's ID, start time and operator marker stood in front of tool
+  patterns, policies, catalogs and the memory index, so a server with a prefix
+  cache, llama.cpp for example, read nearly the whole prompt again for each new
+  workstream. They now come last in the system message. On models with
+  `supports_mid_conversation_system`, the session context is a user message after
+  it instead, so the system message is the same for every workstream. A chat
+  template that renders the tools after the system message, as DeepSeek's and
+  Nemotron's do, needs that setting for the tools to stay cached. The first
+  request of an existing workstream after the upgrade misses the cache once.
+
 ## [2026-12-29]
 
 ### Changed

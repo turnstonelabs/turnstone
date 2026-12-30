@@ -158,7 +158,10 @@ _ENV_MAP: dict[ClientType, str] = {
 }
 
 
-def _build_context(ctx: SessionContext, kind: WorkstreamKind) -> str:
+SESSION_CONTEXT_HEADING = "## Session Context"
+
+
+def build_session_context(ctx: SessionContext, kind: WorkstreamKind) -> str:
     """Build the CONTEXT module from session variables.
 
     CONTEXT is a terse block of ``- **Key:** value`` facts.  On a **shared**
@@ -203,7 +206,7 @@ def _build_context(ctx: SessionContext, kind: WorkstreamKind) -> str:
         else "- **Time:** "
     )
     return (
-        "## Session Context\n"
+        f"{SESSION_CONTEXT_HEADING}\n"
         "\n"
         f"{began}Each tool result closes with the time you received it, and an operator note gives "
         "the time when a message comes after a break. The last of these is the current time. A "
@@ -339,6 +342,7 @@ def compose_system_message(
     kind: WorkstreamKind = WorkstreamKind.INTERACTIVE,
     base_override: str | None = None,
     sub_agent: bool = False,
+    include_context: bool = True,
 ) -> str:
     """Compose a system message from modular components.
 
@@ -371,6 +375,9 @@ def compose_system_message(
     sub_agent:
         Whether another agent started this workstream and reads only its last
         message.  The ENV module then says that instead of what a client renders.
+    include_context:
+        Whether to render the CONTEXT module here.  A session leaves it out and places
+        :func:`build_session_context` after everything that workstreams share.
 
     Returns
     -------
@@ -417,7 +424,8 @@ def compose_system_message(
 
     # 3. CONTEXT — built programmatically (no template engine)
     _validate_context(context)
-    parts.append(_build_context(context, kind))
+    if include_context:
+        parts.append(build_session_context(context, kind))
 
     # 4. TOOLS — kind-specific patterns.  Coordinators get the orchestrator block; interactive
     #    sessions get the IC block.  Either way a pattern is shown only while every tool it

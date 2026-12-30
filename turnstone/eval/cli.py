@@ -20,7 +20,7 @@ from typing import Any
 
 from openai import OpenAI
 
-from turnstone.core.session import ChatSession
+from turnstone.core.session import ChatSession, is_session_context
 from turnstone.eval.core import (
     NullUI,
     _append_summary_tsv,
@@ -535,6 +535,11 @@ def main() -> None:
             (m["content"] for m in tmp.system_messages if m["role"] in ("developer", "system")),
             None,
         )
+        # A lane with inline operator turns sends the session context beside the system message.
+        if initial_prompt is not None:
+            for m in tmp.system_messages:
+                if is_session_context(m):
+                    initial_prompt = f"{initial_prompt}\n\n{m['content']}"
         if initial_prompt is None:
             raise SystemExit("No developer prompt found. Provide one with --prompt <file>")
 

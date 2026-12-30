@@ -44,6 +44,7 @@ from turnstone.core.session import (
     _TRUNCATION_FLOOR_CHARS,
     ChatSession,
     _without_tool,
+    is_session_context,
 )
 from turnstone.core.storage import get_storage, init_storage, reset_storage
 from turnstone.core.sub_agents import SubAgentNotStartedError, SubAgentRunner
@@ -414,6 +415,8 @@ class HeadlessSession(ChatSession):
         addition = self._operator_prompt_addition(self._get_capabilities())
         if addition and not declared:
             content = f"{content}\n\n{addition}"
+        # The prompt under test is the whole prefix: it brings its own session context or none.
+        self.system_messages = [m for m in self.system_messages if not is_session_context(m)]
         for i, msg in enumerate(self.system_messages):
             if msg["role"] in ("developer", "system"):
                 self.system_messages[i] = {"role": msg["role"], "content": content}

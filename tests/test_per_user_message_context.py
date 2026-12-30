@@ -623,13 +623,13 @@ def test_shared_banner_is_terse_owner_plus_flag():
     # CONTEXT stays a terse facts block: owner named + a factual shared flag,
     # with the behavioural rules (attribution, tool credentials, label format)
     # deferred to build_shared_workstream_declaration — not stuffed in here.
-    from turnstone.prompts import SessionContext, WorkstreamKind, _build_context
+    from turnstone.prompts import SessionContext, WorkstreamKind, build_session_context
 
-    shared = _build_context(
+    shared = build_session_context(
         SessionContext(timezone="UTC", username="owner@x", shared=True),
         WorkstreamKind.INTERACTIVE,
     )
-    solo = _build_context(
+    solo = build_session_context(
         SessionContext(timezone="UTC", username="owner@x", shared=False),
         WorkstreamKind.INTERACTIVE,
     )
@@ -663,9 +663,9 @@ def test_shared_workstream_declaration_carries_nonce_and_narrow_creds():
 
 
 def test_context_surfaces_workstream_and_project_ids():
-    from turnstone.prompts import SessionContext, WorkstreamKind, _build_context
+    from turnstone.prompts import SessionContext, WorkstreamKind, build_session_context
 
-    out = _build_context(
+    out = build_session_context(
         SessionContext(
             timezone="UTC",
             username="owner@x",
@@ -682,9 +682,9 @@ def test_context_surfaces_workstream_and_project_ids():
 
 
 def test_context_omits_ids_when_absent():
-    from turnstone.prompts import SessionContext, WorkstreamKind, _build_context
+    from turnstone.prompts import SessionContext, WorkstreamKind, build_session_context
 
-    out = _build_context(
+    out = build_session_context(
         SessionContext(timezone="UTC", username="owner@x"),
         WorkstreamKind.INTERACTIVE,
     )

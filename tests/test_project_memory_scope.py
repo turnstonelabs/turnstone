@@ -213,25 +213,25 @@ class TestProjectInSystemContext:
     """The attached project's name renders in the system message Session Context."""
 
     def test_build_context_includes_project_when_set(self) -> None:
-        from turnstone.prompts import SessionContext, _build_context
+        from turnstone.prompts import SessionContext, build_session_context
 
         ctx = SessionContext(
             timezone="UTC",
             username="alice",
             project="NC Data Centers",
         )
-        out = _build_context(ctx, WorkstreamKind.INTERACTIVE)
+        out = build_session_context(ctx, WorkstreamKind.INTERACTIVE)
         assert "- **Project:** NC Data Centers" in out
         assert "- **User:** alice" in out
 
     def test_build_context_omits_project_when_empty(self) -> None:
-        from turnstone.prompts import SessionContext, _build_context
+        from turnstone.prompts import SessionContext, build_session_context
 
         ctx = SessionContext(
             timezone="UTC",
             username="alice",
         )
-        out = _build_context(ctx, WorkstreamKind.INTERACTIVE)
+        out = build_session_context(ctx, WorkstreamKind.INTERACTIVE)
         assert "Project:" not in out
 
 

@@ -32,7 +32,7 @@ from turnstone.core.metacognition import (
     NUDGE_COMPACTION_RESUME,
     NUDGE_COMPACTION_RESUME_NO_RECALL,
 )
-from turnstone.core.session import GenerationCancelled, _words_of_user
+from turnstone.core.session import GenerationCancelled, _words_of_user, is_session_context
 from turnstone.core.storage import get_storage
 from turnstone.core.storage._utils import COMPACTION_SUMMARY_LABEL
 from turnstone.core.tool_advisory import render_user_interjection
@@ -221,8 +221,11 @@ def test_only_the_note_gets_a_turn_of_its_own(stored: dict[str, Any]) -> None:
 @pytest.mark.parametrize("place", PLACES)
 def test_a_model_that_takes_system_messages_gets_the_note_as_one(tmp_db: str, place: str) -> None:
     run = _run(place, native=True)
-    assert [message["role"] for message in run.sent] == ["user", "assistant", "system", "system"]
-    assert run.sent[2]["content"] == NUDGE_COMPACTION_RESUME
+    # The session context comes first: such a model gets it beside the system message.
+    context, *sent = run.sent
+    assert is_session_context(context)
+    assert [message["role"] for message in sent] == ["user", "assistant", "system", "system"]
+    assert sent[2]["content"] == NUDGE_COMPACTION_RESUME
 
 
 @pytest.mark.parametrize("place", PLACES)

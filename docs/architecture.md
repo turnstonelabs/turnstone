@@ -1646,7 +1646,10 @@ Verified quirks of vLLM's Anthropic endpoint:
 * Images require a multimodal checkpoint — text-only models return a
   500 on image blocks, so `supports_vision` stays opt-in per model.
 * Mid-conversation `role: "system"` turns are template-dependent —
-  opt in per model via `supports_mid_conversation_system`.
+  opt in per model via `supports_mid_conversation_system`. The setting
+  also moves the session context (workstream ID, start time) out of the system
+  message into a user message of its own. If the template renders tools after the
+  system message, a new workstream reuses the cached tools only with it on.
 
 **Database model definitions:** On server entry points, models can also be
 defined in the `model_definitions` table (admin Models tab). DB models support
