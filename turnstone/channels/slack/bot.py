@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import re
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -35,7 +34,16 @@ from slack_bolt.async_app import AsyncApp
 from slack_sdk.web.async_client import AsyncWebClient
 
 from turnstone.channels._config import MAX_NOTIFY_TRACKING
-from turnstone.channels._formatter import chunk_message, truncate
+from turnstone.channels._formatter import (
+    REDACTION_NOTE,
+    REDACTION_WARNING,
+    asks,
+    break_fences,
+    chunk_message,
+    cut_to_fit,
+    redacted,
+    truncate,
+)
 from turnstone.channels._routing import (
     MODEL_LOOKUP_FAILED_REPLY,
     ChannelRouter,
@@ -47,6 +55,7 @@ from turnstone.channels._routing import (
 from turnstone.channels._sse import run_sse_stream
 from turnstone.channels.slack.routes import SlackRoute
 from turnstone.core.log import get_logger
+from turnstone.core.output_guard import redact_credentials
 from turnstone.sdk._types import TurnstoneAPIError
 from turnstone.sdk.events import (
     ApprovalResolvedEvent,
@@ -59,6 +68,7 @@ from turnstone.sdk.events import (
     ThinkingStartEvent,
     ThinkingStopEvent,
 )
+from turnstone.ui.colors import PROSE_PREVIEWS, visible
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -109,13 +119,9 @@ def _escape_mrkdwn(text: str) -> str:
 
 
 _ZWSP = "\u200b"
-# Each backtick that follows two others gets a zero-width space before it, so no run of
-# backticks, however long, holds a fence delimiter.  Splicing each disjoint triple instead left
-# one in a run of five.
-_FENCE_RUN = re.compile(r"(?<=``)`")
 
 
-def _sanitize_slack_preview(text: str, max_length: int = 1200) -> str:
+def _sanitize_slack_preview(text: str, max_length: int | None = 1200) -> str:
     """Escape Slack mrkdwn-sensitive content for safe fenced display.
 
     Targets the closing-fence injection vector: three backticks in a row inside the content would
@@ -126,8 +132,8 @@ def _sanitize_slack_preview(text: str, max_length: int = 1200) -> str:
     tool previews remain readable.
     """
     text = _escape_mrkdwn(text)
-    text = _FENCE_RUN.sub(_ZWSP + "`", text)
-    if len(text) > max_length:
+    text = break_fences(text)
+    if max_length is not None and len(text) > max_length:
         text = text[: max_length - 3] + "..."
     if text.startswith("`"):
         text = _ZWSP + text
@@ -142,7 +148,7 @@ def _code_span_name(raw: object) -> str:
     An unknown tool's name is whatever the model sent, and mrkdwn has no escape for emphasis or a
     line break, so the span carries it, with no backtick of its own to end the span early.
     """
-    flat = " ".join(str(raw).splitlines()).replace("`", "'").strip()
+    flat = " ".join(visible(raw).splitlines()).replace("`", "'").strip()
     return _escape_mrkdwn(truncate(flat or "tool", 100))
 
 
@@ -1199,6 +1205,7 @@ class TurnstoneSlackBot:
                 slack_channel,
                 thread_ts,
                 owner_user_id,
+                event.asked_by,
             )
 
     async def _handle_intent_verdict(self, ws_id: str, event: IntentVerdictEvent) -> None:
@@ -1228,7 +1235,8 @@ class TurnstoneSlackBot:
         )
         # The summary goes on one line in a fence, where nothing renders: mrkdwn has no escape
         # for emphasis, and a line of its own could pass for the verdict line above it.
-        summary = " ".join((event.intent_summary or "").splitlines()).strip()
+        summary = redact_credentials(event.intent_summary or "")
+        summary = " ".join(visible(summary).splitlines()).strip()
         if summary:
             verdict_text += f"\nSummary:\n```{_sanitize_slack_preview(summary)}```"
         # Append the verdict section in-place on the cached blocks so
@@ -1312,25 +1320,34 @@ class TurnstoneSlackBot:
         channel: str,
         thread_ts: str,
         owner_user_id: str | None,
+        asked_by: str,
     ) -> None:
+        # The start of the task of the sub-agent that asks, if one does.
+        who = f"Asked by a sub-agent: `{_code_span_name(asked_by)}`\n" if asked_by else ""
         tool_lines: list[str] = []
-        body_len = 0
+        body_len = len(who)
         truncated_items = 0
-        for item in items:
+        shown_items = [redacted(item) for item in items]
+        part_hidden = any(
+            asks(item) and shown != item for shown, item in zip(shown_items, items, strict=True)
+        )
+        for written, item in zip(items, shown_items, strict=True):
             name = _code_span_name(item.get("approval_label") or item.get("func_name") or "tool")
+            note = REDACTION_NOTE if item != written else ""
             # A call the person decides on (awaiting approval, not already refused) shows its
-            # header when it has no preview, as a one-line bash command does.  Other items show only
-            # their name, as before, so no header of theirs can crowd it off the card.
-            raw_preview = item.get("preview", "")
-            if not raw_preview and item.get("needs_approval") and not item.get("error"):
-                raw_preview = item.get("header", "")
-            preview = (
-                _sanitize_slack_preview(raw_preview, max_length=_APPROVAL_PER_ITEM_PREVIEW)
-                if raw_preview
-                else ""
+            # header too, which has the path of a file change and the whole of a one-line bash
+            # command.  Other items show no header, so none of theirs can crowd it off the card.
+            prose = item.get("func_name") in PROSE_PREVIEWS
+            text = visible(item.get("preview") or "", prose=prose)
+            if asks(item):
+                text = f"{visible(item.get('header') or '')}\n{text}".strip("\n")
+            preview = cut_to_fit(
+                text,
+                _APPROVAL_PER_ITEM_PREVIEW,
+                lambda part: _sanitize_slack_preview(part, max_length=None),
             )
 
-            line = f"• `{name}`\n```{preview}```" if preview else f"• `{name}`"
+            line = f"• `{name}`{note}" + (f"\n```{preview}```" if preview else "")
             # +1 for the join newline
             if body_len + len(line) + 1 > _APPROVAL_TEXT_BUDGET:
                 truncated_items = len(items) - len(tool_lines)
@@ -1339,14 +1356,19 @@ class TurnstoneSlackBot:
             body_len += len(line) + 1
 
         if truncated_items > 0:
-            tool_lines.append(f"_…and {truncated_items} more (preview truncated)_")
+            tool_lines.append(f"_…and {truncated_items} more, in the web UI_")
 
+        # Slack has no orange button, and its coloured alert block isn't for messages: the warning
+        # has an orange mark, and Approve is green only when the whole call shows.
+        title = "*Tool Approval Required*\n"
+        if part_hidden:
+            title = f"{REDACTION_WARNING}\n{title}"
         blocks = [
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "*Tool Approval Required*\n" + "\n".join(tool_lines),
+                    "text": title + who + "\n".join(tool_lines),
                     # As on the verdict: no URL or channel name in a command becomes a link.
                     "verbatim": True,
                 },
@@ -1357,7 +1379,7 @@ class TurnstoneSlackBot:
                     {
                         "type": "button",
                         "text": {"type": "plain_text", "text": "Approve"},
-                        "style": "primary",
+                        **({} if part_hidden else {"style": "primary"}),
                         "action_id": "ts_approve",
                         "value": f"{ws_id}|{correlation_id}",
                     },

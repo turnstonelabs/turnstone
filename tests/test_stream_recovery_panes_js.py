@@ -659,6 +659,7 @@ await network.reply('/history', {detail: 'unavailable'}, {status: 503});
 expect(approve.isConnected, 'a failed reload leaves the card on screen');
 // The fake DOM's inputs carry no value; a browser's empty feedback box reads "".
 for (const input of pane.transcript().querySelectorAll('input')) input.value = '';
+await clock.advance(500); // the time a person takes; a click before that answers nothing
 approve.click();
 await flush();
 expect(network.pending('/approve').length === 1, 'the card still posts its decision',
@@ -1428,8 +1429,9 @@ await build();
 FakeEventSource.latest().open();
 FakeEventSource.latest().deliver(pending('two'), {id: 5});
 await flush();
-host.dispatchEvent({type: 'keydown', key: 'd', bubbles: false, target: host,
-  preventDefault() {}});
+await clock.advance(500);
+const target = host.querySelector('.conv-batch-head');
+target.dispatchEvent({type: 'keydown', key: 'd', bubbles: true, target, preventDefault() {}});
 await flush();
 const posts = network.seen('/approve');
 expect(posts.length === 1, 'one key press sends one decision', String(posts.length));

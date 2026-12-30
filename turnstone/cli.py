@@ -9,12 +9,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import logging
 import os
+import re
 import readline
+import select
 import sys
+import termios
 import textwrap
 import threading
+import time
+import tty
 from typing import TYPE_CHECKING, Any, Literal
 
 from turnstone.core.adapters.interactive_adapter import InteractiveAdapter
@@ -27,6 +33,7 @@ from turnstone.core.session_manager import (
     SessionManager,
 )
 from turnstone.core.session_ui_base import publish_gate_state
+from turnstone.core.sub_agent_ui import SubAgentLink
 from turnstone.core.workstream import (
     Workstream,
     WorkstreamKind,
@@ -36,6 +43,7 @@ from turnstone.ui.colors import (
     BOLD,
     DIM,
     GREEN,
+    PROSE_PREVIEWS,
     RED,
     RESET,
     YELLOW,
@@ -45,6 +53,7 @@ from turnstone.ui.colors import (
     green,
     red,
     show_controls,
+    visible,
     yellow,
 )
 from turnstone.ui.markdown import MarkdownRenderer
@@ -58,10 +67,14 @@ _VERDICT_COLORS: dict[str, str] = {
     "critical": f"{BOLD}{RED}",
 }
 
+# How often a prompt that doesn't run on the main thread looks whether a Stop has ended it.
+_PROMPT_POLL_SECONDS = 0.05
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from turnstone.core.personas import PersonaSnapshot
+    from turnstone.core.sub_agents import SubAgentRunner
     from turnstone.core.workstream_lease import WorkstreamLease
 
 # ─── Readline ─────────────────────────────────────────────────────────────
@@ -92,7 +105,7 @@ SLASH_COMMANDS = [
 ]
 
 
-def _style_preview(preview: str) -> str:
+def _style_preview(preview: str, *, prose: bool = False) -> str:
     """Colour an approval preview's lines as the session used to: removed lines
     red, added lines green, edit separators, warnings and notes yellow, the rest
     dim.  The session sends previews as plain text, so it no longer colours them
@@ -100,12 +113,12 @@ def _style_preview(preview: str) -> str:
 
     Takes the preview as the session sent it: each line's marker is read as
     written, where a form feed or another whitespace control still counts as
-    indentation, and the line is printed with its control characters shown.
+    indentation, and the line is printed ``visible``.
     """
     styled: list[str] = []
     for line in preview.split("\n"):
         text = line.strip()
-        shown = show_controls(line)
+        shown = visible(line, prose=prose)
         if text.startswith(("---", "Warning:", "(")):
             styled.append(yellow(shown))
         elif text.startswith("-"):
@@ -119,7 +132,7 @@ def _style_preview(preview: str) -> str:
 
 def _shown(values: dict[str, Any]) -> dict[str, Any]:
     """A copy of *values* to print from, each string in it, and each string in a
-    list in it, through ``show_controls``.
+    list in it, through ``visible``.
 
     For the dicts the session hands the UI (an approval item, a verdict, an output
     assessment, a sub-agent step), so a top-level field printed from one is shown
@@ -133,11 +146,27 @@ def _shown(values: dict[str, Any]) -> dict[str, Any]:
     copy: dict[str, Any] = {}
     for key, value in values.items():
         if isinstance(value, str):
-            value = show_controls(value)
+            value = visible(value)
         elif isinstance(value, list):
-            value = [show_controls(v) if isinstance(v, str) else v for v in value]
+            value = [visible(v) if isinstance(v, str) else v for v in value]
         copy[key] = value
     return copy
+
+
+_PLAIN_LABEL = re.compile(r"[\w.:/@%+~*-]{1,128}")
+
+
+def _plain_label(item: dict[str, Any]) -> str:
+    """What a sentence of the client calls *item*: its approval label, if that is a plain word.
+
+    A label can end in text that a model chose, such as the address of a resource, and an MCP
+    server chooses the names of its tools.
+    """
+    tool = visible(item.get("func_name") or "")
+    label = visible(item.get("approval_label") or tool)
+    if _PLAIN_LABEL.fullmatch(label):
+        return label
+    return f"{tool if _PLAIN_LABEL.fullmatch(tool) else 'tool'} call like this one"
 
 
 def _show_lines(text: str) -> str:
@@ -190,8 +219,9 @@ class TerminalUI(SessionUI):
     Text from a model or from outside (a tool, a server, the judge) goes through
     ``show_controls`` before the UI colours and prints it, so it can't move the
     cursor, rewrite a line, or leave the terminal in a mode (line wrap off,
-    hidden text) that changes how a later approval card reads.  ``on_info``
-    messages are composed by the session with its own colours and print as sent.
+    hidden text) that changes how a later approval card reads.  The card itself
+    goes through ``visible``, which shows more.  ``on_info`` messages are composed
+    by the session with its own colours and print as sent.
     """
 
     def __init__(self) -> None:
@@ -298,8 +328,57 @@ class TerminalUI(SessionUI):
             bool(getattr(item.get("_approval_cancel_witness"), "aborted", False)) for item in items
         )
 
-    def approve_tools(self, items: list[dict[str, Any]]) -> tuple[bool, str | None]:
+    def _ask(self, prompt_text: str, items: list[dict[str, Any]]) -> str:
+        """The line typed at *prompt_text*, ``""`` once a Stop retired the batch of *items*.
+
+        A sub-agent asks on its own thread, while the main thread waits for it.  A Ctrl-C reaches
+        only the main thread, so ``input`` would go on waiting here and take the line that the
+        person types next, at another prompt.
+        """
+        if sys.stdin.isatty():
+            # Typed before the question was there, so it is no answer to it.
+            # Somebody who is still typing gets half a second of quiet to stop.
+            # After a Stop, what comes is for the conversation.
+            fd, early = sys.stdin.fileno(), False
+            mode = termios.tcgetattr(fd)
+            try:
+                tty.setcbreak(fd, termios.TCSANOW)
+                quiet_from = time.monotonic()
+                while time.monotonic() - quiet_from < 0.5:
+                    typed = select.select([fd], [], [], _PROMPT_POLL_SECONDS)[0]
+                    if self._approval_was_cancelled(items):
+                        return ""
+                    if typed:
+                        if not os.read(fd, 4096):
+                            break
+                        early, quiet_from = True, time.monotonic()
+            finally:
+                termios.tcsetattr(fd, termios.TCSANOW, mode)
+            if early:
+                self._write_terminal(
+                    f"  {DIM}What you typed before this question was not used.{RESET}\n"
+                )
+        if threading.current_thread() is threading.main_thread() or not sys.stdin.isatty():
+            return input(prompt_text)
+        # The two markers tell readline which characters take no room.
+        self._write_terminal(prompt_text.replace("\001", "").replace("\002", ""))
+        while True:
+            typed = select.select([sys.stdin], [], [], _PROMPT_POLL_SECONDS)[0]
+            if self._approval_was_cancelled(items):
+                self._write_terminal("\n")
+                return ""
+            if typed:
+                if line := sys.stdin.readline():
+                    return line
+                raise EOFError
+
+    def approve_tools(
+        self, items: list[dict[str, Any]], *, asked_by: str | None = None
+    ) -> tuple[bool, str | None]:
         """Display tool previews and prompt for batch approval.
+
+        *asked_by* is the name of the sub-agent below whose batch this is, if it isn't this
+        session's own.
 
         Returns (approved: bool, feedback: str | None).
         """
@@ -380,12 +459,17 @@ class TerminalUI(SessionUI):
                 return False, "Cancelled by user"
             # All headers, previews, and heuristic verdicts
             lines: list[str] = []
+            if asked_by is not None and needs_person:
+                who = visible(asked_by).replace('"', "'")  # a model chose the words
+                lines.append(f'  {DIM}Asked by a sub-agent: "{who}"{RESET}\n')
             for raw in items:
                 item = _shown(raw)
                 header = item.get("header") or item.get("func_name", "")
                 if item.get("error"):
+                    # It can quote the call, so what follows a line break stands further in.
+                    error = item["error"].replace("\n", "\n      ")
                     lines.append(f"  {red(header)}\n")
-                    lines.append(f"  {red(item['error'])}\n")
+                    lines.append(f"  {red(error)}\n")
                 else:
                     lines.append(f"  {yellow(header)}\n")
                 if item.get("preview"):
@@ -394,7 +478,9 @@ class TerminalUI(SessionUI):
                     styled = (
                         red(item["preview"])
                         if item.get("error")
-                        else _style_preview(raw["preview"])
+                        else _style_preview(
+                            raw["preview"], prose=raw.get("func_name") in PROSE_PREVIEWS
+                        )
                     )
                     lines.append(styled + "\n")
                 verdict = item.get("_heuristic_verdict")
@@ -424,21 +510,20 @@ class TerminalUI(SessionUI):
 
             # Prompt
             no_input = False
-            asked = [_shown(it) for it in pending]
+            asked = [_plain_label(it) for it in pending]
             try:
                 if len(pending) == 1:
-                    label = asked[0].get("approval_label", asked[0]["func_name"])
                     prompt_text = (
-                        f"    \001{BOLD}\002Allow {label}?\001{RESET}\002 "
+                        f"    \001{BOLD}\002Allow {asked[0]}?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
                     )
                 else:
-                    labels = ", ".join(it.get("approval_label", it["func_name"]) for it in asked)
+                    labels = ", ".join(asked)
                     prompt_text = (
                         f"    \001{BOLD}\002Allow {len(pending)} tools ({labels})?\001{RESET}\002 "
                         f"\001{DIM}\002[y/n/a(lways), optional message]\001{RESET}\002 "
                     )
-                resp = input(prompt_text).strip()
+                resp = self._ask(prompt_text, items).strip()
             except (EOFError, KeyboardInterrupt) as exc:
                 self._write_terminal("\n")
                 resp = "n"
@@ -450,21 +535,16 @@ class TerminalUI(SessionUI):
             # A Stop (Ctrl-C, a close) can retire the batch while its prompt
             # waits, and the line typed next then lands here: use none of it.
             if self._approval_was_cancelled(items):
-                self._write_terminal(
-                    f"  {DIM}The batch was stopped; that answer was not used.{RESET}\n"
-                )
+                if resp:
+                    self._write_terminal(
+                        f"  {DIM}The batch was stopped; that answer was not used.{RESET}\n"
+                    )
                 return False, "Cancelled by user"
 
-            # Parse decision and optional feedback: "y, use absolute path"
-            decision = resp.lower()
-            feedback = None
-            for sep in (",", " "):
-                if sep in resp:
-                    decision = resp[: resp.index(sep)].strip().lower()
-                    feedback = resp[resp.index(sep) + 1 :].strip() or None
-                    break
-
-            if decision in ("a", "always"):
+            # Only these words, alone or before a comma, let the batch run:
+            # "y, use absolute path".
+            decision, _, feedback = (part.strip() for part in resp.partition(","))
+            if decision.lower() in ("a", "always"):
                 tool_names = {
                     it.get("approval_label", "") or it.get("func_name", "")
                     for it in pending
@@ -472,13 +552,17 @@ class TerminalUI(SessionUI):
                 }
                 tool_names.discard("")
                 self.auto_approve_tools.update(tool_names)
-                return True, feedback
-            elif decision in ("y", "yes"):
-                return True, feedback
+                return True, feedback or None
+            elif decision.lower() in ("y", "yes"):
+                return True, feedback or None
             else:
+                # Any other line says no, and the model reads all of it, but
+                # for a "n" or "no" in front.
+                word, _, rest = resp.replace(",", " ", 1).partition(" ")
+                reason = rest.strip() if word.lower() in ("n", "no") else resp
                 denial_msg = "Denied by user"
-                if feedback:
-                    denial_msg += f": {feedback}"
+                if reason:
+                    denial_msg += f": {reason}"
                 for item in pending:
                     item["denied"] = True
                     item["denial_msg"] = denial_msg
@@ -751,9 +835,7 @@ class WorkstreamTerminalUI(TerminalUI):
         """
         if self.is_foreground:
             return True
-        tool_names = ", ".join(
-            it.get("approval_label", it.get("func_name", "?")) for it in map(_shown, pending)
-        )
+        tool_names = ", ".join(map(_plain_label, pending))
         self._show(f"{YELLOW}Waiting for approval: {tool_names}{RESET}\n")
         # Foreground state is persistent, so close must not set this event
         # merely to wake us: a later durability refusal would leave a live
@@ -803,6 +885,82 @@ class WorkstreamTerminalUI(TerminalUI):
         self._write_terminal(f"  {DIM}--- end buffered output ---{RESET}\n\n")
 
 
+class SubAgentTerminalUI(SubAgentLink, WorkstreamTerminalUI):
+    """The terminal UI of a running sub-agent, which has no tab to bring forward.
+
+    It asks through the UI of the workstream above it, up to the conversation in front: one
+    prompt at a time and one set of approvals, at any depth.  What goes wrong in it shows there
+    too.  Its text stays in its stored conversation.
+    """
+
+    def approve_tools(
+        self, items: list[dict[str, Any]], *, asked_by: str | None = None
+    ) -> tuple[bool, str | None]:
+        above: TerminalUI | None = self._above
+        if above is None or self._approval_was_cancelled(items):
+            return False, "Cancelled by user"
+        if not any(it.get("needs_approval") and not it.get("error") for it in items):
+            # Nobody decides on these, so they don't wait behind another sub-agent's prompt.
+            for item in items:
+                self.on_agent_step(self._task_call_id, item)
+            return True, None
+        return above.approve_tools(items, asked_by=self._name if asked_by is None else asked_by)
+
+    def on_agent_step(self, parent_call_id: str, item: dict[str, Any]) -> None:
+        self._tell_above("step", lambda above: above.on_agent_step(parent_call_id, item))
+
+    def _show(self, text: str, *, stderr: bool = False) -> None:
+        pass
+
+    def on_thinking_start(self) -> None:
+        pass
+
+    def on_status(self, usage: dict[str, Any], context_window: int, effort: str) -> None:
+        pass
+
+    def on_tool_result(
+        self,
+        call_id: str,
+        name: str,
+        output: str,
+        *,
+        is_error: bool = False,
+        preview: dict[str, Any] | None = None,
+    ) -> None:
+        self._tell_above(
+            "tool_result",
+            lambda above: above.on_tool_result(call_id, name, output, is_error=is_error),
+        )
+
+    def on_error(self, message: str) -> None:
+        self._tell_above("error", lambda above: above.on_error(message))
+
+    def on_output_warning(self, call_id: str, assessment: dict[str, Any]) -> None:
+        self._tell_above(
+            "output_warning", lambda above: above.on_output_warning(call_id, assessment)
+        )
+
+    def on_intent_verdict(self, verdict: dict[str, Any], judge_event: object | None = None) -> None:
+        self._tell_above("intent_verdict", lambda above: above.on_intent_verdict(verdict))
+
+    def on_state_change(self, state: str) -> None:
+        super().on_state_change(state)
+        self._show_wait_above(state)
+
+    def on_state_change_deferred(
+        self,
+        state: str,
+        *,
+        deferred_persistence: list[Callable[[], None]],
+        owner_valid: Callable[[], bool],
+    ) -> None:
+        super().on_state_change_deferred(
+            state, deferred_persistence=deferred_persistence, owner_valid=owner_valid
+        )
+        # After its own state, and outside its session's generation lock like that.
+        deferred_persistence.append(lambda: self._show_wait_above(state))
+
+
 # ─── Workstream commands ──────────────────────────────────────────────────
 
 
@@ -821,6 +979,26 @@ def _print_ws_status_line(manager: SessionManager) -> None:
     if parts:
         sys.stderr.write(f"  {'  '.join(parts)}\n")
         sys.stderr.flush()
+
+
+def _notify_background_attention(
+    manager: SessionManager, ws_id: str, state: WorkstreamState
+) -> None:
+    """Say on stderr, while the user types, that a workstream in the background waits for them.
+
+    A sub-agent has no tab to go to. It asks through the workstream above it.
+    """
+    if state != WorkstreamState.ATTENTION or ws_id == manager.active_id:
+        return
+    ws = manager.get(ws_id)
+    if ws is None or ws.is_sub_agent:
+        return
+    sys.stderr.write(
+        f"\a\r\033[s\033[1A\033[K"
+        f"  {YELLOW}\u25c6 {manager.index_of(ws_id)}:{ws.name} needs attention{RESET}"
+        f"\033[u"
+    )
+    sys.stderr.flush()
 
 
 def _default_model_not_loaded(alias: str, registry: Any = None) -> str:
@@ -1220,7 +1398,8 @@ def _close_all_sessions(manager: SessionManager) -> None:
     skipped, and the caller still runs MCP/registry shutdown.  Best-effort
     per workstream either way — one bad teardown must not stop the rest.
     """
-    loaded = [(ws, ws.session) for ws in manager.list_all() if ws.session is not None]
+    everything = manager.list_all(include_sub_agents=True)
+    loaded = [(ws, ws.session) for ws in everything if ws.session is not None]
     for _ws, session in loaded:
         with contextlib.suppress(Exception):
             session._background_shells.signal_all()
@@ -1404,6 +1583,11 @@ _NOT_OPENABLE = (
     "Cannot resume {}: it is not an interactive workstream, or it is being created or deleted."
 )
 
+_SUB_AGENT_AT_WORK = (
+    "That is a sub-agent that is still working. It closes by itself, and is deleted with the "
+    "workstream that started it."
+)
+
 
 def _tab_is_clean(ws: Workstream) -> bool:
     """Whether closing ``ws`` now loses nothing: every message saved, no turn half-done.
@@ -1503,6 +1687,9 @@ def _handle_tab_command(
             print("Already in that workstream.")
             return
         new_ws = manager.loaded(target_id)
+        if new_ws is not None and new_ws.is_sub_agent:
+            print(yellow(_SUB_AGENT_AT_WORK))
+            return
         if new_ws is None:
             try:
                 new_ws = manager.open(target_id)
@@ -1565,6 +1752,9 @@ def _refuse_deleting_an_open_tab(manager: SessionManager, line: str) -> bool:
     ws = manager.get(target_id) if target_id else None
     if ws is None:
         return False
+    if ws.is_sub_agent:
+        print(yellow(_SUB_AGENT_AT_WORK))
+        return True
     idx = manager.index_of(ws.id)
     print(yellow(f"Workstream {idx}:{ws.name} is open here; close it first with /ws close {idx}."))
     return True
@@ -1610,7 +1800,9 @@ def _build_cli_manager(
         # The CLI consumes no SSE events: a tiny queue, and emit_* drops
         # silently on Full (the adapter already suppresses).
         global_queue=queue.Queue(maxsize=1),
-        ui_factory=lambda ws: WorkstreamTerminalUI(ws.id, adapter.manager),
+        ui_factory=lambda ws: (SubAgentTerminalUI if ws.is_sub_agent else WorkstreamTerminalUI)(
+            ws.id, adapter.manager
+        ),
         session_factory=session_factory,
     )
     manager = SessionManager(
@@ -1701,7 +1893,7 @@ def main() -> None:
         "--max-tokens",
         type=int,
         default=32768,
-        help="Max completion tokens (default: 32768)",
+        help="Max completion tokens, also for the judges on the --model model (default: 32768)",
     )
     parser.add_argument(
         "--tool-timeout",
@@ -1746,7 +1938,7 @@ def main() -> None:
         "--agent-max-turns",
         type=int,
         default=-1,
-        help="Max tool turns for agent sub-sessions, -1 for unlimited (default: -1)",
+        help="Max tool turns of a sub-agent, -1 for unlimited (default: -1)",
     )
     parser.add_argument(
         "--tool-truncation",
@@ -1957,6 +2149,7 @@ def main() -> None:
             model=model,
             context_window=context_window,
             provider=provider_name,
+            max_tokens=args.max_tokens,
         )
     except ValueError as exc:  # a configuration problem, reported like the [secrets] check
         print(f"turnstone: {exc}", file=sys.stderr)
@@ -2031,6 +2224,7 @@ def main() -> None:
         persona_snapshot: PersonaSnapshot | None = None,
         fork_reservation_token: str = "",
         workstream_lease: WorkstreamLease | None = None,
+        sub_agents: SubAgentRunner | None = None,
     ) -> ChatSession:
         assert ui is not None, "session_factory requires a non-None UI"
         del project_id
@@ -2052,15 +2246,18 @@ def main() -> None:
         if r_cfg is None:
             raise RuntimeError(f"model binding for alias {effective_alias!r} has no config")
         registry_generation = model_binding.registry_generation
+        # The flags are for a conversation.  A sub-agent gets its skill and
+        # settings from the call that starts it.
+        for_call = isinstance(ui, SubAgentTerminalUI)
         # An explicit CLI flag is the user speaking; otherwise the knobs
         # ride the shared assignment scheme (the CLI has no ConfigStore,
         # so the rungs are the model config, then unset = wire omission).
         eff_temperature = (
             args.temperature
-            if args.temperature is not None
+            if args.temperature is not None and not for_call
             else resolve_temperature_setting(r_cfg, None)
         )
-        eff_effort = args.reasoning_effort or resolve_effort_setting(r_cfg, None)
+        eff_effort = (not for_call and args.reasoning_effort) or resolve_effort_setting(r_cfg, None)
         return ChatSession(
             client=r_client,
             model=r_model,
@@ -2086,17 +2283,22 @@ def main() -> None:
             tool_search_threshold=args.tool_search_threshold,
             tool_search_max_results=args.tool_search_max_results,
             web_search_backend=args.web_search_backend,
-            skill=skill or args.skill or None,
+            skill=skill or (None if for_call else args.skill) or None,
             judge_config=judge_config,
             kind=kind,
             parent_ws_id=parent_ws_id,
             persona_snapshot=persona_snapshot,
             fork_reservation_token=fork_reservation_token,
             workstream_lease=workstream_lease,
+            sub_agents=sub_agents,
         )
 
     # The factory builds ``model_alias or registry.default``; the reader names the same.
-    manager = _build_cli_manager(session_factory, registry.has_alias, lambda: registry.default)
+    manager = _build_cli_manager(
+        session_factory,
+        registry.has_alias,
+        lambda: registry.default,
+    )
     # Renew the owner leases of the workstreams this REPL has open (#988).
     manager.start_lease_keeper()
     # CLI has no background maintenance lifespan. Recover crash-abandoned
@@ -2134,20 +2336,7 @@ def main() -> None:
         count = len(ws.session.messages) if ws.session is not None else 0
         print(f"Resumed workstream {bold(resume_target)} ({count} messages)")
 
-    # Background attention notification — write to stderr while user types
-    def _bg_attention_notify(ws_id: str, state: WorkstreamState) -> None:
-        if state == WorkstreamState.ATTENTION and ws_id != manager.active_id:
-            bg_ws = manager.get(ws_id)
-            if bg_ws:
-                idx = manager.index_of(ws_id)
-                sys.stderr.write(
-                    f"\a\r\033[s\033[1A\033[K"
-                    f"  {YELLOW}\u25c6 {idx}:{bg_ws.name} needs attention{RESET}"
-                    f"\033[u"
-                )
-                sys.stderr.flush()
-
-    manager.subscribe_to_state(_bg_attention_notify)
+    manager.subscribe_to_state(functools.partial(_notify_background_attention, manager))
 
     # Print banner
     print(f"\n{bold('Chat')} with {cyan(model)}")

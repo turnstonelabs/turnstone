@@ -5,9 +5,12 @@ envelope (``{"messages": [...]}``).  The storage handle is injected by
 the caller — this module NEVER imports a storage singleton — so the
 admin CLI and the HTTP handler share one serializer.
 
-A single workstream exports as JSON bytes; a coordinator exported with
+A single workstream exports as JSON bytes; one exported with
 ``children=True`` exports as a zip bundling the parent at ``<ws_id>.json``
-and each child at ``children/<child_id>.json`` (no manifest).
+and what it started, a coordinator's children or a conversation's
+sub-agents, at ``children/<child_id>.json`` (no manifest). What each of those
+started lies in a folder named after it, ``children/<child_id>/<id>.json``,
+and so on down.
 
 The reasoning lane is surfaced before sanitization: each assistant
 message's stored ``_provider_content`` is run through the pure
@@ -111,11 +114,22 @@ def _build_openai_json(storage: StorageBackend, ws_id: str) -> bytes:
 
 
 def _list_child_ws_ids(storage: StorageBackend, ws_id: str) -> list[str]:
-    """Return the ws_ids of every workstream whose parent is ``ws_id``."""
+    """Return the ws_ids of every workstream whose parent is ``ws_id``, sub-agents included."""
     return [
         r._mapping["ws_id"]
-        for r in storage.list_workstreams(parent_ws_id=ws_id, limit=_CHILD_EXPORT_LIMIT)
+        for r in storage.list_workstreams(
+            parent_ws_id=ws_id, limit=_CHILD_EXPORT_LIMIT, include_sub_agents=True
+        )
     ]
+
+
+def _write_below(
+    archive: zipfile.ZipFile, storage: StorageBackend, ws_id: str, folder: str
+) -> None:
+    """Write what *ws_id* started into *folder*, and what each of those started below it."""
+    for child_id in _list_child_ws_ids(storage, ws_id):
+        archive.writestr(f"{folder}/{child_id}.json", _build_openai_json(storage, child_id))
+        _write_below(archive, storage, child_id, f"{folder}/{child_id}")
 
 
 def export_workstream(
@@ -125,7 +139,7 @@ def export_workstream(
 
     With ``children=False`` (default) the result is JSON bytes for the
     single workstream.  With ``children=True`` the result is a zip
-    bundling the parent and each child workstream (one JSON entry each).
+    bundling the parent and everything below it (one JSON entry each).
 
     Raises :class:`WorkstreamNotFoundError` when ``ws_id`` has no row.
     """
@@ -140,6 +154,5 @@ def export_workstream(
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"{ws_id}.json", parent_bytes)
-        for child_id in _list_child_ws_ids(storage, ws_id):
-            zf.writestr(f"children/{child_id}.json", _build_openai_json(storage, child_id))
+        _write_below(zf, storage, ws_id, "children")
     return ExportResult(buf.getvalue(), "application/zip", f"{ws_id}.zip")

@@ -3,8 +3,8 @@
 Turnstone exposes a role-specific built-in tool surface plus any configured MCP
 tools through provider-native or OpenAI-compatible function calling. Built-in
 schemas live under `turnstone/tools/` and are loaded by
-`turnstone/core/tools.py`; metadata selects the interactive, coordinator, and
-task-agent subsets. MCP tools are discovered from configured servers by
+`turnstone/core/tools.py`; metadata selects the interactive and coordinator
+subsets. MCP tools are discovered from configured servers by
 `turnstone/core/mcp_client.py`.
 
 ---
@@ -23,8 +23,6 @@ schema plus turnstone-specific metadata keys:
     "properties": { ... },
     "required": ["param1"]
   },
-  "task_agent": true,
-  "auto_approve": true,
   "primary_key": "param1"
 }
 ```
@@ -34,10 +32,8 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 
 | Key              | Type | Meaning |
 |------------------|------|---------|
-| `task_agent`     | bool | Tool is available to task sub-agents. |
 | `coordinator`    | bool | Tool is available to coordinator sessions. Without `interactive: true` alongside it, this reads as coord-only and the tool is stripped from interactive sessions. |
 | `interactive`    | bool | Opt a `coordinator: true` tool back into interactive sessions (dual-kind tools like `memory`). |
-| `auto_approve`   | bool | Tool runs without user confirmation (read-only, safe operations). |
 | `primary_key`    | str  | When the model sends a bare string instead of JSON args, map it to this parameter name. |
 | `kind_variants`  | dict | Per-kind description / parameter-schema overlays so each session kind sees only the surface it can use (see `memory.json`). |
 | `cwd_note`       | str  | Sentence appended to the description at session build time with `{working_dir}` substituted — declare on tools whose semantics depend on the process working directory (see `bash.json`, `apply_cwd_context`). |
@@ -53,8 +49,6 @@ set lives in `_META_KEYS` in `turnstone/core/tools.py`):
 | Name                | Description |
 |---------------------|-------------|
 | `TOOLS`             | The complete loaded built-in union. Sessions send a kind-specific subset (`INTERACTIVE_TOOLS` or `COORDINATOR_TOOLS`). |
-| `TASK_AGENT_TOOLS`  | Tools with `task_agent: true` -- available to task sub-agents. Includes write operations. |
-| `TASK_AUTO_TOOLS`   | Set of all tool names with `auto_approve: true` -- used by task-agent sub-sessions to skip confirmation for matching available tools. |
 | `BUILTIN_TOOL_NAMES`| Frozenset of the built-in union. Used by tool search to distinguish built-ins from deferrable MCP tools. |
 | `PRIMARY_KEY_MAP`   | Dict mapping tool name to its `primary_key` parameter name. |
 
@@ -78,8 +72,8 @@ model.
   a tool an operator revoked. The offer is the tool list of the request the
   model was answering, recorded by the call that sent it
   (`ModelTurnResult.offer`) and handed to dispatch by every loop: the main
-  loop, a task agent, and the eval harness. Dispatch has no list of its own
-  to fall back on: the offer is a required argument all the way down. A
+  loop and those of the evals. Dispatch has no list of its own to fall back
+  on: the offer is a required argument all the way down. A
   refused call is not parsed, raises no approval, and runs nothing; its
   refusal is its result.
   The model reads that refusal as it would for a name no tool has ("Tool 'x'
@@ -90,7 +84,7 @@ model.
   shown a notice saying so instead of an error.
   The rule holds for a built-in tool the session's kind does not send, one a
   persona hides, one left out for lack of a backend, an MCP tool that tool
-  search has not loaded, and a task agent's call for another task agent. A
+  search has not loaded, and `task_agent` on the last level of sub-agents. A
   revoked tool reads "revoked" where the request offered it or its tool
   search could load it; a revoked name the request never offered is refused
   like any other name it did not offer. The list is recorded as it is handed
@@ -110,12 +104,26 @@ model.
 
 ### Phase 2: Approve
 
-Prepared items are sent to the UI via `ui.approve_tools(items)`. Several
-parallel task agents may leave independent `ApprovalCycle` objects pending on
-one workstream; each round owns a `cycle_id`, event, result, and verdict set.
-Remote clients resolve the exact round by `cycle_id` (or a member `call_id`).
+Prepared items are sent to the UI via `ui.approve_tools(items)`. A sub-agent
+asks in its own workstream, and its question shows in every workstream above it
+too, so several can wait in one conversation; each round owns a `cycle_id`,
+event, result, and verdict set. Remote clients resolve the exact round by
+`cycle_id` (or a member `call_id`).
 
-- The UI displays each tool's header and preview to the user.
+- The UI displays each tool's header and preview to the user. When a call asks, its
+  command, file change, task or MCP values stand there whole, and a header that shortens
+  a text says how much it leaves out. A header is one line, and a line break within a
+  value starts no line of the card's own: what follows it stands further in. Settings,
+  such as a watch's `max_polls` or the `model` of a new workstream, and the content of a
+  skill that `skills` creates or updates (its length shows) are only in the web UI's
+  full call.
+- A character that a reader couldn't see, because it turns the reading order or is
+  drawn as nothing, shows as its code point, such as `[U+2067]`, except where the
+  script uses it: Persian, Hindi and emoji, for example, keep their joiners.
+- The web UI, Discord and Slack show a call with its credentials redacted, and a
+  redaction can hide more than a secret. When it hides part of a call that a question
+  is about, the question warns that Approve runs the unredacted call. In the web UI
+  the buttons that approve are then orange, and don't glow as recommended.
 - Items where `needs_approval` is `False` (auto-approved tools) are shown
   but do not block execution.
 - Items where `needs_approval` is `True` require the user to accept or deny.
@@ -124,7 +132,7 @@ Remote clients resolve the exact round by `cycle_id` (or a member `call_id`).
   so that specific tool type is auto-approved going forward (other tool types still
   prompt). This is per-tool, not blanket.
 - If `auto_approve` is `True` on the session (via `--skip-permissions` or workstream
-  template), all tools are approved automatically.
+  template), all tools are approved automatically, also for its sub-agents.
 - When Smart Approvals are enabled, one immutable judge/settings snapshot is
   stamped onto the whole batch. The batch auto-approves only when every gated
   item has a qualifying verdict; partial or mixed qualification fails closed to
@@ -160,19 +168,18 @@ without exposing unreviewed model output as a tool result.
 
 After `_execute_tools()` returns, the main `send()` loop compacts/truncates
 completed results to the remaining shared budget and then runs the heuristic
-and optional LLM output guard. The task-agent loop deliberately guards the
-observed raw output before applying its size cap, so truncation cannot hide a
-sensitive result from that check. Both loops guard each text part a tool wrote
-into a list result; the only list result today, `read_file` on an image, holds
-just the framework's header, which is not guarded. Both follow a flagged
-result with the same `output_guard` advisory, appended after the step's
-complete tool-result block. The advisory is checked against the result as the
-model receives it: a result cut after the guard read it (the task agent's cap,
-which the guard reads past, or the main loop's re-cut of a result redaction
-made longer than its share) says the finding may concern the part that was
-cut, and keeps only the cited lines the cut left in place.
+and optional LLM output guard. What a cut leaves of a credential is redacted
+first. A sub-agent's results take the same path in its own session.
 
-After guard work, the owning loop rechecks generation ownership. On the main
+Each text part a tool wrote into a list result is guarded; the only list result
+today, `read_file` on an image, holds just the framework's header, which is not
+guarded. An `output_guard` advisory follows a flagged result, appended after the
+step's complete tool-result block. The advisory is checked against the result as
+the model receives it: a result cut after the guard read it (the re-cut of a
+result redaction made longer than its share) says the finding may concern the
+part that was cut, and keeps only the cited lines the cut left in place.
+
+After guard work, the loop rechecks generation ownership. On the main
 conversation path, one generation-fenced commit appends the complete
 tool-result block, advisories, feedback, and queued user turns; its durable
 records run in FIFO order outside the lifecycle lock. A force-cancelled
@@ -200,10 +207,11 @@ into its successor's trajectory.
   file-path and `attachment:` targets are local reads and run unprompted like
   `read_file`
 
-Note: The JSON schema metadata key `auto_approve` controls membership in
-`TASK_AUTO_TOOLS` (used for task agent sub-sessions). The actual runtime
-approval behavior is determined by the `needs_approval` field set in each
-`_prepare_*` method on `ChatSession`. These two mechanisms can differ.
+The `needs_approval` field that each `_prepare_*` method on `ChatSession` sets
+decides which of the two applies, for a conversation's calls and for its
+sub-agents' calls alike. A call that needs approval then goes through the same
+gate from both: tool policies, auto-approve lists, "Always" grants, Smart
+Approvals, then a person.
 
 ---
 
@@ -257,7 +265,6 @@ Execute a bash command and return stdout + stderr.
 - **What it does**: Runs the command in a subprocess with a configurable timeout. Commands are sanitized and checked against a blocklist (e.g. `rm -rf /`). Environment variables containing secrets are scrubbed (`*_KEY`, `*_SECRET`, `*_TOKEN`, etc.). Stdin never takes input from the CLI's terminal: a command gets `/dev/null`, so one that reads it gets end-of-file at once. A background shell (`run_in_background`) gets `/dev/null` too, unless the process's own stdin is a terminal (the CLI): then it gets a pseudo-terminal of its own that nothing is typed into, so a long-running program keeps running, and one that waits for input waits until `kill_shell` stops it.
 - **Output format**: Stdout is returned directly. Stderr lines are prefixed with `[stderr]` so the model can distinguish them. When the command itself redirects stderr to stdout (`2>&1`), no prefix is added. Output exceeding 256KB is truncated (head + tail preserved, middle replaced with a truncation notice).
 - **Auto-approve**: No -- requires user confirmation.
-- **Agent availability**: `task_agent` only.
 
 ---
 
@@ -275,7 +282,6 @@ base64-encoded image data for supported image formats.
 - **What it does**: For text files, reads and returns content with line numbers. For PNG, JPEG and WebP images, returns image data as multi-part content when the model supports vision, or a text description when it does not. The image type comes from the file's content, not its extension, and only those three formats are sent, since vision providers do not all accept others: a GIF, BMP, TIFF or ICO file, or any other content under an image extension, returns an error. SVG files are read as text. Images larger than 4 MB are rejected, as are paths that are not regular files. An image with transparent areas is sent, and stored with the result, as an uploaded image is: with them filled with white, black or mid grey, whichever the content's edges stand out on most, since providers otherwise remove transparency each their own way. Must be called before `edit_file` on the same path (the session tracks which files have been read).
 - **Vision support**: Controlled by `ModelCapabilities.supports_vision`. All commercial OpenAI and Anthropic models have vision enabled. Local models (vLLM, llama.cpp, NIM) default to off — enable via `[models.*.capabilities] supports_vision = true` in config.toml.
 - **Auto-approve**: Yes.
-- **Agent availability**: `task_agent`.
 
 ---
 
@@ -291,7 +297,6 @@ Write content to a file, creating it if needed.
 
 - **What it does**: Creates or overwrites (or appends to) the file at the given path. Parent directories are created as needed.
 - **Auto-approve**: No -- requires user confirmation.
-- **Agent availability**: `task_agent` only.
 
 ---
 
@@ -314,7 +319,6 @@ Replace exact strings in a file, or apply multiple replacements atomically.
 - **Batch mode**: The `edits` array accepts multiple `{old_string, new_string, near_line?}` entries applied atomically. All edits are validated before any are applied. Overlapping edits (two entries targeting the same text region) are rejected. Edits are applied in reverse file-position order so character offsets stay stable.
 - **Replace-all mode**: When `replace_all` is true, all occurrences are replaced via `str.replace()`. The approval preview shows the occurrence count.
 - **Auto-approve**: No -- requires user confirmation.
-- **Agent availability**: `task_agent` only.
 
 ---
 
@@ -331,7 +335,6 @@ Show a unified diff between two files, or between a file and a provided string.
 
 - **What it does**: Returns unified diff output using Python's `difflib`. Binary files (containing null bytes) are rejected with a clear error. Files read through `diff_file` satisfy `edit_file`'s read guard — you can diff then edit without a separate `read_file` call. Large diffs are streamed with early cutoff at the tool truncation limit.
 - **Auto-approve**: Yes (read-only).
-- **Agent availability**: `task_agent`.
 
 ---
 
@@ -346,7 +349,6 @@ Search file contents for a regex pattern.
 
 - **What it does**: Recursively searches for the pattern with ripgrep, or `grep -rn` where ripgrep is not installed, skipping dependency and build directories. Returns matching lines with file paths and line numbers.
 - **Auto-approve**: Yes.
-- **Agent availability**: `task_agent`.
 
 ---
 
@@ -404,8 +406,8 @@ Fetch a web page or PDF and extract specific information from it.
   network. The approval prompt marks such requests. A private IP address is
   marked from the first request; a hostname is marked after an executed request
   has found it private, which refuses that request and asks the model to repeat
-  the call, so the repeat is approved as a private-network request. Task agents
-  also send these tagged requests through the approval gate, including its
+  the call, so the repeat is approved as a private-network request. Sub-agents
+  send every request, tagged or not, through the approval gate, including its
   configured approval policies. If a remembered hostname no longer resolves
   wholly private, that request is refused and its private tag is forgotten; a
   now-public hostname can be retried as an ordinary request. A public site
@@ -429,9 +431,8 @@ Fetch a web page or PDF and extract specific information from it.
   refused because a proxy could resolve the destination independently. Hosts
   excluded by `NO_PROXY` can connect directly.
 - **Which model reads the page**: The alias set in `tools.web_fetch_alias`
-  (console **Models → Roles → Web fetch**), in conversations and task agents
-  alike. When it's empty, the model that called web_fetch reads: the session's
-  model, or the task agent's model at the effort its own turns use. A set alias
+  (console **Models → Roles → Web fetch**), in conversations and sub-agents
+  alike. When it's empty, the model that called web_fetch reads. A set alias
   reads with its own settings, even when it is the session's alias. While it
   can't be used (it isn't loaded, or its client can't be built), web_fetch
   refuses the call before asking for approval, and it never reads with another
@@ -442,7 +443,7 @@ Fetch a web page or PDF and extract specific information from it.
   `judge.output_guard_llm` is on (off by default). The page and the question go
   to the reading model whatever model the conversation runs on: with the setting
   pointing at a hosted model, a conversation on a local model sends its fetches
-  there, and with the setting empty, so does a task agent running on a hosted
+  there, and with the setting empty, so does a sub-agent running on a hosted
   model.
 - **Request headers**: Every request, redirects included, identifies as
   `User-Agent: turnstone/1.0` and prefers HTML and English (`Accept`,
@@ -469,7 +470,6 @@ Fetch a web page or PDF and extract specific information from it.
   native PDF input are told that local PDF processing isn't available. Models
   receiving PDFs natively do not start this worker.
 - **Auto-approve**: No -- requires user confirmation (makes network requests).
-- **Agent availability**: `task_agent`.
 
 ---
 
@@ -487,9 +487,8 @@ Search the web using a text query.
   - **Anthropic**: Replaced at the API boundary with Anthropic's `web_search_20250305` server-side tool. Claude decides when to search; the API executes it and returns results with citations inline. No backend needed.
   - **OpenAI search models** (`gpt-5-search-api`): Replaced with `web_search_options` parameter. The model always searches and returns `url_citation` annotations.
   - **Local/vLLM models**: Falls back to a self-hosted [SearxNG](https://searxng.org) instance. Set `searxng_url` in `config.toml` `[tools]` or `$TURNSTONE_SEARXNG_URL` (the docker-compose stack bundles a `searxng` service and points at it by default). Operators with a custom MCP search server can instead set `web_search_backend = "mcp:server:tool"`.
-- **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, for the session and for task agents alike, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
-- **Auto-approve**: Yes (auto-approved for all tool dispatch paths).
-- **Agent availability**: `task_agent`.
+- **Availability**: Sent when the model's provider runs web search itself, or when a search backend is configured for the workstream. Otherwise the tool is left out of the request, and the system prompt carries neither its tool pattern nor the web search policy, so a model is not told to use a tool it is not offered. Whether a backend is configured is decided when a workstream is created or rehydrated and holds until it is next rehydrated, so neither the tool list nor the system prompt changes mid-conversation when a backend is added or removed. A backend configured later reaches an open workstream when it is next rehydrated; one removed stays offered until then, and a search reports that no backend is available. An MCP search backend counts as configured while its server is still connecting.
+- **Auto-approve**: No -- requires user confirmation (makes network requests). A search that the model's provider runs itself is not a call to turnstone, so nobody is asked and no tool policy applies to it, in a conversation or in a sub-agent.
 
 ---
 
@@ -562,11 +561,10 @@ Show the user rich content in a preview pane beside the conversation.
   Downloads reuse that stored name with an ASCII-safe fallback. The model receives only a one-line
   confirmation — to reason about content, use `web_fetch` / `read_file` instead. Preview content is
   size-capped per kind (pages 4 MB, PDFs 32 MB, images 4 MB, tables 2 MB, text 512 KB) and GC'd with
-  the workstream.
+  the workstream. A sub-agent's preview doesn't open by itself: its step has a chip that opens it.
 - **Auto-approve**: URL targets require confirmation (network access); file
   paths and `attachment:` targets run unprompted (local reads).
-- **Agent availability**: interactive sessions only (not `task_agent`, not
-  coordinators).
+- **Session kinds**: Interactive sessions only, not coordinators.
 - **Surfaces**: the pane renders in the web UI (standalone and console). The
   CLI prints the confirmation line only — there is no terminal pane.
 
@@ -574,7 +572,8 @@ Show the user rich content in a preview pane beside the conversation.
 
 ## Sub-agents
 
-Delegate general-purpose tasks to autonomous sub-agents.
+Hand work to other agents: a coordinator to child workstreams, an interactive
+session to sub-agents.
 
 ### spawn_batch
 
@@ -597,7 +596,7 @@ Delegate general-purpose tasks to autonomous sub-agents.
   batch hard-errors rather than truncating). Lifecycle state at spawn isn't
   returned — call inspect_workstream if you need it.
 - **Auto-approve**: No -- requires user confirmation.
-- **Agent availability**: Coordinator only.
+- **Session kinds**: Coordinator only.
 
 ---
 
@@ -632,32 +631,83 @@ Delegate general-purpose tasks to autonomous sub-agents.
   — re-read with inspect_workstream. Lifecycle state (idle / running / etc.)
   is not in this response — read it via inspect_workstream.
 - **Auto-approve**: No -- requires user confirmation.
-- **Agent availability**: Coordinator only.
+- **Session kinds**: Coordinator only.
 
 ---
 
 ### task_agent
 
-Delegate a general-purpose task to an autonomous sub-agent and get its final answer back.
+Hand a self-contained piece of work to a sub-agent and get its final message back.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
 chat-template channel names on some local models.
 
 | Parameter | Type   | Required | Description |
 |-----------|--------|----------|-------------|
-| `prompt`  | string | yes      | Complete task description for the sub-agent. |
-| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. |
-| `persona` | string | no       | Persona name: sets the sub-agent's identity (base system prompt) and limits it to that persona's tools. Omit for the default autonomous task-agent identity. |
+| `prompt`  | string | yes      | The task, complete in itself: what to do, where to look, what you already know, and what its last message must contain. |
+| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. It has the caller's own skill, and the scripts that come with that, only when it is named here. |
+| `persona` | string | no       | Persona name. Gives the sub-agent that persona's role and that persona's own tools, which can be more or fewer than the caller's. Omit it to give the sub-agent the caller's. |
 | `model`   | string | no       | Model alias to run this task agent on. Omit to use the current session model. (No alternative aliases configured in this session. |
 
-- **What it does**: Spawns a sub-agent that inherits the production
-  `TASK_AGENT_TOOLS` set (read, write, edit, search, bash, and web tools). The
-  sub-agent runs autonomously to completion. A selected persona can narrow
-  that final lane but cannot add memory: task agents are memory-disabled in
-  1.8 regardless of the child persona's memory flag. Use for work that requires
-  file modifications or command execution.
+- **What it does**: Starts a workstream of its own next to the caller's, on the
+  same node and the same files, waits for it, and returns its last message. The
+  sub-agent sees nothing of the caller's conversation but the prompt, and what a
+  person typed when approving the call. Otherwise it is an ordinary workstream,
+  with its own history, compaction, judge and output guard, and several can work
+  side by side.
+- **What it is given**: The persona that the call names, with that persona's own
+  tools, MCP and memory settings, also those that the caller lacks. Without a
+  name it gets the caller's persona. The model is the one that the call names,
+  else `model.task_alias`, `[model].task_model` or `[model].agent_model`, else
+  the caller's own. It acts as the person whose message started the turn, in the
+  same project. A skill applies as it was approved, even if it is edited or
+  deleted meanwhile. What each of the two has read doesn't count for the other:
+  the sub-agent reads a file again before it edits it, and so does the caller
+  afterwards.
+- **Approvals**: A sub-agent asks by the same rules as any workstream (see
+  [Tool Approval Flow](#tool-approval-flow)). Approving `task_agent` doesn't
+  approve its calls. A run that nobody watches needs them approved beforehand;
+  see [Approvals in a scheduled run](console.md#approvals-in-a-scheduled-run). Its
+  question shows in the caller's workstream too, and in every one above that,
+  and can be answered in any of them. *Always* covers everything below the
+  workstream where it is chosen, and so does an approval of everything
+  (skip-permissions), also for tools that the caller lacks. A persona that has
+  `task_agent` therefore doesn't limit a run that approves everything (see
+  [Sub-agents](personas.md#choosing-a-persona)). The approval card of the
+  call lists the tools that the caller lacks: those that a named persona adds,
+  and `web_search` if only the sub-agent's model brings it.
+- **How it ends**: With its last message. Its background commands and its
+  watches end with it, and it can't be opened again. Its history stays readable
+  until it or the conversation at the top is deleted, and a copy of it is an
+  ordinary workstream. When it doesn't finish (it was stopped or closed, its model
+  failed, its last reply was cut at the length limit or stopped by a content
+  filter, its tool turns ran out), the call returns an error that says why, what
+  it completed, which calls failed, what had no effect and what is UNKNOWN, and
+  quotes its last words. A call that is stopped itself quotes nothing. Stop,
+  close and delete take every level below along. A rewind or a retry deletes the
+  sub-agents of the calls that it removes.
+- **Limits**: Two levels of sub-agents below a conversation (the last one isn't
+  offered the tool), `tools.agent_max_turns` rounds of tool calls for each (no
+  limit by default), and as many at a time on a node as `server.max_workstreams`
+  says, counted apart from its other workstreams. A call without room fails at
+  once, and the model reads why. A sub-agent keeps its place while it waits for
+  an answer, without an end by default. On a node that several people share, set
+  `tools.approval_timeout_seconds`, for example to 3600: a question that nobody
+  has answered by then counts as refused, and its sub-agent goes on, reports and
+  frees the place.
+- **Its records**: Its audit, verdict and usage rows carry its own workstream
+  id, and its usage counts for the person that it acts as. The audit row
+  `workstream.sub_agent_started` links it to the workstream that started it.
+  `turnstone-admin export <id> --children` writes the sub-agents of a
+  conversation too, also one that a restart cut off, which has no card.
+- **Space in the database**: Some 53 KB on SQLite or 42 KB on PostgreSQL for a
+  small job of about ten tool results, roughly 0.4 MB or 0.3 MB for one whose
+  context grows to about 100,000 tokens, and up to 4 MB for each picture that it
+  reads. All of it stays as long as the conversation at the top. One without a
+  name is deleted `session.retention_days` days after its last use, when a node
+  starts; one with a name stays.
 - **Auto-approve**: No -- requires user confirmation.
-- **Agent availability**: Top-level only.
+- **Session kinds**: Interactive sessions only, not coordinators.
 
 ---
 
@@ -700,7 +750,6 @@ Structured persistent memory across sessions with typed, scoped entries.
   only on a successful memory-tool save; REST/SDK saves are unchanged and
   console health remains unconditional.
 - **Auto-approve**: Yes.
-- **Agent availability**: Not available to task agents.
 
 ---
 
@@ -715,7 +764,6 @@ Search conversation history for past messages and tool results.
 
 - **What it does**: Searches conversation history across sessions using FTS5 full-text search. Returns matching messages, tool calls, and tool results with timestamps and workstream context.
 - **Auto-approve**: Yes.
-- **Agent availability**: Not available to task agents.
 - **Session kinds**: Interactive and coordinator sessions. On both, results are limited to what the acting user may see: workstreams in another user's private project are left out.
 
 ---
@@ -735,7 +783,8 @@ Send a notification to a user or channel on an external platform.
 | `title`        | string | no       | Optional short title (rendered as bold prefix). |
 
 Provide either `username` for user-based targeting or `channel_type` +
-`channel_id` for direct targeting. Do not combine both.
+`channel_id` for direct targeting. Do not combine both. A turn sends at most five
+notifications, those of its sub-agents included.
 
 Discord notifications support `<@USER_ID>`, `<@&ROLE_ID>`, `@everyone`, and `@here`, subject to Discord's
 permissions and the recipient's notification settings. For a DM, pass the user's Discord ID as
@@ -743,7 +792,6 @@ permissions and the recipient's notification settings. For a DM, pass the user's
 
 - **What it does**: Sends a notification via the channel gateway's HTTP endpoint (`POST /v1/api/notify`). The server queries the `services` table for healthy channel gateways, authenticates with a service JWT (`aud: turnstone-channel`), and delivers to the first healthy gateway. On failure, retries up to 2 additional times with backoff (1s, 3s). Rate-limited to 5 notifications per turn (counter only increments on success).
 - **Auto-approve**: Yes — notifications are time-sensitive and auto-approved so the model can alert users urgently.
-- **Agent availability**: `task_agent`.
 
 > See [Channel Integrations: Notifications](channels.md#notifications)
 > for the full delivery flow, service registry details, and security
@@ -834,7 +882,6 @@ data.get("mergedAt") is not None
 - Duplicate names rejected among active watches in the same workstream.
 
 - **Auto-approve**: `create` requires approval; `list`, `cancel`, and `read` are auto-approved.
-- **Agent availability**: Main session only — not available to task sub-agents.
 
 > See [Watch Architecture](diagrams/png/18-watch-architecture.png) for the
 > full poll → evaluate → dispatch flow.
@@ -885,36 +932,35 @@ its own approval rule.
 - **Auto-approve**: `find` and `get` are auto-approved (read-only). `load`
   requires approval (it changes session behavior). The write actions require
   approval and the `model.skills.write` permission, which no role has by default.
-- **Agent availability**: Interactive and coordinator sessions; not available to
-  task sub-agents.
+- **Session kinds**: Interactive and coordinator sessions.
 
 ---
 
 ## Interactive Tool Summary
 
-This table describes the ordinary interactive surface. Coordinator sessions
-receive their delegation/lifecycle tools instead, and task agents receive the
-metadata-selected `TASK_AGENT_TOOLS` subset.
+This table describes the ordinary interactive surface, which sub-agents have too
+where their persona allows it. Coordinator sessions receive their
+delegation/lifecycle tools instead.
 
-| Tool         | Category   | Auto-approve | task_agent | primary_key |
-|--------------|------------|--------------|------------|-------------|
-| `bash`       | File Ops   | No           | Yes        | `command`   |
-| `read_file`  | File Ops   | Yes          | Yes        | `path`      |
-| `write_file` | File Ops   | No           | Yes        | `content`   |
-| `edit_file`  | File Ops   | No           | Yes        | `old_string`|
-| `search`     | File Ops   | Yes          | Yes        | `query`     |
-| `web_fetch`  | Info       | No           | Yes        | `url`       |
-| `web_search` | Info       | No           | Yes        | `query`     |
-| `open_preview`| Info      | URL: no; path/attachment: yes | No | `target` |
-| `task_agent` | Agent      | No           | No         | `prompt`    |
-| `memory`     | Memory     | Yes          | No         | `name`      |
-| `recall`     | Memory     | Yes          | No         | `query`     |
-| `notify`     | Notify     | Yes          | Yes        | `message`   |
-| `watch`      | Monitor    | No (create)  | No         | `command`   |
-| `read_resource`| MCP      | No           | Yes        | `uri`       |
-| `use_prompt` | MCP        | No           | Yes        | `name`      |
-| `skills`     | Skills     | find, get    | No         | `action`    |
-| `tool_search`| Search     | Yes          | No         | `query`     |
+| Tool         | Category   | Auto-approve | primary_key |
+|--------------|------------|--------------|-------------|
+| `bash`       | File Ops   | No           | `command`   |
+| `read_file`  | File Ops   | Yes          | `path`      |
+| `write_file` | File Ops   | No           | `content`   |
+| `edit_file`  | File Ops   | No           | `old_string`|
+| `search`     | File Ops   | Yes          | `query`     |
+| `web_fetch`  | Info       | No           | `url`       |
+| `web_search` | Info       | No           | `query`     |
+| `open_preview`| Info      | URL: no; path/attachment: yes | `target` |
+| `task_agent` | Agent      | No           | `prompt`    |
+| `memory`     | Memory     | Yes          | `name`      |
+| `recall`     | Memory     | Yes          | `query`     |
+| `notify`     | Notify     | Yes          | `message`   |
+| `watch`      | Monitor    | No (create)  | `command`   |
+| `read_resource`| MCP      | No           | `uri`       |
+| `use_prompt` | MCP        | No           | `name`      |
+| `skills`     | Skills     | find, get    | `action`    |
+| `tool_search`| Search     | Yes          | `query`     |
 
 ---
 
@@ -994,13 +1040,6 @@ CLI flags override the config file:
    again before it calls a tool it found earlier. With provider-run search the
    deferred tools are in every request, so this does not arise.
 
-### Agent exemption
-
-Task sub-agents do not use tool search. They operate on the scoped tool set
-(`TASK_AGENT_TOOLS`) with MCP tools merged in. Tool search is only active for
-the top-level session, where the model can interactively search for tools it
-needs.
-
 ---
 
 ## MCP Tools (External)
@@ -1036,11 +1075,16 @@ MCP-compatible service.
    Python's. A schema holding NaN or an infinity, which no JSON request can carry, is
    left out too. Rules a provider adds beyond JSON Schema are not checked: a provider
    that refuses, say, an array schema without `items` still refuses requests that
-   offer such a tool. The server's other tools are published as usual. Its status
-   lists each tool left out with the schema field that is wrong (`skipped_tools`,
-   shown in the admin console's MCP Servers tab), and a warning in the log names them
-   when a catalog first leaves them out and whenever they change (once for each user's
-   catalog of a per-user server).
+   offer such a tool. A tool whose name a question about a call couldn't show is left
+   out as well: a person decides by that name. That is a name with a line break, one
+   with a character that can't be seen where its script doesn't use it, or one longer
+   than 256 characters. Spaces, dots and letters of any script stay, since some model
+   servers take them; a provider that doesn't still refuses requests that offer such a
+   tool. The server's other tools are published as usual. Its status lists each tool
+   left out with what is wrong with its schema or its name (`skipped_tools`, shown in
+   the admin console's MCP Servers tab), and a warning in the log names them when a
+   catalog first leaves them out and whenever they change (once for each user's catalog
+   of a per-user server).
 
 4. **Merging**: MCP tools are appended after the role's built-in tools via
    `merge_mcp_tools()`. Built-in tools appear first, giving them natural LLM priority.
@@ -1081,9 +1125,7 @@ gives per-tool-type granularity (e.g., all `use_prompt` calls).
 
 ### Sub-agent availability
 
-MCP tools are available to:
-- **Main session** — full access
-- **Task sub-agents** — via `self._task_tools` (merged list)
+A sub-agent has MCP tools when its persona has MCP on, as any workstream does.
 
 ### Naming convention
 
@@ -1242,8 +1284,8 @@ comes back current.
 
 When tools change, `MCPClientManager` rebuilds its merged tool list using copy-on-write
 (new list/dict objects assigned atomically) and notifies all active `ChatSession`
-instances via registered listener callbacks. Each session rebuilds its `_tools`,
-`_task_tools`, and reconstructs its `ToolSearchManager` (if active),
+instances via registered listener callbacks. Each session rebuilds its `_tools`
+and reconstructs its `ToolSearchManager` (if active),
 preserving the set of previously expanded (discovered) tools.
 
 ```
@@ -1306,7 +1348,6 @@ Use read_resource(uri='...') to access the resources listed above.
 
 - **What it does**: Reads the resource from its MCP server via `MCPClientManager.read_resource_sync()`. Returns text content for text resources or base64-encoded data for binary resources. Output is truncated by the standard tool output limiter.
 - **Auto-approve**: No -- requires user confirmation (reads external data).
-- **Agent availability**: `task_agent`.
 
 ### Caching
 
@@ -1365,7 +1406,6 @@ connection opens. Each prompt is stored with its prefixed name
 
 - **What it does**: Invokes an MCP prompt by name via `MCPClientManager.get_prompt_sync()`, expanding it into messages. Returns the expanded prompt content formatted as `[role]: content` blocks joined with blank lines. The prompt catalog is listed in the system message so the model knows which prompts are available. Output is truncated by the standard tool output limiter.
 - **Auto-approve**: No -- requires user confirmation (invokes external prompt servers).
-- **Agent availability**: `task_agent`.
 
 ### Invocation
 

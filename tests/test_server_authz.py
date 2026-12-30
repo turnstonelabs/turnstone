@@ -393,6 +393,7 @@ def app_client(tmp_path, monkeypatch):
     mgr = SessionManager(
         adapter, storage=get_storage(), max_active=10, node_id="node-test", event_emitter=adapter
     )
+    adapter.attach(mgr)
     app = create_app(
         workstreams=mgr,
         global_queue=gq,
@@ -1403,7 +1404,7 @@ class TestInteractiveCancelLifted:
             ws.worker_thread = predecessor
             ws._worker_principal_id = "alice"
 
-        def _cancel_and_replace_target() -> None:
+        def _cancel_and_replace_target(_principal_id: str) -> None:
             # Deterministically occupy the exact window between the handler's
             # target snapshot and its later force-ownership decision.
             with ws._lock:

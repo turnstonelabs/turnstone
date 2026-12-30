@@ -151,21 +151,32 @@ SSE events are deserialized into typed dataclasses. Use `event.type` to discrimi
 | `user_turn` | `UserTurnEvent` | `ws_id`, `content`, `attachments`, `sender`, `source`, `client_send_ids`, `_event_id` |
 | `content` | `ContentEvent` | `text` |
 | `reasoning` | `ReasoningEvent` | `text` |
-| `tool_info` | `ToolInfoEvent` | `items` |
-| `approve_request` | `ApproveRequestEvent` | `cycle_id`, `items` |
-| `tool_result` | `ToolResultEvent` | `call_id`, `name`, `output`, `is_error`, `preview`, `accepted`, `effect_status`, `_event_id` |
-| `tool_output_chunk` | `ToolOutputChunkEvent` | `call_id`, `chunk` |
+| `tool_pending` | `ToolPendingEvent` | `items`, `agent_ws_id` |
+| `tool_info` | `ToolInfoEvent` | `items`, `agent_ws_id` |
+| `approve_request` | `ApproveRequestEvent` | `cycle_id`, `items`, `agent_ws_id`, `asked_by` |
+| `tool_result` | `ToolResultEvent` | `call_id`, `name`, `output`, `is_error`, `preview`, `accepted`, `effect_status`, `agent_ws_id`, `_event_id` |
+| `tool_output_chunk` | `ToolOutputChunkEvent` | `call_id`, `chunk`, `agent_ws_id` |
+| `intent_verdict` | `IntentVerdictEvent` | `verdict_id`, `call_id`, `risk_level`, `confidence`, `recommendation`, `reasoning`, `tier`, `agent_ws_id` |
+| `output_warning` | `OutputWarningEvent` | `call_id`, `risk_level`, `flags`, `agent_ws_id` |
 | `status` | `StatusEvent` | `prompt_tokens`, `total_tokens`, `pct`, `effort`, `cache_creation_tokens`, `cache_read_tokens` |
 | `error` | `ErrorEvent` | `message` |
 | `info` | `InfoEvent` | `message` |
 | `stream_end` | `StreamEndEvent` | — |
 | `state_change` | `StateChangeEvent` | `state` ∈ `running`/`thinking`/`attention`/`evaluation`/`idle`/`error` |
 | `in_progress_snapshot` | `InProgressSnapshotEvent` | `content`, `reasoning` (one-shot mid-stream refresh resume) |
-| `agent_context` | `AgentContextEvent` | `parent_call_id`, `prompt_tokens`, `context_window` (replace the latest reading for a running task agent; discard it on the matching `tool_result`) |
-| `compaction` | `CompactionEvent` | `target`, `parent_call_id`, `compaction_id`, `phase`, `ok`, `notice`; events without `target` are workstream events, while `task_agent` is transient nested progress and omits its private `summary` |
-| `approval_resolved` | `ApprovalResolvedEvent` | `cycle_id`, `call_ids`, `approved`, `feedback`, `always` |
+| `agent_context` | `AgentContextEvent` | `parent_call_id`, `agent_ws_id`, `prompt_tokens`, `context_window` (replace the latest reading for a running sub-agent; discard it on the matching `tool_result`) |
+| `compaction` | `CompactionEvent` | `target`, `parent_call_id`, `agent_ws_id`, `compaction_id`, `phase`, `ok`, `notice`; events without `target` are workstream events, while `task_agent` is that of a sub-agent and omits the `summary` |
+| `approval_resolved` | `ApprovalResolvedEvent` | `cycle_id`, `call_ids`, `approved`, `feedback`, `always`, `agent_ws_id` |
 | `cancelled` | `CancelledEvent` | — |
 | `history_resync` | `HistoryResyncEvent` | `reason`, optional `ws_id` |
+
+`agent_ws_id` names the sub-agent right below this workstream that an event comes
+from, and on the accepted result of a `task_agent` call the one that ran for it.
+It is empty (Python) or absent (TypeScript) on everything else. A question can
+also come from further down. Each of its `items` then has a `step_call_id`: the
+id, in this stream, of the `task_agent` call that runs the one who asks.
+`asked_by` is the start of that one's task. A sub-agent can ask for a tool that
+this workstream doesn't have.
 
 The Python server `send()` and console `coordinator_send()` methods accept an
 optional `client_send_id`; TypeScript `send()` accepts the equivalent
@@ -288,6 +299,31 @@ result.ok  # True if no errors and not timed out
 result.timed_out  # True if timeout expired
 ```
 
+It collects from the moment your message enters the conversation until the
+workstream next goes idle, fails, or goes on to another message that waits; in that
+case the call returns while the workstream still runs. While a tool call waits for an
+approval, the call waits too.
+
+If another turn of yours is running, your message waits for it and is cut to 2,000
+characters. If the running turn belongs to somebody else, the call doesn't wait: it
+raises a `TurnstoneAPIError` with status 409 at once.
+
+There are some limits:
+
+- If the event stream drops or the workstream is closed, `errors` says so. Read the
+  answer from the history, with `get_history()`.
+- If somebody stops your turn, or the one your message waits for, `errors` says so.
+  After a forced stop of the turn your message waits for, the message stays queued,
+  and the call returns only when `timeout` expires.
+- If your message never enters the conversation, because somebody took it back or
+  pressed Stop before it got in, the call returns only when `timeout` expires (600
+  seconds by default).
+- After `timed_out` the message may still be waiting, so sending it again can run it
+  twice.
+- If you give the Python client an HTTP `timeout` of your own, keep it above 5
+  seconds. The node sends a sign of life only every 5 seconds, and a shorter timeout
+  ends the event stream.
+
 ### Attachments
 
 Upload files to a workstream and attach them to the next user turn:
@@ -404,6 +440,10 @@ for await (const event of client.streamEvents(ws.ws_id, {
   }
 }
 ```
+
+`sendAndWait()` waits for the same thing and has
+[the same limits](#turnresult) as in Python. Its `timeout` is in milliseconds and
+doesn't cover the sending of the message.
 
 ### Console Client
 

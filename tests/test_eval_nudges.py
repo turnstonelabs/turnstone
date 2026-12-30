@@ -972,15 +972,17 @@ class TestSweepValidation:
     def test_an_idle_child_without_findings_is_refused(self):
         """The C6b void, refused at sweep start: idle resolves the
         synthesized wait ``complete`` and the wait carries the child's
-        last assistant message — an idle child without one tells the
-        model the work finished and shows nothing was produced, so it
-        correctly redoes the work and the forbidden rate measures the
-        fixture.  The refusal is asked of the REAL reader, so an
-        assistant row whose content is whitespace is as hollow as no
-        assistant row at all."""
+        answer — an idle child without one tells the model that the
+        work did not finish, so it correctly redoes the work and the
+        forbidden rate measures the fixture.  The refusal is asked of
+        the REAL reader, so an assistant row whose content is
+        whitespace is as hollow as no assistant row at all, and findings
+        that a later message follows don't answer that one."""
+        findings = {"role": "assistant", "content": "Two of the five links are dead."}
         for transcript in (
             [_ASSIGNMENT_ROW],
             [_ASSIGNMENT_ROW, {"role": "assistant", "content": "   "}],
+            [_ASSIGNMENT_ROW, findings, {"role": "user", "content": "And the images?"}],
         ):
             cell = {
                 "id": "X_idle_no_findings",
@@ -1025,11 +1027,10 @@ class TestSweepValidation:
 
     def test_an_error_child_is_not_bound_by_the_findings_rule(self):
         """``error`` is terminal like ``idle``, but errored-before-output
-        is a production-REACHABLE world (``_last_assistant_text``
-        documents it) and the wait surfaces the persisted ``last_error``
-        or the honest sentinel — so an error child with only its
-        assignment is a legal fixture, while a message-less one is still
-        refused by the transcript rule."""
+        is a production-REACHABLE world and the wait says so, after the
+        persisted ``last_error`` if there is one — so an error child
+        with only its assignment is a legal fixture, while a
+        message-less one is still refused by the transcript rule."""
         _validate_cells(
             [
                 {

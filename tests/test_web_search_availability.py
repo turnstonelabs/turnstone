@@ -11,7 +11,6 @@ neither the prompt nor the tool list changes mid-conversation when a backend com
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -98,20 +97,6 @@ def test_the_prompt_names_web_search_only_while_requests_send_it(
     # The patterns of the tools that are always sent stay either way.
     assert "TOOL PATTERNS" in _prompt(session)
     assert "read_file" in _prompt(session)
-
-
-@pytest.mark.parametrize(("native", "backend"), CASES)
-def test_a_task_agents_request_follows_the_same_answer(tmp_db, native: bool, backend: bool) -> None:
-    """The agent's tool list is gated where it is built, and its identity prompt is the
-    session's, so both follow the answer the session's own request follows."""
-    session, provider = _session(native, backend)
-
-    session._exec_task({"call_id": "task-1", "prompt": "look it up"})
-
-    [request] = provider.create_streaming.call_args_list
-    available = native or backend
-    assert ("web_search" in _names(request.kwargs["tools"])) is available
-    assert ("Web Search Policy" in json.dumps(request.kwargs["messages"])) is available
 
 
 def test_a_backend_configured_later_reaches_the_workstream_when_it_is_rehydrated(tmp_db) -> None:
@@ -270,9 +255,8 @@ def test_session_code_asks_one_place_whether_web_search_is_available() -> None:
         ("core/session.py", "ChatSession._web_search_available")
     }
     assert scan.references["_web_search_available"] == {
-        ("core/session.py", "ChatSession._get_active_tools"),
+        ("core/session.py", "ChatSession._without_unusable_tools"),
         ("core/session.py", "ChatSession._build_system_prefix_plan"),
-        ("core/session.py", "ChatSession._run_agent_loop"),
         ("eval/core.py", "HeadlessSession._run_headless_loop"),
     }
     # The decision is made where the prompt is composed, dropped where a session is rehydrated,

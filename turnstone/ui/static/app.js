@@ -1591,7 +1591,7 @@ function executeDeleteWs() {
       // Update local state directly — don't call closeWorkstream which
       // would send a redundant POST to /close for an already-deleted ws.
       delete workstreams[wsId];
-      closeSessionPane(wsId);
+      closeSessionPane(wsId, "deleted");
       fireRender();
       if (!Object.keys(workstreams).length) {
         loadDashboard();
@@ -2896,9 +2896,8 @@ function openSessionPane(wsId) {
   const pm = window.TS_SHELL && window.TS_SHELL.panes;
   if (pm) pm.openPane("interactive", wsId);
 }
-function closeSessionPane(wsId) {
-  const pm = window.TS_SHELL && window.TS_SHELL.panes;
-  if (pm) pm.close("interactive:" + wsId);
+function closeSessionPane(wsId, reason) {
+  if (window.TS_SHELL) window.TS_SHELL.notifySessionClosed(wsId, reason);
 }
 
 // Lean shims for the retired tab-bar verbs the keep-code still calls — the tab
@@ -3021,6 +3020,7 @@ window.TS_APP.onRender = function (cb) {
 };
 window.TS_APP.bucketByParent = bucketByParent;
 window.TS_APP.boot = boot;
+window.TS_APP.resyncRoster = resyncRoster;
 // Live MCP-consent notifications from an interactive pane (the shared pane host
 // bridges its `onConsentDetected` here when this seam exists; the console leaves
 // it undefined, so the pane no-ops there).  Adds the server to the pending set

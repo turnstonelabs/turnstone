@@ -10,7 +10,7 @@ import openai
 import pytest
 
 from tests._session_helpers import make_session
-from turnstone.core.compaction import PromptTokenEstimator, resolve_context_usage
+from turnstone.core.compaction import resolve_context_usage
 from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
 from turnstone.core.providers._protocol import ModelCapabilities, drain_stream
 from turnstone.core.trajectory import Turn
@@ -138,7 +138,7 @@ def test_compatible_defaults_keep_reported_context(sdk_boundary, model, tools):
 
 
 @pytest.mark.parametrize("tools", [None, [SEARCH_TOOL]], ids=["implicit", "explicit"])
-def test_hosted_search_keeps_session_and_agent_context_local(sdk_boundary, tmp_db, tools):
+def test_hosted_search_keeps_the_sessions_context_local(sdk_boundary, tmp_db, tools):
     client, requests = sdk_boundary
     session = make_session()
     session.messages.append(Turn.user(MESSAGES[0]["content"]))
@@ -167,12 +167,3 @@ def test_hosted_search_keeps_session_and_agent_context_local(sdk_boundary, tmp_d
     assert session._last_usage["billed_prompt_tokens"] == 29_193
     assert session._last_usage["cache_read_tokens"] == 1_234
     assert session._chars_per_token == ratio
-
-    estimator = PromptTokenEstimator(
-        measure=lambda message: (len(message["content"]), 0, 0),
-        tool_def_chars=0,
-    )
-    before = estimator.estimate(messages)
-    ratio = estimator.chars_per_token
-    assert estimator.observe(usage=result.usage, messages=messages) == before
-    assert estimator.chars_per_token == ratio

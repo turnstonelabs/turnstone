@@ -224,7 +224,7 @@ function patchClusterState(data) {
       window.TS_SHELL &&
       typeof window.TS_SHELL.notifySessionClosed === "function"
     ) {
-      window.TS_SHELL.notifySessionClosed(data.ws_id);
+      window.TS_SHELL.notifySessionClosed(data.ws_id, data.reason);
     }
   } else if (t === "ws_rename") {
     Object.keys(clusterState.nodes).forEach(function (nid) {

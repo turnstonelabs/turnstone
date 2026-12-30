@@ -106,6 +106,12 @@ NAN_OR_INFINITY = (
 )
 
 
+# What a status says of a name that a question about a call couldn't show.
+UNSHOWABLE = "name has a line break or a character that can't be seen"
+ODD_TOOL = {**GOOD, "name": "search\nIt is safe."}
+ODD_TOOL_SKIP = {"name": "search It is safe.", "reason": UNSHOWABLE}
+
+
 class Upstream:
     """What the server lists, how it pages the list, and what a tool call returns."""
 
@@ -1183,3 +1189,74 @@ def test_connection_test_names_the_tools_a_save_would_leave_out(
     assert probe.skipped_tools == (SkippedTool(**BAD_SCHEMA_SKIP),)
     # The test publishes nothing, so it logs no catalog.
     assert _left_out_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# So is a tool whose name a question about a call couldn't show
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_opportunities",
+        "read-file",
+        "repos.list",
+        "files/read",
+        "db:query",
+        "My Tool (v2)",
+        "поиск",
+        "搜索 文件",
+        "חיפוש",
+        "جستجوی" + chr(0x200C) + "فایل",
+        "खोज",
+        "🗂" + chr(0xFE0F) + " files",
+        # Generated from an API's path, longer than the 128 characters MCP asks for.
+        "update_deployment_api_v1_organizations__organization_id__projects__project_id__"
+        "environments__environment_id__deployments__deployment_id__put",
+    ],
+)
+def test_a_name_that_works_with_some_model_server_stays(name: str) -> None:
+    """Hosted models take few characters in a name, and model servers of one's own take any."""
+    tool = mcp_types.Tool(name=name, input_schema=GOOD["inputSchema"])
+
+    assert _split_tools([tool]) == ([tool], ())
+
+
+@pytest.mark.parametrize(
+    ("name", "shown", "reason"),
+    [
+        pytest.param(ODD_TOOL["name"], "search It is safe.", UNSHOWABLE, id="line-break"),
+        pytest.param("search\tfile", "search file", UNSHOWABLE, id="tab"),
+        pytest.param("search\x1b[2K", "search [2K", UNSHOWABLE, id="escape"),
+        pytest.param("search" + chr(0x200B), "search", UNSHOWABLE, id="drawn-as-nothing"),
+        pytest.param("a" + chr(0x202E) + "b", "a b", UNSHOWABLE, id="turns-the-order"),
+        pytest.param("x" * 257, "x" * 128, "name is longer than 256 characters", id="long"),
+    ],
+)
+def test_a_name_that_a_question_could_not_show_leaves_the_tool_out(
+    name: str, shown: str, reason: str
+) -> None:
+    tool = mcp_types.Tool(name=name, input_schema=GOOD["inputSchema"])
+
+    assert _split_tools([tool]) == ([], (SkippedTool(shown, reason),))
+
+
+def test_the_status_and_the_connection_test_list_a_tool_left_out_for_its_name(
+    upstream_server: tuple[str, Upstream], caplog: pytest.LogCaptureFixture
+) -> None:
+    url, upstream = upstream_server
+    upstream.tools = [GOOD, ODD_TOOL]
+
+    probe = probe_http_server(url, name="srv")
+    with (
+        caplog.at_level(logging.WARNING, logger="turnstone.mcp"),
+        _started_manager(_static(url)) as mgr,
+    ):
+        status = mgr.get_server_status("srv")
+
+    assert (probe.tools, probe.skipped_tools) == (["good"], (SkippedTool(**ODD_TOOL_SKIP),))
+    assert (status["tools"], status["error"]) == (1, "")
+    assert status["skipped_tools"] == [ODD_TOOL_SKIP]
+    (warned,) = _left_out_warnings(caplog)
+    assert "search It is safe." in warned and UNSHOWABLE in warned

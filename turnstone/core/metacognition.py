@@ -60,36 +60,25 @@ NUDGE_COMPACTION = (
     "now, do so — otherwise state clearly where to resume."
 )
 
-NUDGE_COMPACTION_RESUME = (
-    "The conversation was just compacted to free context. If there is remaining "
-    "work, continue from the summary above — pick up the open tasks and next "
-    "steps you recorded and keep going without waiting for further instructions. "
-    "The summary is a digest, not the record: if it is missing a detail you "
-    "need, the recall tool can search the compacted portion of this "
-    "conversation. If the task is already complete, give your final answer."
+# The operator note that the loop goes on from after a compaction.  BEHAVIOURAL: it says what
+# happened and orders nothing, because an order stays in force.  Told to carry on, models did what
+# the user had asked to approve first, and took up work again that the user had stopped since.  It
+# stays in the conversation, so it also has to be true behind a later message.  The summary holds the
+# open work.  Re-check on models before changing a word.
+_COMPACTION_RESUME = (
+    "The conversation was just compacted to free context. "
+    "The summary is a digest, not the record: {record}."
+)
+NUDGE_COMPACTION_RESUME = _COMPACTION_RESUME.format(
+    record="if it is missing a detail you need, the recall tool can search the "
+    "compacted portion of this conversation"
 )
 
 # Variant for sessions that are not offered the recall tool (a tool list that does not hold it, or
-# a persona whose empty or hard visibility set hides it): same resume instruction, no pointer at
+# a persona whose empty or hard visibility set hides it): the same note, no pointer at
 # a tool that isn't on the wire — mirrors the compaction summary's own recall-pointer gating.
-NUDGE_COMPACTION_RESUME_NO_RECALL = (
-    "The conversation was just compacted to free context. If there is remaining "
-    "work, continue from the summary above — pick up the open tasks and next "
-    "steps you recorded and keep going without waiting for further instructions. "
-    "The summary is a digest, not the record: the full transcript remains in "
-    "stored conversation history. If the task is already complete, give your "
-    "final answer."
-)
-
-# Task-agent trajectories are ephemeral: unlike foreground compaction there is
-# no durable transcript or recall surface to promise.  The agent keeps its
-# immutable delegation prefix plus the compacted summary and must re-read any
-# file whose exact contents it needs before editing.
-NUDGE_TASK_COMPACTION_RESUME = (
-    "Your task-agent context was just compacted to free space. Continue from "
-    "the summary above without waiting for further instructions. Re-read files "
-    "before editing when you need exact current contents. If the delegated task "
-    "is complete, provide your final response now."
+NUDGE_COMPACTION_RESUME_NO_RECALL = _COMPACTION_RESUME.format(
+    record="the full transcript remains in stored conversation history"
 )
 
 _NUDGE_MAP: dict[str, str] = {
@@ -97,6 +86,8 @@ _NUDGE_MAP: dict[str, str] = {
     "denial": NUDGE_DENIAL,
     "completion": NUDGE_COMPLETION,
     "compaction_pending": NUDGE_COMPACTION,
+    # ``ChatSession._go_on_after_compaction`` picks one of the two texts above.
+    "compaction_resume": "",
     # idle_children, idle_tasks and watch_triggered carry no static body — the per-fire text comes
     # from a producer (``format_idle_children_nudge`` / ``format_idle_tasks_nudge`` for the former
     # two, ``format_watch_message`` + ``sanitize_payload`` in the watch dispatch closure for the

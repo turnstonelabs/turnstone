@@ -718,6 +718,22 @@ class TestCollectorDelta:
         assert event["type"] == "ws_closed"
         assert "ws1" not in c._nodes["node-a"].workstreams
 
+    def test_apply_delta_ws_closed_says_that_it_was_deleted(self):
+        """A page then closes the tabs of its sub-agents too, which a plain close leaves open."""
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(node_id="node-a", server_url="http://a:8080")
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        for reason in ("deleted", "closed"):
+            c._apply_delta("node-a", {"type": "ws_closed", "ws_id": reason, "reason": reason})
+
+        events = [q.get_nowait() for _ in range(2)]
+        assert [(e["ws_id"], e.get("reason")) for e in events] == [
+            ("deleted", "deleted"),
+            ("closed", None),
+        ]
+
     def test_reconcile_additions_event_carries_tenancy_fields(self):
         """The poll-diff ws_created must carry user_id + project_id — the
         console's per-connection tenancy filter gates on them, and a
@@ -2302,6 +2318,8 @@ class TestConsoleProxy:
         mock_collector.get_node_detail.return_value = None
         resp = client.get("/node/unknown/api/workstreams")
         assert resp.status_code == 404
+        # The page tells by it that the node is gone, and not the workstream.
+        assert resp.json()["code"] == "node_not_found"
 
     def test_proxy_api_post_unknown_node_returns_404(self, client, mock_collector):
         mock_collector.get_node_detail.return_value = None

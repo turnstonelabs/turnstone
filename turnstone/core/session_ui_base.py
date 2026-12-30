@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import contextvars
 import copy
 import functools
+import itertools
 import json
 import math
 import os
@@ -37,10 +37,12 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
+
+    from turnstone.core.sub_agent_ui import SubAgentUI
 
 from turnstone.core.log import get_logger
 from turnstone.core.workstream import session_persistence_state
@@ -180,31 +182,6 @@ class _ListenerQueue(queue.Queue[dict[str, Any]]):
             self.closing = True
 
 
-# Recall: how many finished task agents' projected sub-trajectories to retain
-# in memory for /history card rebuilds.  LRU-bounded so a marathon workstream
-# can't grow it without limit; eviction (and a cold reopen, which starts empty)
-# recalls honestly as "not retained" rather than a fabricated 0-step card.
-_AGENT_TRAJECTORY_CAP = 256
-
-# ... and by size.  A step keeps its call's arguments whole, so a rebuilt card
-# can show the full call, which leaves only the store's total to bound: the
-# UTF-8 text of every retained step, which is also what /history sends.  Past
-# the budget the oldest agents go first; one larger than the whole budget is
-# not retained.
-_AGENT_TRAJECTORY_BUDGET_BYTES = 16 * 1024 * 1024
-
-
-def _trajectory_bytes(steps: list[dict[str, Any]]) -> int:
-    """The UTF-8 size of a projected sub-trajectory's text."""
-    return sum(
-        len(value.encode("utf-8", "surrogatepass"))
-        for step in steps
-        if isinstance(step, dict)
-        for value in step.values()
-        if isinstance(value, str)
-    )
-
-
 # How many resolved-cycle decisions to remember (call_id → decision) so a
 # late LLM verdict — the run-to-completion judge can deliver seconds after
 # its gate resolved — still lands with the decision the operator actually
@@ -249,9 +226,7 @@ def publish_gate_state(items: list[dict[str, Any]], state: str) -> None:
     (``_publish_gate_state``; it raises ``GenerationCancelled`` when the
     batch's generation moved on).  Every gate calls this where it actually
     waits: ``evaluation`` before a Smart Approvals wait, ``attention`` before
-    a person decides.  A task-agent gate's stamp counts its wait with its
-    parallel siblings' (``ChatSession._agent_gate_hold``).  Items with no
-    stamp (direct callers) publish nothing.
+    a person decides.  Items with no stamp (direct callers) publish nothing.
     """
     publish = next(
         (it["_publish_gate_state"] for it in items if callable(it.get("_publish_gate_state"))),
@@ -261,13 +236,17 @@ def publish_gate_state(items: list[dict[str, Any]], state: str) -> None:
         publish(state)
 
 
+# Numbers the approval cycles of all workstreams as they are registered, so that the questions of a
+# conversation and its sub-agents have one order.
+_approval_order = itertools.count(1)
+
+
 class ApprovalCycle:
     """One in-flight human-approval round on a workstream.
 
     The approval gate used to be a per-UI singleton — one pending card,
-    one ``threading.Event``, one result slot.  Parallel task agents
-    broke that: each sub-agent thread runs its own gate, so several
-    rounds are now live at once and each needs its own wait/result/
+    one ``threading.Event``, one result slot.  Several rounds can be
+    live at once and each needs its own wait/result/
     verdict bookkeeping.  ``approve_tools`` registers one of these per
     human-gated batch in ``_approval_cycles`` (insertion-ordered =
     oldest-first); HTTP resolvers route a decision to exactly one cycle
@@ -292,6 +271,7 @@ class ApprovalCycle:
         "execution_principal_id",
         "items",
         "judge_event",
+        "order",
         "pending_verdicts",
         "publication_done",
         "resolved",
@@ -334,6 +314,7 @@ class ApprovalCycle:
             for item in items
             if (witness := item.get("_approval_cancel_witness")) is not None
         )
+        self.order = 0  # from ``_approval_order``, once registered
         self.result: tuple[bool, str | None] = (False, None)
         self.resolved = False
         self.decision = ""
@@ -343,18 +324,46 @@ class ApprovalCycle:
         self.pending_verdicts: list[dict[str, Any]] = []
 
 
-# Sub-agent scope, PER-THREAD.  A task agent's progress chatter reaches the UI as
-# ``on_info`` lines ("[task done] N chars", a tool's "fetched N chars") that
-# carry no call_id — they can't nest under the task card and would escape to the
-# top level, so the web pane drops them while a sub-agent runs.  A contextvar,
-# not a session-global counter, so the suppression follows the sub-agent's OWN
-# thread: a parallel sibling tool running in another pool thread keeps its info
-# lines.  Incremented/decremented by begin_/end_agent_scope around each
-# ``_run_agent``; the CLI overrides ``on_info`` and is unaffected (no card → the
-# lines are its only signal).
-_agent_scope_var: contextvars.ContextVar[int] = contextvars.ContextVar(
-    "turnstone_agent_scope_depth", default=0
-)
+class OpenQuestion(NamedTuple):
+    """An unresolved approval cycle, as one workstream sees it: its own, or a sub-agent's."""
+
+    cycle: ApprovalCycle
+    #: The UI whose gate waits.
+    owner: SessionUIBase
+    #: The sub-agents from the one that asks up to the one right below the reader; empty for the
+    #: reader's own question.
+    route: tuple[SubAgentUI, ...]
+
+    def shown(self, event: dict[str, Any]) -> dict[str, Any]:
+        """*event* of the workstream that asks, as the reader's own stream shows it."""
+        for sub_agent in self.route:
+            event = sub_agent.for_above(event)
+        return event
+
+    def shown_call_ids(self) -> Collection[str]:
+        """The ids of its calls on the reader's own stream."""
+        call_ids: Collection[str] = self.shown({"call_ids": self.cycle.call_ids})["call_ids"]
+        return call_ids
+
+
+class StandingGrants(NamedTuple):
+    """What approves a call before the judge or a person is asked, admin policies aside."""
+
+    #: The tools approved by name, and where each name came from (:class:`AutoApproveReason`).
+    names: frozenset[str]
+    sources: dict[str, str]
+    #: The approvals that name no tool: skip-permissions, and the grant of an unattended watch.
+    blanket: bool
+    unattended: bool
+
+    def joined(self, other: StandingGrants) -> StandingGrants:
+        """These and *other*; a name's source is taken from here first."""
+        return StandingGrants(
+            self.names | other.names,
+            {**other.sources, **self.sources},
+            self.blanket or other.blanket,
+            self.unattended or other.unattended,
+        )
 
 
 def _resolve_event_buffer_max() -> int:
@@ -530,7 +539,7 @@ class SessionUIBase:
 
     Three ``on_*`` methods are additionally safe to call from a
     *concurrent* auxiliary thread (e.g. background title generation in
-    ``ChatSession._generate_title``, or ``task_agent`` sub-agents), even
+    ``ChatSession._generate_title``, or a running sub-agent), even
     while the worker thread is mid-stream: :meth:`on_aux_usage` (a
     storage ``usage_event`` write + thread-safe metric counters — it
     touches none of the ``_ws_lock``-guarded inflight state
@@ -598,52 +607,21 @@ class SessionUIBase:
         # in :meth:`_enqueue`); the snapshot helper for the in-progress
         # replay path captures it under ``_listeners_lock`` too.
         self._event_id: int = 0
-        # Sub-agent step tagging: child tool call_id -> parent task_agent
-        # call_id.  ``_enqueue`` reads it to stamp ``parent_call_id`` on every
-        # child event (tool_pending / approve_request / tool_result /
-        # tool_output_chunk / output_warning) so the UI can nest a task agent's
-        # steps under its card.  Written by ``note_agent_child`` /
-        # ``clear_agent_children`` (the session brackets each ``_run_agent``);
-        # keyed on the immutable call_id so it stays correct under the parent's
-        # 4-wide parallel tool pool (several task agents in flight at once).  Its
-        # own lock so the hot fan-out path never serializes on ``_listeners_lock``.
-        self._agent_children: dict[str, str] = {}
-        self._agent_children_lock = threading.Lock()
-        # Latest normalized prompt usage for each RUNNING task-agent parent.
+        # Latest normalized prompt usage for each RUNNING ``task_agent`` call.
         # This is an in-memory reconnect snapshot only: the parent result clears
-        # it, and completed readings are deliberately not durable history.  A
-        # separate lock avoids inverting ``_agent_children_lock`` against the
-        # listener fan-out path. Values retain their owner generation so a
+        # it, and completed readings are deliberately not durable history.
+        # Values retain their owner generation so a
         # force-abandoned predecessor cannot overwrite or clear its successor
         # when a provider reuses the public parent call id, and so force-abandon
         # can purge every reading owned by the retired generation at once.
         self._agent_contexts: dict[str, tuple[int, dict[str, Any]]] = {}
-        # Latest in-flight compaction lifecycle event for each running task
-        # agent. Stored beside context usage because both are transient,
+        # Latest in-flight compaction lifecycle event for each running
+        # sub-agent. Stored beside context usage because both are transient,
         # parent-keyed reconnect state and share the same generation cleanup.
         # Value: (owner generation, compaction id, event payload).
         self._agent_compactions: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._agent_contexts_lock = threading.Lock()
-        # Recall store: a finished task agent's projected sub-trajectory (step
-        # items: id/name/arguments/output/is_error), keyed by its (parent)
-        # call_id, so /history can rebuild the collapsible card after a fresh
-        # connect / reopen while the workstream is still in memory.  LRU-bounded
-        # (oldest evicted past the cap); IN-MEMORY ONLY — durable persistence is
-        # deferred, so a cold reopen (new session) finds it empty and renders the
-        # flat parent record.  Guarded by ``_agent_children_lock`` (same low-rate
-        # agent-state path).  [[HYPOTHESIS]] the sub-trajectory is the ledger;
-        # an absent one is unknown ("not retained"), never none ("0 steps").
-        self._agent_trajectories: collections.OrderedDict[str, list[dict[str, Any]]] = (
-            collections.OrderedDict()
-        )
-        # Each retained entry's size and their total, against
-        # ``_AGENT_TRAJECTORY_BUDGET_BYTES``.  Same lock.
-        self._agent_trajectory_sizes: dict[str, int] = {}
-        self._agent_trajectory_bytes = 0
-        # (Sub-agent ``on_info`` suppression is per-thread via the module-level
-        # ``_agent_scope_var`` contextvar — no instance field.)
-        # Approval blocking — each gate thread (main loop, or a parallel
-        # task-agent thread) registers an :class:`ApprovalCycle` here and
+        # Approval blocking — each gate registers an :class:`ApprovalCycle` here and
         # waits on the CYCLE's own event; the /approve endpoint routes a
         # decision to exactly one cycle via resolve_approval.  Insertion-
         # ordered (dict) = oldest-first, which is the resolution order for
@@ -756,6 +734,9 @@ class SessionUIBase:
         # Activity tracking for dashboard ("thinking" / "tool" / "").
         self._ws_current_activity: str = ""
         self._ws_activity_state: str = ""
+        # The UIs of the sub-agents running right below this workstream, each with its own
+        # activity line and state, the one that changed last at the end.
+        self._sub_agents: dict[SubAgentUI, tuple[str, str]] = {}
         # Compaction pill window: while True, on_thinking_start leaves the
         # activity alone (the impl's own thinking wrap would otherwise
         # clobber "Compacting context…" with "Reasoning…" milliseconds after
@@ -989,11 +970,6 @@ class SessionUIBase:
         """
         if "ws_id" not in data:
             data = {**data, "ws_id": self.ws_id}
-        # Only events that can carry a child step — a top-level ``call_id`` or an
-        # ``items`` list — need the parent-tag lookup; skip the lock+scan for the
-        # high-frequency rest (content / reasoning / status / info / …).
-        if self._agent_children and ("call_id" in data or "items" in data):
-            data = self._stamp_agent_parent(data)
         with self._listeners_lock:
             self._event_id += 1
             event_id = self._event_id
@@ -1184,9 +1160,7 @@ class SessionUIBase:
         call's terminal (:meth:`_finish_chunk_call_locked`) or turn
         teardown.  Emits via :meth:`_enqueue_direct` — the same
         lock-order (``_ws_lock`` outer → ``_listeners_lock`` inner) as
-        the token flush; ``_stamp_agent_parent`` runs at the chokepoint,
-        so a sub-agent's batch stamps by its (still-registered) call_id
-        at flush time.  Deliberately does NOT flush the token batch:
+        the token flush.  Deliberately does NOT flush the token batch:
         chunk-vs-content interleaving is cosmetic (independent DOM
         subtrees) — wiring chunks into the token flush is the per-line
         amplifier this batching removes.
@@ -1241,81 +1215,6 @@ class SessionUIBase:
         self._flush_chunk_batch_locked(call_id)
         self._pending_chunks.pop(call_id, None)
 
-    def _stamp_agent_parent(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Stamp ``parent_call_id`` on a sub-agent's child event.
-
-        A task agent's sub-tool events flow through the same emit path as
-        top-level tool events; the only thing marking them as a *child* is the
-        ``call_id`` registered in ``_agent_children`` by the session running
-        ``_run_agent``.  Stamping at this one fan-out choke point (rather than at
-        each call site) also catches events emitted from a tool's own background
-        thread — a streaming bash's ``tool_output_chunk`` — which an ambient
-        context var set on the worker thread would miss.  Returns a shallow copy
-        when it stamps; the input dict is never mutated."""
-        with self._agent_children_lock:
-            if not self._agent_children:
-                return data
-            cid = data.get("call_id")
-            if isinstance(cid, str) and cid in self._agent_children:
-                data = {**data, "parent_call_id": self._agent_children[cid]}
-            items = data.get("items")
-            if isinstance(items, list) and any(
-                isinstance(it, dict) and it.get("call_id") in self._agent_children for it in items
-            ):
-                data = {
-                    **data,
-                    "items": [
-                        {**it, "parent_call_id": self._agent_children[it["call_id"]]}
-                        if isinstance(it, dict) and it.get("call_id") in self._agent_children
-                        else it
-                        for it in items
-                    ],
-                }
-        return data
-
-    def note_agent_child(self, child_call_id: str, parent_call_id: str) -> None:
-        """Register a sub-agent's child tool call so ``_enqueue`` tags its events
-        with ``parent_call_id``.  Called by the session for each sub-tool a
-        ``_run_agent`` issues, before the tool emits anything.
-
-        The session mints each sub-agent child id session-unique
-        (``f"{parent_call_id}::r{run}s{step}::{tc_id}"``) before registering
-        it here: the run tag de-collides agent runs (concurrent in the
-        parent's 4-wide pool, or sequential runs whose PARENT id a local
-        server reused), and the step tag de-collides that server's
-        per-response sequential sub-tool ids (``call_0``) across the SAME
-        agent's turns — one key names one call, so steps can't mis-nest or
-        collapse."""
-        if not child_call_id or not parent_call_id:
-            return
-        with self._agent_children_lock:
-            self._agent_children[child_call_id] = parent_call_id
-
-    def clear_agent_children(
-        self,
-        parent_call_id: str,
-        *,
-        child_ids: set[str] | None = None,
-    ) -> None:
-        """Drop one task invocation's child registrations.
-
-        ``child_ids=None`` retains the historical broad cleanup.  A concrete
-        set is used by live task runs because a provider can reuse the parent
-        call id across force-successor generations; exact cleanup must not
-        delete the successor's independently minted children.
-        """
-        with self._agent_children_lock:
-            if child_ids is None:
-                candidates = [c for c, p in self._agent_children.items() if p == parent_call_id]
-            else:
-                candidates = [
-                    child_id
-                    for child_id in child_ids
-                    if self._agent_children.get(child_id) == parent_call_id
-                ]
-            for c in candidates:
-                del self._agent_children[c]
-
     def on_agent_context(
         self,
         parent_call_id: str,
@@ -1323,6 +1222,7 @@ class SessionUIBase:
         context_window: int,
         *,
         generation: int = 0,
+        agent_ws_id: str = "",
     ) -> None:
         """Publish and retain one task agent's latest context reading.
 
@@ -1341,6 +1241,8 @@ class SessionUIBase:
             "prompt_tokens": prompt_tokens,
             "context_window": context_window,
         }
+        if agent_ws_id:
+            event["agent_ws_id"] = agent_ws_id
         with self._agent_contexts_lock:
             current = self._agent_contexts.get(parent_call_id)
             if current is not None and current[0] > generation:
@@ -1414,65 +1316,6 @@ class SessionUIBase:
 
         _contexts, compactions = self._snapshot_agent_transients()
         return compactions
-
-    def on_agent_step(self, parent_call_id: str, item: dict[str, Any]) -> None:
-        """Paint a sub-agent's auto-executed tool step as pending under its
-        parent card so it shows live before it completes.  (Approval-gated
-        sub-tools paint via :meth:`approve_tools`.)  The child is already
-        registered via ``note_agent_child``, so ``_enqueue`` stamps
-        ``parent_call_id`` onto this ``tool_pending``."""
-        self._enqueue({"type": "tool_pending", "items": self._serialize_approval_items([item])})
-
-    def begin_agent_scope(self) -> None:
-        """Enter a task agent's execution.  Until the matching
-        :meth:`end_agent_scope`, the web pane drops ``on_info`` lines from THIS
-        thread (the task card carries the sub-agent's visible output, so the info
-        chatter would only escape to the top level).  Per-thread via
-        :data:`_agent_scope_var` so a parallel SIBLING tool in another pool
-        thread isn't suppressed; depth-counted for safety though task agents
-        don't nest.  The session brackets each ``_run_agent`` with this pair."""
-        _agent_scope_var.set(_agent_scope_var.get() + 1)
-
-    def end_agent_scope(self) -> None:
-        """Leave a task agent's execution (see :meth:`begin_agent_scope`)."""
-        _agent_scope_var.set(max(0, _agent_scope_var.get() - 1))
-
-    def stash_agent_trajectory(self, call_id: str, steps: list[dict[str, Any]]) -> None:
-        """Retain a finished task agent's projected sub-trajectory (step items)
-        keyed by its call_id so ``/history`` can rebuild the card on a fresh
-        connect / reopen while the workstream is in memory.  LRU-bounded by
-        count and by size; the newest write is most-recently-used, oldest
-        evicted past either cap, and one larger than the whole size budget
-        replaces nothing and is not retained.  See :data:`_AGENT_TRAJECTORY_CAP`,
-        :data:`_AGENT_TRAJECTORY_BUDGET_BYTES` and the field comment in
-        ``__init__``."""
-        if not call_id:
-            return
-        size = _trajectory_bytes(steps)
-        with self._agent_children_lock:
-            if call_id in self._agent_trajectories:
-                del self._agent_trajectories[call_id]
-                self._agent_trajectory_bytes -= self._agent_trajectory_sizes.pop(call_id, 0)
-            if size > _AGENT_TRAJECTORY_BUDGET_BYTES:
-                return
-            self._agent_trajectories[call_id] = steps
-            self._agent_trajectory_sizes[call_id] = size
-            self._agent_trajectory_bytes += size
-            while (
-                len(self._agent_trajectories) > _AGENT_TRAJECTORY_CAP
-                or self._agent_trajectory_bytes > _AGENT_TRAJECTORY_BUDGET_BYTES
-            ):
-                evicted, _ = self._agent_trajectories.popitem(last=False)
-                self._agent_trajectory_bytes -= self._agent_trajectory_sizes.pop(evicted, 0)
-
-    def get_agent_trajectory(self, call_id: str) -> list[dict[str, Any]] | None:
-        """Read a stashed sub-trajectory, or ``None`` if not retained (evicted,
-        or a cold reopen with an empty store).  ``None`` is the honest "unknown"
-        signal — the caller renders the flat parent record, never a 0-step card."""
-        if not call_id:
-            return None
-        with self._agent_children_lock:
-            return self._agent_trajectories.get(call_id)
 
     def _register_listener(
         self, maxsize: int = _DEFAULT_LISTENER_QUEUE_MAX
@@ -1901,8 +1744,13 @@ class SessionUIBase:
         """
         cycle.publication_done.set()
         with self._ws_lock:
-            self._approval_cycles[cycle.cycle_id] = cycle
-            self._refresh_pending_approval_view()
+            self._register_cycle_locked(cycle)
+
+    def _register_cycle_locked(self, cycle: ApprovalCycle) -> None:
+        """Take *cycle* into the registry, last in line.  Caller holds ``_ws_lock``."""
+        cycle.order = next(_approval_order)
+        self._approval_cycles[cycle.cycle_id] = cycle
+        self._refresh_pending_approval_view()
 
     def _unregister_approval_cycle(self, cycle: ApprovalCycle) -> None:
         with self._ws_lock:
@@ -1935,29 +1783,65 @@ class SessionUIBase:
             if self._active_approval_admissions == 0:
                 self._approval_admission_cond.notify_all()
 
-    def _select_cycle_locked(
+    # -- questions of this workstream and of the sub-agents below it -----
+    #
+    # A sub-agent asks in its own UI, and a person can answer here as well.  Nothing is copied
+    # up: these read the open questions where they are.  One rule for the locks: a sub-agent may
+    # call up while it holds its own, and nothing calls down while it holds one.
+
+    def add_sub_agent(self, sub_agent: SubAgentUI) -> None:
+        """A sub-agent runs right below: its questions are this workstream's too."""
+        with self._ws_lock:
+            self._sub_agents[sub_agent] = ("", "")
+
+    def remove_sub_agent(self, sub_agent: SubAgentUI) -> None:
+        with self._ws_lock:
+            self._sub_agents.pop(sub_agent, None)
+
+    def _open_questions(self) -> list[OpenQuestion]:
+        """Every unresolved cycle here and in the sub-agents below, oldest first."""
+        with self._ws_lock:
+            questions = [
+                OpenQuestion(cycle, self, ())
+                for cycle in self._approval_cycles.values()
+                if not cycle.resolved
+            ]
+            below = list(self._sub_agents)
+        for sub_agent in below:
+            questions += [
+                question._replace(route=(*question.route, sub_agent))
+                for question in sub_agent._open_questions()
+            ]
+        if below:
+            questions.sort(key=lambda question: question.cycle.order)
+        return questions
+
+    def _find_question(
         self,
         *,
         cycle_id: str | None = None,
         call_id: str | None = None,
-    ) -> ApprovalCycle | None:
-        """Pick the cycle a decision addresses.  Caller holds ``_ws_lock``.
+    ) -> OpenQuestion | None:
+        """Pick the question a decision addresses, here or in a sub-agent below.
 
         Precedence: explicit ``cycle_id`` → member ``call_id`` → the
         oldest unresolved cycle (legacy clients that never learned to
         send a selector: CLI wrappers, channel adapters, old tabs).
         Only unresolved cycles are eligible — a second click racing the
         gate thread's unregister must not re-resolve.
+
+        A call id is compared with the ids that THIS workstream's stream
+        shows on its open questions.  One that is known only elsewhere, such
+        as in a sibling's stream or in an earlier question, matches nothing.
         """
-        if cycle_id:
-            cycle = self._approval_cycles.get(cycle_id)
-            return cycle if cycle is not None and not cycle.resolved else None
-        if call_id:
-            for cycle in self._approval_cycles.values():
-                if call_id in cycle.call_ids and not cycle.resolved:
-                    return cycle
-            return None
-        return next((c for c in self._approval_cycles.values() if not c.resolved), None)
+        for question in self._open_questions():
+            if cycle_id:
+                addressed = question.cycle.cycle_id == cycle_id
+            else:
+                addressed = not call_id or call_id in question.shown_call_ids()
+            if addressed:
+                return question
+        return None
 
     def find_approval_cycle(
         self,
@@ -1972,18 +1856,31 @@ class SessionUIBase:
         precedence as resolution, so "which cycle will this decision
         hit" and "which cycle did it hit" can never disagree.
         """
-        with self._ws_lock:
-            cycle = self._select_cycle_locked(cycle_id=cycle_id, call_id=call_id)
-            return cycle.card if cycle is not None else None
+        question = self._find_question(cycle_id=cycle_id, call_id=call_id)
+        return question.shown(question.cycle.card) if question is not None else None
 
     def pending_approval_cards(self) -> list[dict[str, Any]]:
         """All live cycles' ``approve_request`` cards, oldest first.
 
         SSE fresh-connect/reconnect replay yields each so a returning
-        tab repaints EVERY outstanding prompt, not just the newest.
+        tab repaints EVERY outstanding prompt, not just the newest.  The
+        sub-agents' cards are among them, as their events showed them.
         """
-        with self._ws_lock:
-            return [cycle.card for cycle in self._approval_cycles.values() if not cycle.resolved]
+        return [question.shown(question.cycle.card) for question in self._open_questions()]
+
+    def sub_agent_question_verdicts(self) -> list[dict[str, Any]]:
+        """The judge's verdicts on the sub-agents' open questions, under the names used here.
+
+        For the same replay: they are cached in the UI that asks.
+        """
+        verdicts = []
+        for question in self._open_questions():
+            if question.route:
+                with question.owner._ws_lock:
+                    cached = question.owner._llm_verdicts
+                    judged = [cached[cid] for cid in question.cycle.call_ids if cid in cached]
+                verdicts += [question.shown(verdict) for verdict in judged]
+        return verdicts
 
     @staticmethod
     def _approval_cycle_owner_aborted(cycle: ApprovalCycle) -> bool:
@@ -2006,6 +1903,31 @@ class SessionUIBase:
         }
         names.discard("")
         return names
+
+    def _grant_always_locked(self, principal_id: str, tool_names: set[str]) -> None:
+        """Approve *tool_names* for *principal_id* from now on.  Caller holds ``_ws_lock``."""
+        if tool_names:
+            self._always_approve_tools_by_principal.setdefault(principal_id, set()).update(
+                tool_names
+            )
+
+    def standing_grants(self, principal_id: str) -> StandingGrants:
+        """What approves a batch before the judge or a person is asked.
+
+        The one place where the gate reads the approvals given to a workstream.  They are read
+        when a batch is decided and never copied, so one that ends here has ended below too.
+        """
+        with self._ws_lock:
+            always = frozenset(self._always_approve_tools_by_principal.get(principal_id, ()))
+        return StandingGrants(
+            always.union(self.auto_approve_tools),
+            {
+                **self._auto_approve_tools_source,
+                **dict.fromkeys(always, AutoApproveReason.ALWAYS),
+            },
+            self.auto_approve,
+            getattr(self, "_unattended", False),
+        )
 
     @staticmethod
     def _validate_approval_resolver(
@@ -2071,6 +1993,16 @@ class SessionUIBase:
         """Publish a claimed decision and always wake its gate."""
         sorted_call_ids = sorted(cycle.call_ids)
         try:
+            # The line would say "Awaiting approval" until the call's result comes, and hide above
+            # a sub-agent that does wait.  Changed before the gate wakes, so that the line of the
+            # next step comes after it.
+            asked = next((item for item in cycle.items if item.get("needs_approval")), {})
+            runs = f"⚙ {asked.get('func_name', '')}: {str(asked.get('preview') or '')[:80]}"
+            with self._ws_lock:
+                self._ws_current_activity, self._ws_activity_state = (
+                    (runs, "tool") if approved else ("", "")
+                )
+            self._broadcast_activity()
             self._enqueue(
                 {
                     "type": "approval_resolved",
@@ -2130,19 +2062,43 @@ class SessionUIBase:
         approval-timeout expiry.  Mutually exclusive with
         ``approved=True`` (a timeout is a passive denial); the
         combination raises ``ValueError``.
+
+        The question can be a sub-agent's: it is resolved in the UI that
+        asks, and an ``always`` grant is stored here, where it was chosen,
+        so that it covers everything below this workstream.
         """
         if timeout and approved:
             raise ValueError("resolve_approval: timeout=True is incompatible with approved=True")
-        decision_str = "timeout" if timeout else ("approved" if approved else "denied")
-        # Select first, then take the same logical admission lease used by gate
+        question = self._find_question(cycle_id=cycle_id, call_id=call_id)
+        if question is None:
+            return None
+        return question.owner._resolve_cycle(
+            question.cycle,
+            approved,
+            feedback,
+            always=always,
+            always_granted_at=self,
+            decision_str="timeout" if timeout else ("approved" if approved else "denied"),
+            resolver_principal_id=resolver_principal_id,
+        )
+
+    def _resolve_cycle(
+        self,
+        cycle: ApprovalCycle,
+        approved: bool,
+        feedback: str | None,
+        *,
+        always: bool,
+        always_granted_at: SessionUIBase,
+        decision_str: str,
+        resolver_principal_id: str | None,
+    ) -> str | None:
+        """Resolve one of this UI's own cycles; the second half of :meth:`resolve_approval`."""
+        # Take the same logical admission lease used by gate
         # publication.  If Stop already advanced this cycle's monotonic owner
         # witness, a click cannot win afterward and stamp a false approval;
         # the workstream sweep owns the denial.  A fresh successor waits behind
         # an older sweep rather than being denied by it.
-        with self._ws_lock:
-            cycle = self._select_cycle_locked(cycle_id=cycle_id, call_id=call_id)
-        if cycle is None:
-            return None
         if not self._begin_approval_admission(lambda: self._approval_cycle_owner_aborted(cycle)):
             return None
         pending: list[dict[str, Any]] | None = None
@@ -2153,8 +2109,7 @@ class SessionUIBase:
             # published its complete prompt bundle (or deliberately none).
             cycle.publication_done.wait()
             with self._ws_lock:
-                selected = self._select_cycle_locked(cycle_id=cycle.cycle_id)
-                if selected is not cycle:
+                if cycle.resolved or self._approval_cycles.get(cycle.cycle_id) is not cycle:
                     return None
                 cycle.resolver_principal_id = self._validate_approval_resolver(
                     cycle,
@@ -2164,11 +2119,13 @@ class SessionUIBase:
                 )
                 effective_always = bool(always and approved)
                 if effective_always:
+                    principal = cycle.execution_principal_id
                     grant_names = self._approval_grant_names(cycle)
-                    if grant_names:
-                        self._always_approve_tools_by_principal.setdefault(
-                            cycle.execution_principal_id, set()
-                        ).update(grant_names)
+                    if always_granted_at is self:
+                        self._grant_always_locked(principal, grant_names)
+                    else:
+                        with always_granted_at._ws_lock:
+                            always_granted_at._grant_always_locked(principal, grant_names)
                 pending = self._claim_approval_cycle_locked(
                     cycle,
                     approved=approved,
@@ -2366,7 +2323,8 @@ class SessionUIBase:
            plus execution-principal-scoped "Approve + Always" grants.
         4. Blanket ``self.auto_approve``, or a watch restore's unattended
            grant (:meth:`grant_unattended`, tagged ``unattended_watch``; moot
-           while ``auto_approve`` is on).
+           while ``auto_approve`` is on).  Steps 3 and 4 read
+           :meth:`standing_grants`, where a sub-agent adds what holds above it.
         5. Activity tagging + ``_broadcast_activity`` so the dashboard
            reflects approval state.
         6. Heuristic verdict persistence (one row per ``_heuristic_verdict``
@@ -2382,8 +2340,8 @@ class SessionUIBase:
         to ``attention`` just before a card.  A batch those steps settle stays
         ``running``.
 
-        Reentrant by design: several gate threads (main loop + parallel
-        task agents) run this body concurrently, each against its own
+        Reentrant by design: several gate threads may run this body
+        concurrently, each against its own
         :class:`ApprovalCycle`.  Shared state is touched only under
         ``_ws_lock`` and scoped to this batch's call_ids.
         """
@@ -2413,7 +2371,7 @@ class SessionUIBase:
                 self._end_approval_admission()
 
         # Production ChatSession gates carry the coherent judge-config
-        # snapshot captured for THIS batch. Parallel task-agent gates may be
+        # snapshot captured for THIS batch. A gate may be
         # queued while another batch observes a hot reload; reading mutable UI
         # attributes here would let one gate combine the other's enabled flag,
         # threshold, and timeout. Direct/legacy UI callers do not stamp the
@@ -2581,33 +2539,25 @@ class SessionUIBase:
         # Per-tool auto-approve check. Template/config grants are shared
         # workstream policy; interactive "Always" grants apply only to calls
         # executing as the same immutable principal that received the grant.
-        with self._ws_lock:
-            principal_grants = set(
-                self._always_approve_tools_by_principal.get(execution_principal_id, set())
-            )
-        auto_approve_names = set(self.auto_approve_tools) | principal_grants
-        if pending and auto_approve_names:
+        grants = self.standing_grants(execution_principal_id)
+        if pending and grants.names:
             pending_names = {
                 it.get("approval_label", "") or it.get("func_name", "")
                 for it in pending
                 if it.get("func_name")
             }
-            if pending_names and pending_names.issubset(auto_approve_names):
+            if pending_names and pending_names.issubset(grants.names):
                 if _cancelled():
                     return False, "Cancelled by user"
-                # Merge configured-source labels with the current execution
-                # principal's explicit Always grants for dashboard attribution.
-                source_map = dict(self._auto_approve_tools_source)
-                source_map.update({name: AutoApproveReason.ALWAYS for name in principal_grants})
                 self._tag_auto_approved(
                     pending,
                     AutoApproveReason.AUTO_APPROVE_TOOLS,
-                    source_map=source_map,
+                    source_map=grants.sources,
                 )
                 pending = []
 
         # Skip-permissions wins the tag: a batch it approves reads as blanket.
-        unattended = getattr(self, "_unattended", False) and not self.auto_approve
+        unattended = grants.unattended and not grants.blanket
         # An "ask" policy wants the normal approval flow even while nobody is
         # here: the grant then covers only the calls no "ask" policy matched,
         # after the judge below, and the asked calls the judge does not clear
@@ -2617,7 +2567,7 @@ class SessionUIBase:
             unattended = False
         smart_commit_actions: list[Callable[[], None]] = []
         auto_deferred: list[Callable[[], None]] = []
-        blanket_active = self.auto_approve or unattended
+        blanket_active = grants.blanket or unattended
 
         # -- Smart Approvals (judge.smart_approvals) -----------------------------
         # Last automatic gate before the human prompt, after the explicit operator-configured ones
@@ -2759,8 +2709,7 @@ class SessionUIBase:
                     and llm_verdict.get("user_decision", "pending") == "pending"
                 ]
                 cycle.pending_verdicts = pending_verdicts + early_llm
-                self._approval_cycles[cycle.cycle_id] = cycle
-                self._refresh_pending_approval_view()
+                self._register_cycle_locked(cycle)
                 cycle_registered = True
             self._broadcast_activity()
             self._enqueue(card)
@@ -2821,6 +2770,12 @@ class SessionUIBase:
             denial_msg = "Denied by user"
             if feedback:
                 denial_msg += f": {feedback}"
+            if cycle.decision == "timeout":
+                # The model would tell people that they had refused it.
+                denial_msg = (
+                    "Blocked: nobody answered the approval request within "
+                    f"{approval_wait_seconds:g}s, so this call did not run."
+                )
             for item in pending:
                 item["denied"] = True
                 item["denial_msg"] = denial_msg
@@ -3536,7 +3491,8 @@ class SessionUIBase:
             log.debug("Failed to persist intent verdict", exc_info=True)
 
     def serialize_pending_approval_details(self) -> list[dict[str, Any]]:
-        """Per-cycle inline-approval payloads, EVERY live cycle, oldest first.
+        """Per-cycle inline-approval payloads, EVERY live cycle, oldest first,
+        those of the sub-agents below included.
 
         Merges each cycle's card items with the per-call_id LLM verdict
         cache so a coordinator's children-tree row can render inline
@@ -3561,12 +3517,12 @@ class SessionUIBase:
         assumption, project the verdict to a safe subset before
         embedding (or move the field behind ``admin.cluster.inspect``).
         """
-        with self._ws_lock:
-            cards = [
-                (cycle.cycle_id, cycle.card)
-                for cycle in self._approval_cycles.values()
-                if not cycle.resolved
-            ]
+        details: list[dict[str, Any]] = []
+        for question in self._open_questions():
+            card = question.cycle.card
+            items = card.get("items") or []
+            if not items:
+                continue
             # Snapshot verdict references under lock, deepcopy after
             # release. Writers (``on_intent_verdict`` daemon judge
             # thread) only ASSIGN entries, never mutate them in place —
@@ -3577,13 +3533,9 @@ class SessionUIBase:
             # window O(N items) without paying the deepcopy cost
             # (O(verdict size)) under contention with the per-token
             # write path that also holds ``_ws_lock``.
-            verdict_refs = dict(self._llm_verdicts)
-        verdicts: dict[str, dict[str, Any]] = {}
-        details: list[dict[str, Any]] = []
-        for cycle_id, card in cards:
-            items = card.get("items") or []
-            if not items:
-                continue
+            with question.owner._ws_lock:
+                verdict_refs = dict(question.owner._llm_verdicts)
+            verdicts: dict[str, dict[str, Any]] = {}
             call_ids = [item.get("call_id", "") for item in items]
             serialized: list[dict[str, Any]] = []
             for item in items:
@@ -3612,12 +3564,14 @@ class SessionUIBase:
             # can render the same identifier the server thinks is current).
             primary = next((cid for cid in call_ids if cid), "")
             details.append(
-                {
-                    "cycle_id": cycle_id,
-                    "call_id": primary,
-                    "judge_pending": bool(card.get("judge_pending", False)),
-                    "items": serialized,
-                }
+                question.shown(
+                    {
+                        "cycle_id": question.cycle.cycle_id,
+                        "call_id": primary,
+                        "judge_pending": bool(card.get("judge_pending", False)),
+                        "items": serialized,
+                    }
+                )
             )
         return details
 
@@ -3845,11 +3799,8 @@ class SessionUIBase:
         ]
         if not appended:
             return
+        self._list_auto_approvals(appended)
         with self._ws_lock:
-            self._recent_auto_approvals.extend(appended)
-            overflow = len(self._recent_auto_approvals) - self._RECENT_AUTO_APPROVALS_MAX
-            if overflow > 0:
-                self._recent_auto_approvals = self._recent_auto_approvals[overflow:]
             # Mirror call_id → reason into the lookup map so a late
             # ``on_intent_verdict`` (LLM judge tier) can stamp the
             # right ``user_decision`` instead of leaving the verdict
@@ -3914,6 +3865,12 @@ class SessionUIBase:
             _persist()
         else:
             deferred.append(_persist)
+
+    def _list_auto_approvals(self, entries: list[dict[str, Any]]) -> None:
+        """Add *entries* to the ring buffer that the dashboard shows."""
+        with self._ws_lock:
+            self._recent_auto_approvals += entries
+            del self._recent_auto_approvals[: -self._RECENT_AUTO_APPROVALS_MAX]
 
     def _seed_event_id_from_storage(self) -> None:
         """Reseed :attr:`_event_id` from the persisted high-water mark.
@@ -4333,8 +4290,8 @@ class SessionUIBase:
             self._finish_chunk_call_locked(call_id)
             self._ws_tool_calls[name] = self._ws_tool_calls.get(name, 0) + 1
             self._ws_turn_tool_calls += 1
-            self._ws_current_activity = ""
-            self._ws_activity_state = ""
+            # Blank, unless a sub-agent runs beside this call.
+            self._ws_current_activity, self._ws_activity_state = self._sub_agent_activity_locked()
         self._broadcast_activity()
         event: dict[str, Any] = {
             "type": "tool_result",
@@ -4358,6 +4315,7 @@ class SessionUIBase:
         preview: dict[str, Any] | None = None,
         effect_status: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        agent_ws_id: str = "",
     ) -> int:
         """Publish the canonical accepted TOOL row without replaying metrics.
 
@@ -4373,6 +4331,8 @@ class SessionUIBase:
         image bytes also stay out of the event ring; ``output`` is the same
         text-only projection persisted for ``/history`` and attachments remain
         content-addressed in storage.
+
+        ``agent_ws_id`` names the sub-agent that the call ran, as ``/history`` does.
         """
         event: dict[str, Any] = {
             "type": "tool_result",
@@ -4396,6 +4356,8 @@ class SessionUIBase:
                 }
                 for item in attachments
             ]
+        if agent_ws_id:
+            event["agent_ws_id"] = agent_ws_id
         return self._enqueue(event)
 
     def on_tool_output_chunk(self, call_id: str, chunk: str) -> None:
@@ -4578,14 +4540,6 @@ class SessionUIBase:
             log.warning("Failed to record usage event", exc_info=True)
 
     def on_info(self, message: str) -> None:
-        # Inside a task agent (on THIS thread), progress chatter ("[task done] N
-        # chars", a tool's "fetched N chars") carries no call_id, so it can't
-        # nest under the task card — drop it on the web pane rather than let it
-        # escape to the top level.  Per-thread, so a parallel sibling tool's info
-        # still shows.  The card shows the steps + result; the CLI overrides this
-        # method and keeps the lines (no card there).
-        if _agent_scope_var.get() > 0:
-            return
         self._enqueue({"type": "info", "message": message})
 
     def on_error(self, message: str) -> None:
@@ -4710,8 +4664,6 @@ class SessionUIBase:
                 generation=generation,
                 superseded=superseded,
             )
-        if _agent_scope_var.get() > 0:
-            return None
         cid = int(payload.get("compaction_id") or 0)
         phase = payload.get("phase")
         if phase == "end":
@@ -4873,6 +4825,25 @@ class SessionUIBase:
 
         Default: no-op. Subclasses override.
         """
+
+    def _sub_agent_activity_locked(self) -> tuple[str, str]:
+        """The line and state to show for the sub-agents below.  Caller holds ``_ws_lock``.
+
+        One that waits for a person goes first, so that a busy sibling can't hide it; else the
+        line that changed last.  Blank when none of them has one.
+        """
+        lines = [line for line in self._sub_agents.values() if line[0]]
+        waiting = [line for line in lines if line[1] == "approval"]
+        return (waiting or lines or [("", "")])[-1]
+
+    def show_sub_agent_activity(self, sub_agent: SubAgentUI, activity: str, state: str) -> None:
+        """Say here what a sub-agent right below does now, as this workstream's own activity."""
+        with self._ws_lock:
+            if self._sub_agents.pop(sub_agent, None) is None:
+                return
+            self._sub_agents[sub_agent] = (activity, state)
+            self._ws_current_activity, self._ws_activity_state = self._sub_agent_activity_locked()
+        self._broadcast_activity()
 
     def _broadcast_intent_verdict(self, verdict: dict[str, Any]) -> None:  # noqa: ARG002 — hook stub
         """Fan an LLM intent-judge verdict out to the kind's transport.

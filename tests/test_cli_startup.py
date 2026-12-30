@@ -310,6 +310,70 @@ cli.main()
         assert "KEY" not in result.stdout and "sk-padded" not in output
 
 
+@pytest.mark.parametrize(
+    ("config", "flags"),
+    [("", ["--max-tokens", "4096"]), ("[model]\nmax_tokens = 4096\n", [])],
+    ids=["flag", "config-file"],
+)
+def test_the_clis_reply_limit_is_also_the_limit_of_its_made_up_alias(
+    tmp_path: Path, config: str, flags: list[str]
+) -> None:
+    """The CLI has no stored settings.  Its limit bounds the session's turns, and as the
+    ``max_tokens`` of the alias it makes up for ``--model`` also the framework's own calls on
+    that model (the judges), which would otherwise send the setting's default to a server
+    that the user lowered the limit for."""
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(config, encoding="utf-8")
+    config_path.chmod(0o600)
+    script = """
+from turnstone import cli
+from turnstone.core import model_registry
+
+original = model_registry.load_model_registry
+
+def load(**kwargs):
+    registry = original(**kwargs)
+    print("LIMIT", registry.get_config("default").max_tokens, flush=True)
+    return registry
+
+model_registry.load_model_registry = load
+cli.main()
+"""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TURNSTONE_")}
+    env.update(
+        {
+            "OPENAI_API_KEY": "sk-unused",
+            "TURNSTONE_DB_BACKEND": "sqlite",
+            "TURNSTONE_DB_PATH": str(tmp_path / "turnstone.db"),
+        }
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            "--config",
+            str(config_path),
+            "--model",
+            "startup-test-model",
+            "--retention-days",
+            "0",
+            "--no-judge",
+            *flags,
+        ],
+        input="/exit\n",
+        text=True,
+        capture_output=True,
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "LIMIT 4096" in result.stdout, output
+
+
 @pytest.mark.parametrize("oauth_pool", [False, True], ids=["model-only", "web-user-pool"])
 def test_cli_model_auth_with_mcp_disabled_persona(
     tmp_path: Path,
@@ -437,3 +501,64 @@ cli.main()
     assert "OAuth joined before crypto close" in result.stdout
     assert "Goodbye." in result.stdout
     assert ("CLI token sweep disabled" in result.stdout) == oauth_pool
+
+
+def test_the_flags_are_for_the_conversation(tmp_path: Path) -> None:
+    """A sub-agent gets its skill and settings from the call that starts it.  On another model than
+    the conversation's, that model's own effort and temperature apply.  What starts sub-agents
+    reaches both."""
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("", encoding="utf-8")
+    config_path.chmod(0o600)
+    script = """
+from turnstone import cli
+
+def show(**given):
+    names = ("skill", "temperature", "reasoning_effort", "sub_agents")
+    print("GIVEN", *(given[name] for name in names), flush=True)
+
+def build(factory, *args):
+    cli.ChatSession = show
+    factory(cli.WorkstreamTerminalUI("a", None), ws_id="a", sub_agents="a-runner")
+    factory(cli.SubAgentTerminalUI("b", None), ws_id="b", parent_ws_id="a", sub_agents="b-runner")
+    raise SystemExit
+
+cli._build_cli_manager = build
+cli.main()
+"""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TURNSTONE_")}
+    env.update(
+        {
+            "OPENAI_API_KEY": "dummy",
+            "TURNSTONE_DB_BACKEND": "sqlite",
+            "TURNSTONE_DB_PATH": str(tmp_path / "turnstone.db"),
+        }
+    )
+    flags = ["--skill", "review", "--temperature", "0.3", "--reasoning-effort", "high"]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            "--config",
+            str(config_path),
+            "--model",
+            "startup-test-model",
+            "--no-judge",
+            *flags,
+        ],
+        text=True,
+        capture_output=True,
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        timeout=60,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    seen = [line for line in result.stdout.splitlines() if line.startswith("GIVEN")]
+    assert seen == [
+        "GIVEN review 0.3 high a-runner",
+        "GIVEN None None None b-runner",
+    ], output

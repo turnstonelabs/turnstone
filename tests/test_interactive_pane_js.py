@@ -175,22 +175,6 @@ def test_standalone_opens_sessions_via_the_shell_pane_manager() -> None:
     )
 
 
-def test_approval_keyboard_shortcuts_wired() -> None:
-    """The converged card advertises y/n/a (+Enter/Esc) kbd hints, so the pane
-    must route those keys to resolveApproval when a pending approval is up —
-    pane-owned on this.el (the fork collapse retired the old app.js global
-    handler + getFocusedPane).  Guards against the chips over-promising."""
-    body = _INTERACTIVE.read_text(encoding="utf-8")
-    assert "if (!this.pendingApproval || !this.approvalBlockEl) return;" in body, (
-        "approval keydown must early-return unless a pending approval is up"
-    )
-    assert "e.key.toLowerCase()" in body, "the y/n/a shortcut branch"
-    assert ".conv-feedback" in body, (
-        "the feedback field uses the converged .conv-feedback, not the retired "
-        ".ts-approval-feedback"
-    )
-
-
 def test_media_playback_lifted_and_pane_owned() -> None:
     """The media Play affordance is rendered by the pane (buildPlayButton /
     buildMediaEmbed), so its activation must live in the pane too — the old
@@ -903,19 +887,12 @@ def test_compact_presentation_live_replay_and_lifecycle_wiring() -> None:
         body,
         "  _routeAgentItems(items, mode, judgePending, cycleId) {",
     )
-    assert nested.index("setConvBatchExpanded(") < nested.index("row.appendChild(actions)")
+    assert nested.index("setConvBatchExpanded(") < nested.index("lastRow.after(actions)")
     assert "this._markAgentStepExceptional(row" in nested
-
-    replay_agent = _extract_braced(body, "  _replayAgentCard(row, steps) {")
-    assert "const stepRow = buildToolDiv(" in replay_agent
-    assert "this._markAgentStepExceptional(stepRow" in replay_agent
-    assert "effectStatus: step.effect_status" in replay_agent
-    assert "exceptional: !!step.contains_exceptional" in replay_agent
 
     marker = _extract_braced(body, "  _markAgentStepExceptional(row, details) {")
     assert "!details.isError" in marker
     assert "!details.denied" in marker
-    assert "!details.exceptional" in marker
     assert 'effectStatus === "committed"' in marker
     assert 'card.dataset.agentStepExceptional = "true";' in marker
     assert "issue.hidden = false;" in marker
@@ -925,7 +902,7 @@ def test_compact_presentation_live_replay_and_lifecycle_wiring() -> None:
 
     resolution = _extract_braced(
         body,
-        "  resolveApproval(approved, always, feedback, skipPost, cycleId) {",
+        "  _paintAnswer(approved, always, feedback, id) {",
     )
     marker_call = resolution.index("this._markAgentStepExceptional(")
     assert marker_call < resolution.index("buildConvStatus(")
@@ -1013,9 +990,11 @@ def test_task_agent_context_badge_is_keyed_idempotent_and_terminal_safe() -> Non
         )
     ]
     assert "this._agentContexts.delete(callId);" in result
-    assert "this._resetAgentContextBadge(agentCard);" in result
-    assert 'agentCard.wrap.dataset.contextOnly === "true"' in result
-    assert "agentCard.wrap.hidden = true;" in result
+    assert "this._settleAgentCard(this._agentCards.get(callId), callId, isError);" in result
+    settle = _extract_braced(body, "  _settleAgentCard(card, callId, isError) {")
+    assert "this._resetAgentContextBadge(card);" in settle
+    assert 'card.wrap.dataset.contextOnly === "true"' in settle
+    assert "card.wrap.hidden = true;" in settle
 
     route = body[
         body.index("_routeAgentItems(items") : body.index(
@@ -1374,8 +1353,8 @@ def test_status_bar_approval_chip_wired_to_the_cycle_chokepoint() -> None:
     ONE place approval cycles register, resolve, prune and reset — so every
     path that changes the count (peer-tab resolution, transcript rebuild,
     orphan prune) repaints it for free.  It is a button (tabs, clicks) built
-    in ``_createDOM`` ahead of the turn cell, and its click reveals the SAME
-    cycle the keyboard shortcuts act on."""
+    in ``_createDOM`` ahead of the turn cell, and its click reveals the oldest
+    cycle."""
     body = _INTERACTIVE.read_text(encoding="utf-8")
     assert 'this._sbApproval = document.createElement("button");' in body
     assert 'this._sbApproval.className = "warn-chip ws-sb-approval";' in body, (
@@ -1397,16 +1376,8 @@ def test_status_bar_approval_chip_wired_to_the_cycle_chokepoint() -> None:
     assert "focusFallbackEl: this.inputEl" in sync, (
         "a chip hidden under keyboard focus must hand focus to the composer"
     )
-    # The chip is a button INSIDE this.el, which carries the approval keydown
-    # handler: without a target guard, Enter on the focused chip approves the
-    # tool call (and preventDefault swallows the click that would reveal it).
-    assert "if (e.target === this._sbApproval) return;" in body, (
-        "the approval keydown handler must ignore keys originating on the chip"
-    )
     reveal = _extract_braced(body, "revealPendingApproval() {")
-    assert "this._oldestCycleId()" in reveal, (
-        "click target must equal the keyboard target (the oldest live cycle)"
-    )
+    assert "this._oldestCycleId()" in reveal
     assert 'agentCard.dataset.collapsed = "false";' in reveal
     assert "setConvBatchExpanded(batch, true, { blocker: true });" in reveal
     assert "StatusBar.scrollToApprovalTarget(block);" in reveal

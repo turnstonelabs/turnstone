@@ -850,7 +850,7 @@ def main() -> None:
     p_export.add_argument(
         "--children",
         action="store_true",
-        help="Bundle the coordinator parent + one JSON per child as a zip",
+        help="Bundle the workstream and everything it started as a zip, one JSON each",
     )
     p_export.add_argument("--output", "-o", default="-", help="Output file path, or - for stdout")
 

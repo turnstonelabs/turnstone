@@ -41,7 +41,7 @@ def make_replay_mocks(
     session.reasoning_effort = "medium"
     session.messages = []
     ui = MagicMock()
-    ui.auto_approve = False
+    ui.standing_grants.return_value.blanket = False
     ui._pending_approval = None
     ui._llm_verdicts = {}
     ui._ws_lock = threading.Lock()

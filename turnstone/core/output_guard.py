@@ -17,16 +17,21 @@ tune via ``judge.output_guard_budget_seconds``.  Dependencies: stdlib only.
 
 from __future__ import annotations
 
+import functools
+import itertools
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from turnstone.core import fence
+from turnstone.core.truncation import TruncationResult, source_edges
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator, Mapping, Sequence
+
+    _Patterns = Mapping[str, tuple["OutputGuardPatternDef", ...]] | None
 
 # -- Priority 1: Prompt injection markers (HIGH) ---------------------------
 
@@ -131,15 +136,39 @@ _RE_CONNECTION_STRING = re.compile(
 # skip ahead to where a run could start; opening with the lookbehind made it
 # try every position.  A run may start with "_" or digits, which
 # _env_key_is_secret skips, so ``my_TOKEN=`` and ``9KEY=`` match as they did.
-_RE_ENV_SECRET_LINE = re.compile(
+_ENV_NAME = (
     r"([A-Z_0-9](?<![A-Z_0-9]{2})"
-    r"(?:(?<=[A-Z])[A-Z_0-9]++|(?<=[_0-9])[_0-9]*+[A-Z][A-Z_0-9]++))=\S+"
+    r"(?:(?<=[A-Z])[A-Z_0-9]++|(?<=[_0-9])[_0-9]*+[A-Z][A-Z_0-9]++))"
 )
+_RE_ENV_SECRET_LINE = re.compile(_ENV_NAME + r"=(\S+)")
+_ENV_SECRET_WORDS = r"(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|DSN|KEY)"
+_ENV_SECRET_URLS = r"(?:DATABASE_URL|TURNSTONE_DB_URL|DB_URL)"
 _RE_ENV_SECRET_KEY = re.compile(
-    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|DSN)(?:_|$)"
-    r"|(?:^|_)KEY(?:_|$)"
-    r"|^(?:DATABASE_URL|TURNSTONE_DB_URL|DB_URL)$",
+    r"(?:^|_)" + _ENV_SECRET_WORDS + r"(?:_|$)|^" + _ENV_SECRET_URLS + r"$",
     re.IGNORECASE,
+)
+# A secret inside a harmless key's value.  With no whitespace between two
+# assignments, as in a compact JSON list of them or a NUL-separated
+# environment, the line rule above takes the second for part of the first
+# one's value.  Group 1 is a key that _env_key_is_secret accepts, its "=" and
+# an opening quote, and group 2 is the value.  A "." in front makes it a
+# constant in code instead: ``S.KEY_LOADING="loading"``.  Whitespace may be far
+# off in such text, so this value also ends at a quote, a NUL, an escaped line
+# break or tab, a closing tag, or a separator with another assignment right
+# behind it.  In a form body or one line of CSV none of these may come, so one
+# of over 300 characters ends at its first delimiter.  A quote after the "="
+# opens a value only when a character that can't follow a closing quote comes
+# next: ``"DB_PASSWORD=","TZ=UTC"`` sets nothing.  The lookahead for the "="
+# keeps a long run of keywords with none linear.
+_ENV_VALUE_PART = (
+    r"(?:[^\s\"'\\\0<,;&|]|<(?!/)|[,;&|](?![A-Z_][A-Z_0-9]+=)|\\++(?![\"'nrt0]|u00[01]))"
+)
+_RE_ENV_SECRET_IN_VALUE = re.compile(
+    r"((?<![A-Z_0-9.])(?=[A-Z_0-9]++=)"
+    r"(?:(?:[A-Z_0-9]*_|[_0-9]*)" + _ENV_SECRET_WORDS + r"(?:_[A-Z_0-9]*)?"
+    r"|[_0-9]*" + _ENV_SECRET_URLS + r")="
+    r"(?:\\*[\"'](?=[^\s\"'\\\0,;:&|<>)\]}]))?)"
+    r"(" + _ENV_VALUE_PART + r"{1,300}+(?!" + _ENV_VALUE_PART + r")|[^\s\"'\\\0<>,;&|]++)"
 )
 
 
@@ -162,17 +191,25 @@ def _is_redaction_marker(text: str, start: int, end: int) -> bool:
     return _RE_REDACTION_MARKER.fullmatch(text, start, end) is not None
 
 
+def _env_secret_values(text: str) -> Iterator[tuple[int, int]]:
+    """Where each value under a secret-bearing env key starts and ends."""
+    for m in _RE_ENV_SECRET_LINE.finditer(text):
+        start, end = m.end(1) + 1, m.end()
+        if _env_key_is_secret(m.group(1)):
+            yield start, end
+        else:
+            yield from (s.span(2) for s in _RE_ENV_SECRET_IN_VALUE.finditer(text, start, end))
+
+
 def _has_env_secret(text: str) -> bool:
-    # A match's value runs from after its "=" to its end.
-    return any(
-        _env_key_is_secret(m.group(1)) and not _is_redaction_marker(text, m.end(1) + 1, m.end())
-        for m in _RE_ENV_SECRET_LINE.finditer(text)
-    )
+    return any(not _is_redaction_marker(text, *value) for value in _env_secret_values(text))
 
 
 def _redact_env(m: re.Match[str]) -> str:
     key = m.group(1)
-    return key + "=[REDACTED:secret]" if _env_key_is_secret(key) else m.group()
+    if _env_key_is_secret(key):
+        return key + "=[REDACTED:secret]"
+    return _RE_ENV_SECRET_IN_VALUE.sub(r"\1[REDACTED:secret]", m.group())
 
 
 # Keys, matched without regard to case, whose value of eight or more characters
@@ -207,17 +244,95 @@ _JSON_SECRET_ANNOTATION = (
 # The key alternation and the value floor ("{8,}") as the two patterns spell them.
 _JSON_SECRET_KEY_ALTERNATION = "|".join(_JSON_SECRET_KEYS)
 _JSON_SECRET_REPEAT = "{" + str(_JSON_SECRET_MIN_CHARS) + ",}"
+_JSON_NAME = r'"(?:' + _JSON_SECRET_KEY_ALTERNATION + r')"\s*:\s*"'
 _RE_JSON_SECRET = re.compile(
-    r'"(?:' + _JSON_SECRET_KEY_ALTERNATION + r')"\s*:\s*"([^"]' + _JSON_SECRET_REPEAT + r')"',
+    _JSON_NAME + r'([^"]' + _JSON_SECRET_REPEAT + r')"',
     re.IGNORECASE,
 )
 # Single-quoted sibling — Python dict reprs / JS object literals emit single
 # quotes (e.g. {'Authorization': 'Bearer ...'}); the double-quoted form above
 # misses them.  Same key set, same value floor, group(1) == value.
+_JSON_NAME_SQ = _JSON_NAME.replace('"', "'")
 _RE_JSON_SECRET_SQ = re.compile(
-    r"'(?:" + _JSON_SECRET_KEY_ALTERNATION + r")'\s*:\s*'([^']" + _JSON_SECRET_REPEAT + r")'",
+    _JSON_NAME_SQ + r"([^']" + _JSON_SECRET_REPEAT + r")'",
     re.IGNORECASE,
 )
+
+
+# The same names in front of any other value, for :func:`redact_credentials`.  Each may have "-" or
+# nothing for its "_" and more words before it, as in --client-secret, clientSecret and db_password.
+# Bare "token" may not: a page_token is no credential.  Nor may "id_token" follow a letter: an
+# invalid_token is an error.  The tokens and keys that the guard's name=value rules know by their
+# first word are named here in full.
+_MORE_SECRET_NAMES = (
+    "api_token",
+    "session_token",
+    "bearer_token",
+    "secret_token",
+    "id_token",
+    "session_key",
+    "auth_key",
+    "access_key",
+)
+_NAME_NOT_AFTER = {"token": "A-Za-z0-9_", "id_token": "A-Za-z0-9"}
+_SECRET_NAME = "|".join(
+    (f"(?<![{_NAME_NOT_AFTER[name]}])" if name in _NAME_NOT_AFTER else "")
+    + name.replace("_", "[_-]?")
+    for name in (*_JSON_SECRET_KEYS, *_MORE_SECRET_NAMES)
+)
+# name=value, --name=value and "name": "value", at any length.  A value in quotes, escaped ones too,
+# ends with them, unless a shell reads on ('it'\''s').  Any other ends where the browser's rule for a
+# query parameter ends it.
+_RE_NAMED_VALUE = re.compile(
+    r"(?:(?:" + _SECRET_NAME + r"|auth)(?P<assigned>=)|"
+    r"(?:" + _SECRET_NAME + r")\\{0,8}[\"']\s*:\s*(?=\\{0,8}[\"']))"
+    r"(?:(?P<quote>\\{0,8}[\"'])"
+    r"(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\n]))*+"
+    r"(?(assigned)(?:(?P=quote)(?:(?<=')|(?=\w))[^&\s\"]+)?))"
+    r"(?P=quote)?|(?P<bare>[^&\s\"]+?)(?='?(?:[&\s\"]|$)))",
+    re.IGNORECASE,
+)
+
+
+# A line "name: value", also as a list item or in a diff, and a quoted "name: value", as curl takes
+# a header.  The value is the rest of the line, or of the quote, with the lines after it that stand
+# four or more spaces further in: so a question shows an argument of several lines, and one that
+# starts with a line break has only a space in the first.  Token::new() and secret://NAME, which is
+# a reference to a secret, hold none.
+def _named_line(first_line: str) -> re.Pattern[str]:
+    """The rule for a line ``name: value``.  *first_line* is what may follow the name on its line."""
+    return re.compile(
+        r"(?:^(?P<indent>[ \t]*+)(?:[-+*>]|\d+\.)?[ \t]*|(?P<quote>[\"']))"
+        r"[\w.-]*?(?:" + _SECRET_NAME + r")[ \t]*:(?!:|//)[ \t]*"
+        r"(?P<value>(?(quote)(?:(?!(?P=quote))[^\n])+"
+        r"|(?:" + first_line + r"|(?<=[ \t])(?=\n))(?:\n(?P=indent) {4}[^\n]*)*))"
+        r"(?P=quote)?",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+
+_RE_NAMED_LINE = _named_line(r"\S[^\n]*")
+# The same for the text of an error.  There the name's line holds one value, with a scheme in front
+# at most, or it is no match: several words behind a name are the reason ("token: expired at
+# 12:03"), and the scan goes on behind them.  A quoted 'Name: value' is an argument either way.
+_RE_NAMED_LINE_OF_ONE_VALUE = _named_line(
+    r"(?:(?:Basic|Bearer|Digest|Token|ApiKey|Negotiate)\s+)?\S+[^\S\n]*(?=\n|\Z)"
+)
+# What a name may stand in front of that is no secret: nothing, a setting such as --require-auth=false,
+# or a redaction.
+_RE_NO_SECRET = re.compile(
+    r"(?:(?:none|null|true|false)[,;)\]}]*|" + _RE_REDACTION_MARKER.pattern + r")?", re.IGNORECASE
+)
+# The end of a longer token, of which a rule above knew only the start.
+_RE_TOKEN_REST = re.compile(r"(\[REDACTED:(?:api_key|secret)\])[.~+/=-]*\w[\w.~+/=-]*")
+
+
+def _redact_named(m: re.Match[str]) -> str:
+    """The match with its value redacted, if that can be a secret."""
+    start, end = m.span(m.lastgroup or 0)
+    if _RE_NO_SECRET.fullmatch(m.string, start, end):
+        return m.group()
+    return m.string[m.start() : start] + "[REDACTED:secret]" + (m["quote"] or "")
 
 
 def _has_json_secret(text: str) -> bool:
@@ -448,6 +563,26 @@ class OutputAssessment:
         if include_sanitized:
             d["sanitized"] = self.sanitized
         return d
+
+
+class CutText(str):
+    """A result as its cuts left it, with what the guard says of the credentials they ran through.
+
+    What is left of those no rule finds, so the text carries the findings to where the guard reads
+    it.  As with :class:`ControllerText`, string operations drop the mark.
+    """
+
+    findings: Sequence[OutputAssessment] = ()
+
+    def with_findings(self, own: OutputAssessment) -> OutputAssessment:
+        """The guard's ``own`` assessment of this text and the findings at its cuts, as one."""
+        every = (own, *self.findings)
+        return _build(
+            [flag for finding in every for flag in finding.flags],
+            functools.reduce(_max_risk, [finding.risk_level for finding in every]),
+            [note for finding in every for note in finding.annotations],
+            str(self) if own.sanitized is None else own.sanitized,
+        )
 
 
 def _clean() -> OutputAssessment:
@@ -1104,19 +1239,33 @@ def _check_credentials(
     return risk, _redact_credentials(text) if found else None
 
 
-def redact_credentials(text: str) -> str:
+def redact_credentials(text: str, *, keep_reasons: bool = False) -> str:
     """Public entry point — apply the credential-redaction pattern set
     to an arbitrary string and return the sanitized form.
 
-    Used by call sites (close_reason persistence, audit details) that
-    want the same secret-scrubbing the output guard applies to tool
-    output without paying for the full evaluate_output assessment.
+    Used by call sites (chat questions, close_reason persistence, audit
+    details) that want the secret-scrubbing the output guard applies to
+    tool output without paying for the full evaluate_output assessment.
+    It also hides a value by its name alone (``password: ...``).  The
+    guard doesn't: tool output holds code, which the model has to read.
+    With *keep_reasons*, a line that begins with such a name keeps the
+    rest of that line when it is several words: in an error they are the
+    reason (``token: expired at 12:03``).  One value there is hidden as ever.
     """
-    return _redact_credentials(text)
+    # The guard's rules read the text as it came, so nothing that they hide can show here: what the
+    # names take first might be a part that such a rule needs, like the "Bearer" of a token.
+    result = _redact_credentials(text)
+    result = _RE_TOKEN_REST.sub(r"\1", result)
+    lines = _RE_NAMED_LINE_OF_ONE_VALUE if keep_reasons else _RE_NAMED_LINE
+    result = lines.sub(_redact_named, result)
+    return _RE_NAMED_VALUE.sub(_redact_named, result)
 
 
 def _redact_credentials(text: str) -> str:
-    """Replace detected credentials with redaction markers."""
+    """Replace detected credentials with redaction markers.
+
+    A rule added here belongs in :func:`_credentials_in` as well.
+    """
     result = _RE_PRIVATE_KEY_BLOCK.sub("[REDACTED:private_key]", text)
 
     def _redact_conn(m: re.Match[str]) -> str:
@@ -1155,8 +1304,14 @@ def _check_patterns(
     flags: list[str],
     ann: list[str],
     parent_flag: str = "",
+    *,
+    redact_text: str | None = None,
 ) -> tuple[str, str | None]:
-    """Run configurable patterns for a category.  Returns (risk, sanitized_or_None)."""
+    """Run configurable patterns for a category.  Returns (risk, sanitized_or_None).
+
+    Detection reads ``text``; redaction applies to ``redact_text`` when given,
+    the text the categories before this one already redacted.
+    """
     risk = "none"
     sanitized: str | None = None
     need_redact = False
@@ -1171,7 +1326,9 @@ def _check_patterns(
             if pat.is_credential:
                 need_redact = True
     if need_redact:
-        sanitized = _redact_with_patterns(text, category_patterns)
+        sanitized = _redact_with_patterns(
+            text if redact_text is None else redact_text, category_patterns
+        )
     return risk, sanitized
 
 
@@ -1344,7 +1501,8 @@ def _redact_credentials_complex(text: str) -> str:
     """Redact private keys, connection strings, env-lines, and JSON secrets.
 
     Uses targeted sub-replacement to preserve context (protocol, username)
-    in connection strings and PEM block boundaries.
+    in connection strings and PEM block boundaries.  A rule added here belongs
+    in :func:`_credentials_in` as well.
     """
     result = _RE_PRIVATE_KEY_BLOCK.sub("[REDACTED:private_key]", text)
 
@@ -1463,6 +1621,212 @@ def _check_info_disclosure(text: str, flags: list[str], ann: list[str]) -> str:
     return risk
 
 
+# -- Credentials that a cut runs through ------------------------------------
+#
+# A long result is cut before the guard reads it, and no rule recognises the piece that a cut leaves
+# of a private key or a password.  So the piece is redacted at the cut, while the rest of the
+# credential is still at hand, and the guard then reads what the model gets.
+
+# How far past a cut the rest of a credential is looked for.  A private key of 16,384 bits takes
+# about 12,700 characters.
+CUT_MARGIN_CHARS = 16_000
+# How far beside its match a rule may look, as for the "?" in front of "token=".
+_CONTEXT_CHARS = 32
+
+# Some rules take all text up to an end mark, however far away that is.  In a whole result that
+# hides a little too much now and then.  At a cut it would take away text that the result keeps, or
+# the start of the credential there.  So these stand in for them, and any new rule of that kind
+# needs one here.
+_KEY_GAP = r"(?:(?!-----(?:BEGIN|END))[\s\S]){0,200}?"
+_RULES_AT_A_CUT = {
+    # A key reaches as far as its lines of key text, with up to 200 characters between two of them
+    # that a log or grep has put there.  A git log can name a BEGIN line in one message and an END
+    # line in another, and the commit ids and digests between them are no key text.
+    _RE_PRIVATE_KEY_BLOCK: re.compile(
+        r"-----BEGIN\s+" + _PRIVATE_KEY_LABEL + r"-----"
+        r"(?:" + _KEY_GAP + r"(?![0-9A-Fa-f]{40})[A-Za-z0-9+/]{40,})+"
+        r"(?:" + _KEY_GAP + r"-----END\s+" + _PRIVATE_KEY_LABEL + r"-----)?"
+    ),
+    # http://inventory:8080/items?by=ops@example.com names a port and no password.  A user name
+    # holds no path, and a password no quote and no NUL.
+    _RE_CONNECTION_STRING: re.compile(
+        _CONNECTION_SCHEME + r"[^:@\s/]+:(?!\d{2,5}[/?#,;&|<>\\])"
+        r"((?:(?!" + _CONNECTION_SCHEME + r")[^@\s\"'\0])+)@",
+        re.IGNORECASE,
+    ),
+    # GCP_KEY={"type":... is all secret.  Any other run of over 300 characters holds more than the
+    # value, as in one line of CSV, and _RE_ENV_SECRET_IN_VALUE finds where that ends.
+    _RE_ENV_SECRET_LINE: re.compile(_ENV_NAME + r"=((?=[\"']?\{[\"']|(?!\S{301}))\S+)"),
+    # A log may clip a line inside a quoted value, and prose may leave a quote open.  The first
+    # quote of the next line doesn't end such a value.
+    _RE_JSON_SECRET: re.compile(
+        _JSON_NAME + r'([^"\n]' + _JSON_SECRET_REPEAT + r')"', re.IGNORECASE
+    ),
+    _RE_JSON_SECRET_SQ: re.compile(
+        _JSON_NAME_SQ + r"([^'\n]" + _JSON_SECRET_REPEAT + r")'", re.IGNORECASE
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Credential:
+    """What a rule redacts: where its match starts, where the secret in it starts and ends, and what
+    stands in place of the secret."""
+
+    start: int
+    secret: int
+    end: int
+    redaction: str
+
+
+def _credentials_in(
+    text: str, patterns: _Patterns, offset: int, cut: int | None = None
+) -> list[_Credential]:
+    """What :func:`evaluate_output` redacts in ``text``, or with a ``cut`` the credentials at it.
+    Positions count in the result, of which ``text`` is the part from ``offset`` on."""
+    keys = [(rule, 0, label) for rule, label in _CREDENTIAL_PATTERNS]
+    if patterns is not None:
+        every = itertools.chain.from_iterable(patterns.values())
+        keys = [
+            (p.compiled, 0, p.redact_label) for p in every if p.is_credential and p.redact_label
+        ]
+    found = []
+    for rule, group, label in (
+        (_RE_PRIVATE_KEY_BLOCK, 0, "private_key"),
+        (_RE_CONNECTION_STRING, 1, "password"),
+        *keys,
+        (_RE_ENV_SECRET_LINE, 2, "secret"),
+        (_RE_ENV_SECRET_IN_VALUE, 2, "secret"),
+        (_RE_JSON_SECRET, 1, "secret"),
+        (_RE_JSON_SECRET_SQ, 1, "secret"),
+    ):
+        used = rule if cut is None else _RULES_AT_A_CUT.get(rule, rule)
+        for m in used.finditer(text):
+            if rule is _RE_ENV_SECRET_LINE and not _env_key_is_secret(m.group(1)):
+                continue
+            start, secret, end = (offset + at for at in (m.start(), *m.span(group)))
+            if cut is None or start - _CONTEXT_CHARS < cut < end + _CONTEXT_CHARS:
+                found.append(_Credential(start, secret, end, f"[REDACTED:{label}]"))
+        if rule is _RE_PRIVATE_KEY_BLOCK:
+            # A key is redacted first, so the spaces in it don't end the env value that it is in.
+            text = used.sub(lambda m: "*" * len(m.group()), text)
+    return found
+
+
+def _credential_at(
+    text: str, cut: int, patterns: _Patterns, *, keeps_tail: bool = False
+) -> _Credential | None:
+    """The credential at a ``cut`` of ``text``, unless the guard finds it in what is kept: the text
+    in front of the cut, or with ``keeps_tail`` the text behind it.  Several there count as one."""
+    if keeps_tail:
+        begin = max(0, cut - CUT_MARGIN_CHARS)
+        around = _credentials_in(text[begin:], patterns, begin, cut)
+        at_cut = [c for c in around if c.end > cut]
+        own = _credentials_in(text[cut:], patterns, cut) if at_cut else []
+    else:
+        around = _credentials_in(text[: cut + CUT_MARGIN_CHARS], patterns, 0, cut)
+        # Of a value that begins right at the cut its opening quote may be kept.
+        at_cut = [c for c in around if c.start < cut and c.secret <= cut]
+        own = _credentials_in(text[:cut], patterns, 0) if at_cut else []
+    found = {(c.start, c.end) for c in own}
+    at_cut = [c for c in at_cut if (c.start, c.end) not in found]
+    if not at_cut:
+        return None
+    first = min(at_cut, key=lambda c: c.secret)
+    last = max(at_cut, key=lambda c: c.end)
+    # What the guard hides right up to the credential goes along.  Of a key that is cut off, say, it
+    # finds the end at the next BEGIN line, and that may be the one that goes here.
+    for c in sorted(own, key=lambda c: c.end, reverse=True):
+        if c.secret < first.secret <= c.end:
+            first = c
+    for c in sorted(own, key=lambda c: c.start):
+        if c.start < last.end < c.end:
+            last = c
+    return replace(first, start=min(c.start for c in (first, *at_cut)), end=last.end)
+
+
+def _findings(text: str, credential: _Credential, patterns: _Patterns) -> list[OutputAssessment]:
+    """What the guard says of the whole ``credential`` in ``text``: nothing of one that is redacted
+    already, as in a child's result."""
+    start = max(0, credential.start - _CONTEXT_CHARS)
+    whole = text[start : credential.end + _CONTEXT_CHARS]
+    # Of a key without an END line the guard finds the end at the next BEGIN.
+    finding = evaluate_output(whole + "-----BEGIN", patterns=patterns)
+    return [finding] if finding.flags else []
+
+
+def redact_at_cuts(
+    truncation: TruncationResult, source: str, patterns: _Patterns = None
+) -> tuple[TruncationResult, list[OutputAssessment]]:
+    """``truncation``, a rendering of ``source``, with what it keeps of a credential that a cut runs
+    through redacted, and what the guard says of that credential."""
+    prefix, suffix = source_edges(source)
+    head_end, tail_start = truncation.head_chars, len(suffix) - truncation.tail_chars
+    head, tail = prefix[:head_end], suffix[tail_start:]
+    at_head = _credential_at(prefix, head_end, patterns)
+    at_tail = _credential_at(suffix, tail_start, patterns, keeps_tail=True)
+    if prefix is suffix:
+        # A credential that runs through both cuts may be so long that only one of them finds it.
+        if at_tail is None and at_head and at_head.end > tail_start:
+            at_tail = at_head
+        if at_head is None and at_tail and at_tail.secret < head_end:
+            at_head = at_tail
+    findings = []
+    if at_head:
+        head = prefix[: at_head.secret]
+        # From a quote left open the guard would read on over the omission.
+        quote = head[-1:] if head.endswith(('"', "'")) else ""
+        head += at_head.redaction + (prefix[at_head.end : head_end] or quote)
+        findings += _findings(prefix, at_head, patterns)
+    if at_tail:
+        tail = suffix[tail_start : at_tail.secret] + at_tail.redaction + suffix[at_tail.end :]
+        findings += _findings(suffix, at_tail, patterns)
+        if any("private_key_leak" in f.flags for f in findings):
+            # The guard would have hidden a key cut off in the head up to the END line that goes here.
+            key = _RULES_AT_A_CUT[_RE_PRIVATE_KEY_BLOCK]
+            head = key.sub("[REDACTED:private_key]", head)
+    return replace(truncation, text=head + truncation.marker + tail), findings
+
+
+def _beside_redaction(text: str, cut: int, *, keeps_tail: bool = False) -> int:
+    """``cut``, or the near end of the redaction in ``text`` that it runs through, so that the kept
+    side holds no part of one."""
+    for m in _RE_REDACTION_MARKER.finditer(text):
+        if m.start() < cut < m.end():
+            return m.end() if keeps_tail else m.start()
+    return cut
+
+
+def redact_at_end(
+    text: str, end: int, patterns: _Patterns = None
+) -> tuple[str, list[OutputAssessment]]:
+    """At most ``end`` characters of ``text`` with a credential that this cut runs through redacted,
+    and what the guard says of that credential.
+
+    For a message inside a JSON document that the guard reads as text.  A value on the message's
+    last line would run on there, into what follows the message, up to the next space.  So the name
+    in front of the credential goes as well, and a space ends what is left.
+    """
+    if end <= 0:
+        return "", []
+    cut = end - 1
+    at_cut = _credential_at(text, cut, patterns)
+    if at_cut is None:
+        return text[: _beside_redaction(text, cut)] + " ", []
+    kept = text[: at_cut.start]
+    if len(kept) + len(at_cut.redaction) <= cut:
+        kept += at_cut.redaction
+    return kept + " ", _findings(text, at_cut, patterns)
+
+
+def without_split_redactions(head: str, tail: str, truncation: TruncationResult) -> str:
+    """The text of ``truncation``, a cut of ``head`` and ``tail``, without the redactions that its
+    cuts run through."""
+    head_end = _beside_redaction(head, truncation.head_chars)
+    tail_start = _beside_redaction(tail, len(tail) - truncation.tail_chars, keeps_tail=True)
+    return head[:head_end] + truncation.marker + tail[tail_start:]
+
+
 # -- Public API -------------------------------------------------------------
 
 
@@ -1554,10 +1918,11 @@ def evaluate_output(
                     flags,
                     ann,
                     parent,
+                    redact_text=sanitized,
                 )
                 risk = _max_risk(risk, pat_risk)
                 if pat_sanitized:
-                    sanitized = pat_sanitized if sanitized is None else pat_sanitized
+                    sanitized = pat_sanitized
             # Run hard-coded complex checks for categories that need them
             if cat == "prompt_injection":
                 risk = _max_risk(risk, _check_camouflage(output, flags, ann))

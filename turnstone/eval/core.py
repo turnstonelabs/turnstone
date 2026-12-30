@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from typing import Any
+from typing import Any, NoReturn
 
 from openai import DefaultHttpxClient, OpenAI
 
@@ -46,6 +46,7 @@ from turnstone.core.session import (
     _without_tool,
 )
 from turnstone.core.storage import get_storage, init_storage, reset_storage
+from turnstone.core.sub_agents import SubAgentNotStartedError, SubAgentRunner
 from turnstone.core.tools import INTERACTIVE_TOOLS, PRIMARY_KEY_MAP
 from turnstone.core.trajectory import Turn, final_assistant_text, turn_from_dict, turns_from_dicts
 from turnstone.core.turn_clock import read_clock
@@ -316,6 +317,21 @@ def _apply_tool_overrides(
 # ─── Headless session ────────────────────────────────────────────────────────
 
 
+class _NoSubAgents(SubAgentRunner):
+    """Answers every ``task_agent`` call with the same line and starts nothing.
+
+    A case scores which tools the model calls, and the log holds this call like any other.
+    """
+
+    def __init__(self) -> None:
+        """It has no manager to start them on."""
+
+    def start(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+        raise SubAgentNotStartedError(
+            "No sub-agents run in this evaluation. Do this part yourself."
+        )
+
+
 class HeadlessSession(ChatSession):
     """ChatSession subclass for headless evaluation.
 
@@ -362,6 +378,7 @@ class HeadlessSession(ChatSession):
             auto_compact_pct=auto_compact_pct,
             agent_max_turns=agent_max_turns,
             tool_truncation=tool_truncation,
+            sub_agents=_NoSubAgents(),
             **session_kwargs,
         )
         self.tool_call_log: list[dict[str, Any]] = []
@@ -394,7 +411,6 @@ class HeadlessSession(ChatSession):
         self._envelope_nonce = (
             declared[1] if declared else hashlib.sha256(content.encode()).hexdigest()[:16]
         )
-        self._init_system_messages()  # a task agent's prompt declares the marker too
         addition = self._operator_prompt_addition(self._get_capabilities())
         if addition and not declared:
             content = f"{content}\n\n{addition}"
@@ -450,7 +466,7 @@ class HeadlessSession(ChatSession):
         self.tool_call_log = []
 
         # Pin one immutable semantic primary-lane snapshot for the whole eval
-        # run, like the sub-agent seam.  A concurrent session rebind must not
+        # run.  A concurrent session rebind must not
         # splice a different provider/model/config into one measured tool loop;
         # retirement of the old registry client may abort the run instead.  The
         # same lane's capabilities drive every full-history wire fold below.
@@ -556,9 +572,8 @@ class HeadlessSession(ChatSession):
                 # grants one result.
                 refit = _ADMISSION_REFITS.get(tc["function"]["name"])
                 if refit is not None and isinstance(raw_output, str):
-                    raw_output = refit(
-                        raw_output, self._result_limit_chars(floor_chars=_TRUNCATION_FLOOR_CHARS)
-                    )
+                    limit = self._result_limit_chars(floor_chars=_TRUNCATION_FLOOR_CHARS)
+                    raw_output = refit(raw_output, limit, None)
                 # Flatten list content (image tool results) to text for logging
                 if isinstance(raw_output, list):
                     output = " ".join(

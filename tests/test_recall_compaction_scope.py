@@ -113,6 +113,21 @@ class TestLiveContextExclusion:
         _fill(st, "ws1")
         assert len(_hits(st)) == 4
 
+    def test_the_notes_around_a_compaction_are_never_found(self, storage_backend):
+        """They say the same words every time, so a few compactions would fill a page of results."""
+        st = storage_backend
+        _fill(st, "ws1")
+        for role, source in (
+            ("system", "compaction_pending"),
+            ("system", "compaction_resume"),
+            ("user", "compaction_resume"),  # as releases up to 1.9 stored it
+        ):
+            st.save_message("ws1", role, f"{NEEDLE} {source}", source=source)
+        st.save_message("ws1", "system", f"{NEEDLE} too", source="user_interjection")
+        found = {f"{NEEDLE} row{i} in ws1" for i in range(4)} | {f"{NEEDLE} too"}
+        assert _hits(st) == found
+        assert {row[3] for row in st.search_history_recent(50)} == found
+
     def test_composes_with_tenancy_scope(self, storage_backend):
         """Exclusion and the #745 private-project predicate BOTH drop rows in
         one query: a mid-conversation boundary leaves ws_mine rows 2-3 live

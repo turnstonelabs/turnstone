@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
@@ -19,7 +19,6 @@ from tests._session_helpers import (
     offer_for,
     provider_shell,
     replace_session_lane,
-    scripted_chat_client,
     tool_offer,
     untimed_meta,
 )
@@ -33,17 +32,14 @@ from turnstone.core.providers import (
 )
 from turnstone.core.session import (
     GenerationCancelled,
-    _active_shell_owner,
     _ApprovalCancelWitness,
     _CancelledToolResult,
     _CancelRef,
     _ParallelModelCancelScope,
     _StreamTurnConsumer,
-    _TaskExecutionJournal,
     _tool_turn_meta,
 )
 from turnstone.core.session_manager import SessionManager
-from turnstone.core.session_ui_base import SessionUIBase
 from turnstone.core.storage import LeaseFence, LeaseGrant
 from turnstone.core.trajectory import (
     EffectStatus,
@@ -202,8 +198,8 @@ def _make_registered_session(ui=None, **kwargs):
     return make_registered_session(ui=ui or NullUI(), **kwargs)
 
 
-class _BlockingAgentStream:
-    """Close-unblocked provider iterator for task-agent cancellation tests."""
+class _BlockingModelStream:
+    """Close-unblocked provider iterator for the cancellation tests of parallel calls."""
 
     def __init__(self) -> None:
         self.read_started = threading.Event()
@@ -737,8 +733,9 @@ class TestStreamAbort:
         provider.create_streaming.assert_not_called()
 
 
-class TestTaskAgentStreamAbort:
-    """#975: Stop owns every parallel child model stream, not only the main one."""
+class TestParallelModelStreamAbort:
+    """#975: Stop owns the model stream of every call in a batch, not only the main one. A
+    ``web_fetch`` stands for such a call here: a model reads its page."""
 
     @staticmethod
     def _install_blocking_provider(session, streams):
@@ -760,16 +757,28 @@ class TestTaskAgentStreamAbort:
         return provider
 
     @staticmethod
-    def _start_agent(session, turns, outcomes):
-        def run():
-            try:
-                outcomes.append(session._run_agent(turns, label="task"))
-            except BaseException as exc:
-                outcomes.append(exc)
+    @contextlib.contextmanager
+    def _served_page():
+        """Serve every fetch the same page."""
+        response = MagicMock()
+        response.headers = {"content-type": "text/plain"}
+        response.text = "page body"
+        response.content = response.text.encode()
+        with patch("turnstone.core.session.fetch_with_ssrf_guard", return_value=response) as fetch:
+            yield fetch
 
-        thread = threading.Thread(target=run)
-        thread.start()
-        return thread
+    @staticmethod
+    def _web_fetch_item(session, call_id="web-1", **origin):
+        """A prepared fetch, of the session's current generation unless *origin* says otherwise."""
+        return {
+            "call_id": call_id,
+            "url": f"https://example.com/{call_id}",
+            "question": "summarize",
+            "allow_private_origin": False,
+            "_origin_cancel_event": session._cancel_event,
+            "_origin_generation": session._generation,
+            **origin,
+        }
 
     @staticmethod
     def _start_web_fetch(session, item, outcomes):
@@ -782,52 +791,6 @@ class TestTaskAgentStreamAbort:
         thread = threading.Thread(target=run)
         thread.start()
         return thread
-
-    @staticmethod
-    def _start_task(session, item, outcomes):
-        def run():
-            try:
-                outcomes.append(session._exec_task(item))
-            except BaseException as exc:
-                outcomes.append(exc)
-
-        thread = threading.Thread(target=run)
-        thread.start()
-        return thread
-
-    def test_cancel_closes_parallel_agent_streams_without_claiming_main_slot(self, tmp_db):
-        session = _make_session()
-        streams = [_BlockingAgentStream(), _BlockingAgentStream()]
-        provider = self._install_blocking_provider(session, streams)
-        main_stream = MagicMock()
-        session._cancel_stream = main_stream
-        outcomes = []
-        threads = [
-            self._start_agent(
-                session,
-                [Turn.user("start"), Turn.assistant("partial"), Turn.user("continue")],
-                outcomes,
-            )
-            for _ in streams
-        ]
-
-        try:
-            assert all(stream.read_started.wait(2) for stream in streams)
-            assert session._cancel_stream is main_stream
-            session.cancel()
-        finally:
-            session.cancel()
-            for thread in threads:
-                thread.join(2)
-
-        assert all(not thread.is_alive() for thread in threads)
-        assert all(stream.closed.is_set() for stream in streams)
-        assert len(outcomes) == 2
-        assert all(isinstance(outcome, GenerationCancelled) for outcome in outcomes)
-        assert provider.create_streaming.call_count == 2
-        assert session._cancel_stream is main_stream
-        main_stream.close.assert_called()
-        assert session._parallel_model_cancel_scopes == {}
 
     @staticmethod
     def _run_batch(session, items, *, my_generation):
@@ -872,52 +835,44 @@ class TestTaskAgentStreamAbort:
             interrupter.join(3)
 
     @classmethod
-    def _run_parallel_task_agents(cls, session, outcomes, *, my_generation):
-        """Run two task agents as one parallel batch, on this (the main) thread."""
+    def _run_parallel_fetches(cls, session, outcomes, *, my_generation):
+        """Run two fetches as one parallel batch, on this (the main) thread."""
 
-        def _agent(execute_item: dict[str, Any]) -> tuple[str, str]:
+        def _fetch(execute_item: dict[str, Any]) -> tuple[str, str]:
             try:
-                session._run_agent(
-                    [Turn.user("start")],
-                    label="task",
-                    origin_cancel_event=execute_item["_origin_cancel_event"],
-                    origin_generation=execute_item["_origin_generation"],
-                    origin_witness=execute_item["_approval_cancel_witness"],
-                )
+                return session._exec_web_fetch(execute_item)
             except BaseException as exc:
                 outcomes.append(exc)
                 raise
-            return execute_item["call_id"], "done"
 
         items = {
             cid: {
-                "call_id": cid,
-                "func_name": "task_agent",
+                **cls._web_fetch_item(session, cid),
+                "func_name": "web_fetch",
                 "needs_approval": False,
-                "execute": _agent,
+                "execute": _fetch,
                 "_needs_origin_context": True,
             }
-            for cid in ("agent_a", "agent_b")
+            for cid in ("fetch_a", "fetch_b")
         }
-        cls._run_batch(session, items, my_generation=my_generation)
+        with cls._served_page():
+            cls._run_batch(session, items, my_generation=my_generation)
 
     def test_the_first_ctrl_c_stops_a_parallel_batch_as_stop_does(self, tmp_db):
         """Ctrl-C reaches only the main thread, which waits on the batch's pool,
         and leaving the pool waits for every call still running.  The first
         Ctrl-C therefore stops the batch as Stop does before that wait: both
-        task agents' streams close at once and the turn unwinds as an
-        interrupt, instead of waiting for the agents to finish."""
+        fetches' streams close at once and the turn unwinds as an interrupt,
+        instead of waiting for the models to finish."""
         session = _make_session()
-        streams = [_BlockingAgentStream(), _BlockingAgentStream()]
+        streams = [_BlockingModelStream(), _BlockingModelStream()]
         self._install_blocking_provider(session, streams)
         outcomes: list[object] = []
         with (
             self._ctrl_c_once(lambda: all(stream.read_started.wait(2) for stream in streams)),
             pytest.raises(KeyboardInterrupt),
         ):
-            self._run_parallel_task_agents(
-                session, outcomes, my_generation=session._claim_generation()
-            )
+            self._run_parallel_fetches(session, outcomes, my_generation=session._claim_generation())
         assert all(stream.closed.is_set() for stream in streams)
         assert len(outcomes) == 2
         assert all(isinstance(outcome, GenerationCancelled) for outcome in outcomes)
@@ -926,12 +881,12 @@ class TestTaskAgentStreamAbort:
 
     def test_a_second_ctrl_c_during_the_stop_does_not_cut_it_short(self, tmp_db):
         """A second Ctrl-C can land while the first one's stop is still running,
-        here as it aborts the first agent's stream.  The stop finishes all the
-        same: both agents' streams close and the output guard's judge stops.
+        here as it aborts the first call's stream.  The stop finishes all the
+        same: both calls' streams close and the output guard's judge stops.
         The second Ctrl-C arrives once the stop is done, and the Ctrl-C handler
         in force before is back afterwards."""
         session = _make_session()
-        streams = [_BlockingAgentStream(), _BlockingAgentStream()]
+        streams = [_BlockingModelStream(), _BlockingModelStream()]
         self._install_blocking_provider(session, streams)
         guard, guard_cancel = MagicMock(), threading.Event()
         session._output_guard_judge = guard
@@ -952,9 +907,7 @@ class TestTaskAgentStreamAbort:
             patch.object(_ParallelModelCancelScope, "abort", _abort_after_a_second_ctrl_c),
             pytest.raises(KeyboardInterrupt) as interrupted,
         ):
-            self._run_parallel_task_agents(
-                session, outcomes, my_generation=session._claim_generation()
-            )
+            self._run_parallel_fetches(session, outcomes, my_generation=session._claim_generation())
         assert second_ctrl_c.is_set()
         # The second Ctrl-C, raised after the stop while the first was handled.
         assert isinstance(interrupted.value.__context__, KeyboardInterrupt)
@@ -1154,7 +1107,7 @@ class TestTaskAgentStreamAbort:
         Stop) before the Ctrl-C: the interrupt cancels nothing, since the
         session's live work is now the successor's."""
         session = _make_session()
-        streams = [_BlockingAgentStream(), _BlockingAgentStream()]
+        streams = [_BlockingModelStream(), _BlockingModelStream()]
         self._install_blocking_provider(session, streams)
         outcomes: list[object] = []
         closed_by_the_interrupt: list[bool] = []
@@ -1167,14 +1120,14 @@ class TestTaskAgentStreamAbort:
             signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
             time.sleep(0.2)
             closed_by_the_interrupt.extend(stream.closed.is_set() for stream in streams)
-            for stream in streams:  # let the agents end
+            for stream in streams:  # let the calls end
                 stream.close()
 
         interrupter = threading.Thread(target=_successor_then_ctrl_c)
         interrupter.start()
         try:
             with pytest.raises(KeyboardInterrupt):
-                self._run_parallel_task_agents(
+                self._run_parallel_fetches(
                     session, outcomes, my_generation=session._claim_generation()
                 )
         finally:
@@ -1229,16 +1182,19 @@ class TestTaskAgentStreamAbort:
             "_approval_cancel_witness": witness,
         }
 
-    def test_a_stopped_batchs_late_task_agent_never_opens_a_stream(self, tmp_db):
-        """The batch's witness reaches the task agent's registration through the
-        real ``_exec_task``: an agent of a stopped batch that starts late opens no
-        model stream."""
+    def test_a_stopped_batchs_late_call_starts_no_sub_agent(self, tmp_db):
+        """The batch's witness reaches the registration through the real
+        ``_exec_sub_agent``: a call of a stopped batch that starts late starts
+        no sub-agent."""
         session = _make_session()
-        provider = self._install_blocking_provider(session, [_BlockingAgentStream()])
-        item = {"call_id": "late-agent", "prompt": "inspect", **self._stopped_batch(session)}
+        session._sub_agents = runner = MagicMock()
+        item = {
+            **session._prepare_task("late-agent", {"prompt": "inspect"}),
+            **self._stopped_batch(session),
+        }
         with contextlib.suppress(GenerationCancelled):
-            session._exec_task(item)
-        provider.create_streaming.assert_not_called()
+            session._exec_sub_agent(item)
+        runner.start.assert_not_called()
         assert session._parallel_model_cancel_scopes == {}
 
     def test_a_stopped_batchs_late_web_fetch_never_fetches(self, tmp_db):
@@ -1261,89 +1217,33 @@ class TestTaskAgentStreamAbort:
         fetch.assert_not_called()
         assert session._parallel_model_cancel_scopes == {}
 
-    def test_every_run_agent_call_names_the_batch_witness(self):
-        """``_run_agent``'s ``origin_witness`` defaults to None, for an agent no
-        batch launched.  A call from a batch that left it out would lose the
-        refusal of a stopped batch's late calls without any error, so every call
-        in the package names it, or forwards ``**kwargs`` from a caller that
-        does."""
-        import ast
-        from pathlib import Path
-
-        import turnstone
-
-        root = Path(turnstone.__file__).parent
-        calls = 0
-        unnamed: list[str] = []
-        for path in sorted(root.rglob("*.py")):
-            text = path.read_text(encoding="utf-8")
-            if "_run_agent" not in text:
-                continue
-            for node in ast.walk(ast.parse(text)):
-                if not isinstance(node, ast.Call):
-                    continue
-                func = node.func
-                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-                if name != "_run_agent":
-                    continue
-                calls += 1
-                keywords = {keyword.arg for keyword in node.keywords}
-                if "origin_witness" not in keywords and None not in keywords:
-                    unnamed.append(f"{path.relative_to(root)}:{node.lineno}")
-        assert calls > 0
-        assert unnamed == []
-
-    def test_close_unblocks_task_agent_waiting_for_approval(self, tmp_db):
-        """Direct close denies a registered task-agent gate without timeout."""
-        from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
-
-        ui = SessionUIBase(ws_id="ws-close-gate", user_id="u1")
+    def test_close_unblocks_a_call_waiting_for_approval(self, tmp_db):
+        """Direct close denies a registered gate without timeout."""
+        ui = ConsoleCoordinatorUI(ws_id="ws-close-gate", user_id="u1")
         session = _make_session(ui=ui)
-        client = replace_session_lane(session, provider=OpenAIChatCompletionsProvider()).client
-        client.chat.completions.create = scripted_chat_client(
-            {
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "name": "read_file",
-                        "arguments": '{"path": "/tmp/test"}',
-                    }
-                ],
-                "finish_reason": "tool_calls",
-            }
-        )
         outcomes: list[object] = []
         executor = MagicMock(return_value=("call_1", "must not run"))
-
-        def fake_prepare(tc_dict, **_kwargs):
-            return {
-                "call_id": tc_dict["id"],
+        items = {
+            "call_1": {
+                "call_id": "call_1",
                 "func_name": "read_file",
                 "needs_approval": True,
                 "execute": executor,
             }
+        }
 
-        def run_agent() -> None:
+        def run_batch() -> None:
             try:
-                outcomes.append(
-                    session._run_agent(
-                        [Turn.user("test")],
-                        tools=[{"type": "function", "function": {"name": "read_file"}}],
-                        auto_tools=set(),
-                        label="test",
-                    )
-                )
+                self._run_batch(session, items, my_generation=session._claim_generation())
             except BaseException as exc:
                 outcomes.append(exc)
 
-        agent = threading.Thread(target=run_agent)
+        batch = threading.Thread(target=run_batch)
         with (
-            patch.object(session, "_prepare_tool", side_effect=fake_prepare),
             patch.object(session, "_evaluate_intent", return_value=None),
-            patch("turnstone.core.storage._registry.get_storage", return_value=None),
             patch("turnstone.core.policy.evaluate_loaded_tool_policies", return_value={}),
         ):
-            agent.start()
+            batch.start()
             try:
                 stop = time.monotonic() + 2
                 while time.monotonic() < stop:
@@ -1354,14 +1254,14 @@ class TestTaskAgentStreamAbort:
                 with ui._ws_lock:
                     assert len(ui._approval_cycles) == 1
                 session.close()
-                agent.join(2)
+                batch.join(2)
             finally:
                 session.close()
-                if agent.is_alive():
+                if batch.is_alive():
                     ui.resolve_all_approvals(False, "test teardown")
-                    agent.join(2)
+                    batch.join(2)
 
-        assert not agent.is_alive()
+        assert not batch.is_alive()
         assert len(outcomes) == 1
         assert isinstance(outcomes[0], GenerationCancelled)
         executor.assert_not_called()
@@ -1528,130 +1428,7 @@ class TestTaskAgentStreamAbort:
         assert session.has_tool_structural_debt() is False
         assert [turn.role for turn in session.messages][-2:] == [Role.ASSISTANT, Role.TOOL]
 
-    def test_stop_at_task_agent_approval_folds_confirmed_no_effect(self, tmp_db):
-        """Stop at consent records a denied, never-executed child as NONE.
-
-        This drives the real task wrapper and approval cycle.  The provider has
-        issued ``write_file``, but execution authority has not crossed the human
-        gate: Stop must deny the cycle, never call the executor, and fold a
-        typed NONE child result into the parent task-agent cancellation ledger.
-        An issued-but-unanswered UNKNOWN would falsely imply the write may have
-        landed and require reconciliation.
-        """
-        ui = SessionUIBase(ws_id="ws-stop-gate", user_id="u1")
-        session = _make_session(ui=ui)
-        generation = session._claim_generation()
-        generation_event = session._cancel_event
-        parent_call_id = "parent-stop-at-approval"
-        session.messages.append(
-            Turn.assistant(
-                "delegating",
-                tool_calls=(
-                    ToolCall(
-                        id=parent_call_id,
-                        name="task_agent",
-                        arguments='{"prompt":"inspect"}',
-                    ),
-                ),
-            )
-        )
-        session._msg_tokens.append(1)
-        provider = arm_session(
-            session,
-            [
-                StreamChunk(
-                    tool_call_deltas=[
-                        ToolCallDelta(index=0, id="provider-child", name="write_file")
-                    ]
-                ),
-                StreamChunk(
-                    tool_call_deltas=[
-                        ToolCallDelta(
-                            index=0,
-                            arguments_delta='{"path":"ignored","content":"never written"}',
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                ),
-            ],
-        )
-        executor = MagicMock(return_value=("provider-child", "must not run"))
-        outcomes: list[object] = []
-
-        def prepare_tool(tc, **_kwargs):
-            return {
-                "call_id": tc["id"],
-                "func_name": "write_file",
-                "needs_approval": True,
-                "execute": executor,
-            }
-
-        item = {
-            "call_id": parent_call_id,
-            "prompt": "inspect",
-            "_origin_cancel_event": generation_event,
-            "_origin_generation": generation,
-        }
-        with (
-            patch.object(session, "_prepare_tool", side_effect=prepare_tool),
-            patch.object(session, "_evaluate_intent", return_value=None),
-            patch("turnstone.core.storage._registry.get_storage", return_value=None),
-            patch("turnstone.core.policy.evaluate_loaded_tool_policies", return_value={}),
-        ):
-            task = self._start_task(session, item, outcomes)
-            try:
-                stop = time.monotonic() + 2
-                while time.monotonic() < stop:
-                    with ui._ws_lock:
-                        if ui._approval_cycles:
-                            break
-                    time.sleep(0.005)
-                with ui._ws_lock:
-                    assert len(ui._approval_cycles) == 1
-
-                # Match the HTTP route ordering: abort operation resources,
-                # then deny every registered approval cycle.
-                session.cancel()
-                assert ui.resolve_all_approvals(False, "Cancelled by user") == 1
-                task.join(2)
-            finally:
-                session.cancel()
-                ui.resolve_all_approvals(False, "test teardown")
-                task.join(2)
-
-        assert not task.is_alive()
-        assert provider.create_streaming.call_count == 1
-        executor.assert_not_called()
-        assert len(outcomes) == 1
-        assert isinstance(outcomes[0], tuple)
-        assert outcomes[0][0] == parent_call_id
-        disposition = outcomes[0][1]
-        assert isinstance(disposition, str)
-        assert "Confirmed no effect before cancel: write_file." in disposition
-        assert "UNKNOWN" not in disposition
-        assert session._cancelled_tool_results[parent_call_id] == _CancelledToolResult(
-            detail=disposition,
-            effect_status=EffectStatus.NONE,
-            is_error=True,
-            preview=None,
-            live_emitted=True,
-        )
-
-        # Exercise the outer cancellation repair too: the staged recursive
-        # ledger becomes the durable parent tool result without inventing an
-        # UNKNOWN effect or emitting a duplicate live result.
-        session._synthesize_cancelled_results("Cancelled by user.")
-        folded = [
-            turn
-            for turn in session.messages
-            if turn.role is Role.TOOL and turn.tool_call_id == parent_call_id
-        ]
-        assert len(folded) == 1
-        assert folded[0].text == disposition
-        assert folded[0].effect_status is EffectStatus.NONE
-        assert parent_call_id not in session._cancelled_tool_results
-
-    def test_cancel_snapshot_cannot_sweep_successor_child_scope(self, tmp_db):
+    def test_cancel_snapshot_cannot_sweep_a_successors_scope(self, tmp_db):
         """A predecessor Stop snapshots before a successor can register."""
 
         class _BlockingScopeMap(dict):
@@ -1673,8 +1450,8 @@ class TestTaskAgentStreamAbort:
         session = _make_session()
         old_generation = session._claim_generation()
         old_event = session._cancel_event
-        old_stream = _BlockingAgentStream()
-        successor_stream = _BlockingAgentStream()
+        old_stream = _BlockingModelStream()
+        successor_stream = _BlockingModelStream()
         provider = self._install_blocking_provider(session, [old_stream, successor_stream])
         old_outcomes: list[object] = []
         successor_outcomes: list[object] = []
@@ -1696,22 +1473,9 @@ class TestTaskAgentStreamAbort:
                     raise RuntimeError("old scope abort was not released")
                 self.delegate.abort()
 
-        def run_old():
-            try:
-                old_outcomes.append(
-                    session._run_agent(
-                        [Turn.user("old")],
-                        label="task",
-                        origin_cancel_event=old_event,
-                        origin_generation=old_generation,
-                    )
-                )
-            except BaseException as exc:
-                old_outcomes.append(exc)
-
-        old_thread = threading.Thread(target=run_old)
-        old_thread.start()
-        assert old_stream.read_started.wait(2)
+        with self._served_page():
+            old_thread = self._start_web_fetch(session, self._web_fetch_item(session), old_outcomes)
+            assert old_stream.read_started.wait(2)
         with session._parallel_model_cancel_lock:
             old_scopes = list(session._parallel_model_cancel_scopes.values())
             assert len(old_scopes) == 1
@@ -1737,14 +1501,10 @@ class TestTaskAgentStreamAbort:
                 event = session._cancel_event
                 successor_generations.append(generation)
                 successor_events.append(event)
-                successor_outcomes.append(
-                    session._run_agent(
-                        [Turn.user("successor")],
-                        label="task",
-                        origin_cancel_event=event,
-                        origin_generation=generation,
+                with self._served_page():
+                    successor_outcomes.append(
+                        session._exec_web_fetch(self._web_fetch_item(session, "web-2"))
                     )
-                )
             except BaseException as exc:
                 successor_outcomes.append(exc)
 
@@ -1815,31 +1575,16 @@ class TestTaskAgentStreamAbort:
 
     def test_cancel_closes_parallel_foreground_web_fetch_streams(self, tmp_db):
         session = _make_session()
-        generation = session._claim_generation()
-        generation_event = session._cancel_event
-        streams = [_BlockingAgentStream(), _BlockingAgentStream()]
+        session._claim_generation()
+        streams = [_BlockingModelStream(), _BlockingModelStream()]
         provider = self._install_blocking_provider(session, streams)
         main_stream = MagicMock()
         session._cancel_stream = main_stream
-        response = MagicMock()
-        response.headers = {"content-type": "text/plain"}
-        response.text = "page body"
-        response.content = response.text.encode()
         outcomes = []
-        items = [
-            {
-                "call_id": f"web-{index}",
-                "url": f"https://example.com/{index}",
-                "question": "summarize",
-                "allow_private_origin": False,
-                "_origin_cancel_event": generation_event,
-                "_origin_generation": generation,
-            }
-            for index in range(2)
-        ]
+        items = [self._web_fetch_item(session, f"web-{index}") for index in range(2)]
 
         with (
-            patch("turnstone.core.session.fetch_with_ssrf_guard", return_value=response),
+            self._served_page(),
             patch.object(session, "_report_tool_result") as report,
         ):
             threads = [self._start_web_fetch(session, item, outcomes) for item in items]
@@ -1902,10 +1647,10 @@ class TestTaskAgentStreamAbort:
         report.assert_not_called()
         assert session._parallel_model_cancel_scopes == {}
 
-    def test_cancel_before_agent_handle_arrives_closes_late_handle(self, tmp_db):
+    def test_cancel_before_the_models_handle_arrives_closes_the_late_handle(self, tmp_db):
         session = _make_session()
         provider = provider_shell()
-        stream = _BlockingAgentStream()
+        stream = _BlockingModelStream()
         create_entered = threading.Event()
         release_create = threading.Event()
 
@@ -1921,16 +1666,16 @@ class TestTaskAgentStreamAbort:
         provider.create_streaming = MagicMock(side_effect=create_streaming)
         replace_session_lane(session, provider=provider)
         outcomes = []
-        thread = self._start_agent(session, [Turn.user("go")], outcomes)
-
-        try:
-            assert create_entered.wait(2)
-            session.cancel()
-            release_create.set()
-        finally:
-            release_create.set()
-            session.cancel()
-            thread.join(2)
+        with self._served_page():
+            thread = self._start_web_fetch(session, self._web_fetch_item(session), outcomes)
+            try:
+                assert create_entered.wait(2)
+                session.cancel()
+                release_create.set()
+            finally:
+                release_create.set()
+                session.cancel()
+                thread.join(2)
 
         assert not thread.is_alive()
         assert stream.closed.is_set()
@@ -1939,412 +1684,27 @@ class TestTaskAgentStreamAbort:
         assert provider.create_streaming.call_count == 1
         assert session._parallel_model_cancel_scopes == {}
 
-    def test_force_cancelled_error_is_not_retried_or_salvaged(self, tmp_db):
+    def test_a_cancel_during_the_fetch_skips_the_extraction(self, tmp_db):
         session = _make_session()
 
-        def force_cancel_then_fail():
+        def successor_claims(*_args, **_kwargs):
             session.cancel()
             session._claim_generation()
-            yield from ()
-            raise IncompleteStreamError("old task-agent stream died")
+            return DEFAULT
 
-        provider = arm_session(session, force_cancel_then_fail())
-        turns = [Turn.user("start"), Turn.assistant("salvage me"), Turn.user("continue")]
-
-        with pytest.raises(GenerationCancelled):
-            session._run_agent(turns, label="task")
-
-        assert provider.create_streaming.call_count == 1
-        assert [turn.text for turn in turns if turn.role == Role.ASSISTANT] == ["salvage me"]
-        assert session._parallel_model_cancel_scopes == {}
-
-    def test_force_cancelled_completed_result_is_rejected(self, tmp_db):
-        session = _make_session()
-
-        def force_cancel_then_finish():
-            session.cancel()
-            session._claim_generation()
-            yield StreamChunk(content_delta="stale success", finish_reason="stop")
-
-        provider = arm_session(session, force_cancel_then_finish())
-        turns = [Turn.user("go")]
-
-        with pytest.raises(GenerationCancelled):
-            session._run_agent(turns, label="task")
-
-        assert provider.create_streaming.call_count == 1
-        assert turns == [Turn.user("go")]
-        assert session._parallel_model_cancel_scopes == {}
-
-    def test_force_successor_old_task_wrapper_cannot_publish_or_merge_state(self, tmp_db):
-        """A stale outer ``_exec_task`` frame has no publication authority.
-
-        Provider call ids may repeat in the successor generation.  Hold that
-        successor live under the same parent id while the cancelled predecessor
-        unwinds, then pin every non-resource side effect from the old wrapper:
-        no result event, typed-status overwrite, trajectory stash, or read-set
-        merge may land in the successor's namespace.
-        """
-        ui = SessionUIBase(ws_id="ws-race", user_id="user-race")
-        session = _make_session(ui=ui)
-        listener = ui._register_listener()
-        call_id = "call_0"
-        old_generation = session._claim_generation()
-        old_event = session._cancel_event
-        old_running = threading.Event()
-        successor_running = threading.Event()
-        release_old = threading.Event()
-        release_successor = threading.Event()
-        old_outcomes: list[object] = []
-        successor_outcomes: list[object] = []
-        threads: list[threading.Thread] = []
-
-        def fake_run(agent_turns, **kwargs):
-            generation = kwargs["origin_generation"]
-            if generation == old_generation:
-                session._current_read_files.add("old-generation.txt")
-                issued = Turn.assistant(
-                    "",
-                    tool_calls=(ToolCall(id="old-action", name="bash", arguments="{}"),),
-                )
-                agent_turns.append(issued)
-                kwargs["execution_journal"].record_assistant(issued)
-                kwargs["execution_journal"].mark_started("old-action")
-                old_running.set()
-                if not release_old.wait(2):
-                    raise RuntimeError("old task wrapper was not released")
-                raise GenerationCancelled()
-
-            session._current_read_files.add("successor-generation.txt")
-            successor_running.set()
-            if not release_successor.wait(2):
-                raise RuntimeError("successor task wrapper was not released")
-            return "fresh result"
-
-        old_item = {
-            "call_id": call_id,
-            "prompt": "old",
-            "_origin_cancel_event": old_event,
-            "_origin_generation": old_generation,
-        }
-        with patch.object(session, "_run_agent", side_effect=fake_run):
-            try:
-                threads.append(self._start_task(session, old_item, old_outcomes))
-                assert old_running.wait(2)
-
-                session.cancel()
-                successor_generation = session._claim_generation()
-                successor_item = {
-                    "call_id": call_id,
-                    "prompt": "successor",
-                    "_origin_cancel_event": session._cancel_event,
-                    "_origin_generation": successor_generation,
-                }
-                threads.append(self._start_task(session, successor_item, successor_outcomes))
-                assert successor_running.wait(2)
-
-                # Stand in for state already owned by the live successor.  The
-                # predecessor's cancel disposition must not overwrite it.
-                session._tool_status[call_id] = EffectStatus.PARTIAL
-                release_old.set()
-                threads[0].join(2)
-                assert not threads[0].is_alive()
-
-                assert session._tool_status[call_id] is EffectStatus.PARTIAL
-                assert "old-generation.txt" not in session._read_files
-                assert "successor-generation.txt" not in session._read_files
-                assert call_id not in ui._agent_trajectories
-                assert listener.empty()
-            finally:
-                release_old.set()
-                release_successor.set()
-                for thread in threads:
-                    thread.join(2)
-
-        assert all(not thread.is_alive() for thread in threads)
-        assert len(old_outcomes) == 1
-        assert isinstance(old_outcomes[0], tuple)
-        assert old_outcomes[0][0] == call_id
-        assert "UNKNOWN" in old_outcomes[0][1]
-        assert successor_outcomes == [(call_id, "fresh result")]
-        assert "old-generation.txt" not in session._read_files
-        assert "successor-generation.txt" in session._read_files
-
-    def test_force_successor_task_cleanup_is_exact_per_invocation(self, tmp_db):
-        """A predecessor reaps only resources carrying its unique run owner.
-
-        The old and new invocations deliberately reuse the provider's parent
-        call id.  While the successor remains live, the old unwind must remove
-        its own child registration and shell scope without touching either of
-        the successor's corresponding resources.
-        """
-        ui = SessionUIBase(ws_id="ws-cleanup", user_id="user-cleanup")
-        session = _make_session(ui=ui)
-        call_id = "call_0"
-        old_child = f"{call_id}::old-child"
-        successor_child = f"{call_id}::successor-child"
-        old_generation = session._claim_generation()
-        old_event = session._cancel_event
-        old_running = threading.Event()
-        successor_running = threading.Event()
-        release_old = threading.Event()
-        release_successor = threading.Event()
-        old_outcomes: list[object] = []
-        successor_outcomes: list[object] = []
-        owners: dict[str, object] = {}
-        owners_lock = threading.Lock()
-        reaped: list[object] = []
-        reap_lock = threading.Lock()
-        threads: list[threading.Thread] = []
-
-        def fake_run(agent_turns, **kwargs):
-            generation = kwargs["origin_generation"]
-            parent_call_id = kwargs["parent_call_id"]
-            if generation == old_generation:
-                key, child_id = "old", old_child
-                ready, release = old_running, release_old
-            else:
-                key, child_id = "successor", successor_child
-                ready, release = successor_running, release_successor
-
-            with owners_lock:
-                owners[key] = _active_shell_owner.get()
-            issued = Turn.assistant(
-                "",
-                tool_calls=(ToolCall(id=child_id, name="bash", arguments="{}"),),
-            )
-            agent_turns.append(issued)
-            kwargs["execution_journal"].record_assistant(issued)
-            kwargs["execution_journal"].mark_started(child_id)
-            kwargs["execution_journal"].register_child(child_id)
-            session._note_agent_child(child_id, parent_call_id)
-            ready.set()
-            if not release.wait(2):
-                raise RuntimeError(f"{key} task wrapper was not released")
-            if key == "old":
-                raise GenerationCancelled()
-            agent_turns.append(Turn.tool(child_id, "done"))
-            kwargs["execution_journal"].record_result(
-                child_id,
-                "done",
-                is_error=False,
-                effect_status=None,
-            )
-            return "fresh result"
-
-        def record_reap(*, owner):
-            with reap_lock:
-                reaped.append(owner)
-
-        old_item = {
-            "call_id": call_id,
-            "prompt": "old",
-            "_origin_cancel_event": old_event,
-            "_origin_generation": old_generation,
-        }
         with (
-            patch.object(session, "_run_agent", side_effect=fake_run),
-            patch.object(session._background_shells, "reap", side_effect=record_reap),
-        ):
-            try:
-                threads.append(self._start_task(session, old_item, old_outcomes))
-                assert old_running.wait(2)
-
-                session.cancel()
-                successor_generation = session._claim_generation()
-                successor_item = {
-                    "call_id": call_id,
-                    "prompt": "successor",
-                    "_origin_cancel_event": session._cancel_event,
-                    "_origin_generation": successor_generation,
-                }
-                threads.append(self._start_task(session, successor_item, successor_outcomes))
-                assert successor_running.wait(2)
-                with ui._agent_children_lock:
-                    assert set(ui._agent_children) == {old_child, successor_child}
-
-                release_old.set()
-                threads[0].join(2)
-                assert not threads[0].is_alive()
-
-                with owners_lock:
-                    assert owners["old"] is not None
-                    assert owners["successor"] is not None
-                    assert owners["old"] != owners["successor"]
-                with reap_lock:
-                    assert reaped == [owners["old"]]
-                with ui._agent_children_lock:
-                    assert old_child not in ui._agent_children
-                    assert ui._agent_children.get(successor_child) == call_id
-            finally:
-                release_old.set()
-                release_successor.set()
-                for thread in threads:
-                    thread.join(2)
-
-        assert all(not thread.is_alive() for thread in threads)
-        assert len(old_outcomes) == 1
-        assert isinstance(old_outcomes[0], tuple)
-        assert old_outcomes[0][0] == call_id
-        assert "UNKNOWN" in old_outcomes[0][1]
-        assert successor_outcomes == [(call_id, "fresh result")]
-        with reap_lock:
-            assert reaped == [owners["old"], owners["successor"]]
-        with ui._agent_children_lock:
-            assert ui._agent_children == {}
-
-    def test_cancel_after_last_tool_never_dispatches_forced_synthesis(self, tmp_db):
-        session = _make_session()
-        session.agent_max_turns = 1
-
-        def tool_call_stream():
-            yield StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, id="child-1", name="read_file")]
-            )
-            yield StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, arguments_delta='{"path":"x"}')],
-                finish_reason="tool_calls",
-            )
-
-        provider = arm_session(session, tool_call_stream())
-
-        def execute(_prepared):
-            session.cancel()
-            return "child-1", "known tool result"
-
-        prepared = {
-            "call_id": "child-1",
-            "func_name": "read_file",
-            "needs_approval": False,
-            "execute": execute,
-        }
-        with (
-            patch.object(session, "_prepare_tool", return_value=prepared),
+            self._served_page() as fetch,
+            patch.object(session, "_utility_completion") as utility,
             pytest.raises(GenerationCancelled),
         ):
-            session._run_agent(
-                [Turn.user("go")],
-                label="task",
-                tools=[{"type": "function", "function": {"name": "read_file"}}],
-                auto_tools={"read_file"},
-            )
+            fetch.side_effect = successor_claims
+            session._exec_web_fetch(self._web_fetch_item(session))
 
-        assert provider.create_streaming.call_count == 1
-
-    @pytest.mark.parametrize("url", ["http://10.0.0.5/x", "http://lan.example/x"])
-    def test_private_agent_web_fetch_requires_approval(self, tmp_db, url):
-        session = _make_session()
-        session.agent_max_turns = 1
-        session._private_url_hosts.add("lan.example")
-        stream = [
-            StreamChunk(tool_call_deltas=[ToolCallDelta(index=0, id="web-1", name="web_fetch")]),
-            StreamChunk(
-                tool_call_deltas=[
-                    ToolCallDelta(
-                        index=0,
-                        arguments_delta=json.dumps({"url": url, "question": "what?"}),
-                    )
-                ],
-                finish_reason="tool_calls",
-            ),
-        ]
-        arm_session(session, stream, [StreamChunk(content_delta="denied", finish_reason="stop")])
-        with (
-            patch.object(session, "_allow_private_network", return_value=True),
-            patch.object(session, "_evaluate_intent", return_value=None),
-            patch.object(session.ui, "approve_tools", return_value=(False, None)) as approve,
-            patch.object(session, "_exec_web_fetch", return_value=("web-1", "fetched")) as execute,
-        ):
-            session._run_agent(
-                [Turn.user("fetch the page")],
-                label="task",
-                tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
-            )
-
-        approve.assert_called_once()
-        item = approve.call_args.args[0][0]
-        assert "(private network)" in item["header"]
-        assert item["allow_private_origin"] is True
-        execute.assert_not_called()
-
-    def test_cancel_during_agent_web_fetch_skips_extraction_after_successor_claim(self, tmp_db):
-        session = _make_session()
-        session.agent_max_turns = 1
-
-        def web_fetch_call():
-            yield StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, id="web-1", name="web_fetch")]
-            )
-            yield StreamChunk(
-                tool_call_deltas=[
-                    ToolCallDelta(
-                        index=0,
-                        arguments_delta='{"url":"https://example.com","question":"what?"}',
-                    )
-                ],
-                finish_reason="tool_calls",
-            )
-
-        provider = arm_session(session, web_fetch_call())
-        response = MagicMock()
-        response.headers = {"content-type": "text/plain"}
-        response.text = "page body"
-        response.content = response.text.encode()
-
-        def fetch(*_args, **_kwargs):
-            session.cancel()
-            session._claim_generation()
-            return response
-
-        utility = MagicMock()
-        with (
-            patch.object(
-                session,
-                "_prepare_tool",
-                return_value={
-                    "call_id": "web-1",
-                    "func_name": "web_fetch",
-                    "needs_approval": False,
-                    "execute": session._exec_web_fetch,
-                    "url": "https://example.com",
-                    "question": "what?",
-                    "allow_private_origin": False,
-                },
-            ),
-            patch("turnstone.core.session.fetch_with_ssrf_guard", side_effect=fetch),
-            patch.object(session, "_utility_completion", utility),
-            pytest.raises(GenerationCancelled),
-        ):
-            session._run_agent(
-                [Turn.user("go")],
-                label="task",
-                tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
-            )
-
-        response.raise_for_status.assert_called_once()
+        fetch.return_value.raise_for_status.assert_called_once()
         utility.assert_not_called()
-        assert provider.create_streaming.call_count == 1
 
-    def test_agent_web_fetch_abort_is_control_flow_not_extraction_error(self, tmp_db):
+    def test_an_aborted_extraction_is_control_flow_not_an_extraction_error(self, tmp_db):
         session = _make_session()
-        session.agent_max_turns = 1
-
-        def web_fetch_call():
-            yield StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, id="web-1", name="web_fetch")]
-            )
-            yield StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, arguments_delta='{"url":"https://x"}')],
-                finish_reason="tool_calls",
-            )
-
-        provider = arm_session(session, web_fetch_call())
-        response = MagicMock()
-        response.headers = {"content-type": "text/plain"}
-        response.text = "page body"
-        response.content = response.text.encode()
         seen_refs = []
 
         def cancelled_utility(*_args, **kwargs):
@@ -2353,79 +1713,54 @@ class TestTaskAgentStreamAbort:
             raise ConnectionError("stream closed")
 
         with (
-            patch.object(
-                session,
-                "_prepare_tool",
-                return_value={
-                    "call_id": "web-1",
-                    "func_name": "web_fetch",
-                    "needs_approval": False,
-                    "execute": session._exec_web_fetch,
-                    "url": "https://x",
-                    "question": "summarize",
-                    "allow_private_origin": False,
-                },
-            ),
-            patch("turnstone.core.session.fetch_with_ssrf_guard", return_value=response),
+            self._served_page(),
             patch.object(session, "_utility_completion", side_effect=cancelled_utility),
+            patch.object(session, "_report_tool_result") as report,
             pytest.raises(GenerationCancelled),
         ):
-            session._run_agent(
-                [Turn.user("go")],
-                label="task",
-                tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
-            )
+            session._exec_web_fetch(self._web_fetch_item(session))
 
         assert len(seen_refs) == 1
         assert seen_refs[0] is not None
         assert seen_refs[0].aborted
-        assert provider.create_streaming.call_count == 1
+        report.assert_not_called()
 
-    def test_stale_or_closed_agent_is_refused_before_auth_and_dispatch(self, tmp_db):
+    def test_a_stale_or_closed_sessions_call_is_refused_before_auth_and_dispatch(self, tmp_db):
         session = _make_session()
         provider = arm_session(
             session,
             [StreamChunk(content_delta="must not run", finish_reason="stop")],
         )
-        old_generation = session._claim_generation()
-        old_event = session._cancel_event
+        session._claim_generation()
+        old_item = self._web_fetch_item(session, "old")
         session.cancel()
         session._claim_generation()
         auth = MagicMock(return_value=None)
 
         with (
+            self._served_page() as fetch,
             patch.object(session, "_model_backend_auth_token_for_principal", auth),
-            pytest.raises(GenerationCancelled),
         ):
-            session._run_agent(
-                [Turn.user("old")],
-                origin_cancel_event=old_event,
-                origin_generation=old_generation,
-            )
+            with pytest.raises(GenerationCancelled):
+                session._exec_web_fetch(old_item)
+            session.close()
+            with pytest.raises(GenerationCancelled):
+                session._exec_web_fetch(self._web_fetch_item(session, "after-close"))
 
-        auth.assert_not_called()
-        provider.create_streaming.assert_not_called()
-
-        session.close()
-        with (
-            patch.object(session, "_model_backend_auth_token_for_principal", auth),
-            pytest.raises(GenerationCancelled),
-        ):
-            session._run_agent([Turn.user("after close")])
-
+        fetch.assert_not_called()
         auth.assert_not_called()
         provider.create_streaming.assert_not_called()
         assert session._parallel_model_cancel_scopes == {}
 
-    def test_completed_agent_unregisters_before_later_stop(self, tmp_db):
+    def test_a_completed_call_unregisters_before_a_later_stop(self, tmp_db):
         session = _make_session()
         provider = arm_session(
             session,
             [StreamChunk(content_delta="done", finish_reason="stop")],
         )
 
-        assert session._run_agent([Turn.user("go")], label="task") == "done"
+        with self._served_page():
+            assert session._exec_web_fetch(self._web_fetch_item(session)) == ("web-1", "done")
         assert session._parallel_model_cancel_scopes == {}
         completed_handle = provider.handles[0]
         assert not completed_handle.closed
@@ -2434,151 +1769,19 @@ class TestTaskAgentStreamAbort:
 
         assert not completed_handle.closed
 
-    def test_close_refuses_task_publication_but_preserves_resource_teardown(self, tmp_db):
-        """Close is terminal for publications, not for invocation cleanup."""
-        ui = SessionUIBase(ws_id="ws-close-task", user_id="user-close-task")
-        session = _make_session(ui=ui)
-        listener = ui._register_listener()
-        generation = session._claim_generation()
-        generation_event = session._cancel_event
-        parent_call_id = "parent-task"
-        execute_entered = threading.Event()
-        release_execute = threading.Event()
-        outcomes: list[object] = []
-        child_ids: list[str] = []
-        shell_owners: list[str | None] = []
-        read_path = "/close-owned-agent-read"
-
-        provider = arm_session(
-            session,
-            [
-                StreamChunk(
-                    tool_call_deltas=[ToolCallDelta(index=0, id="provider-child", name="read_file")]
-                ),
-                StreamChunk(
-                    tool_call_deltas=[ToolCallDelta(index=0, arguments_delta='{"path":"ignored"}')],
-                    finish_reason="tool_calls",
-                ),
-            ],
-        )
-
-        def blocked_execute(item):
-            child_ids.append(item["call_id"])
-            shell_owners.append(_active_shell_owner.get())
-            session._current_read_files.add(read_path)
-            execute_entered.set()
-            if not release_execute.wait(2):
-                raise RuntimeError("task tool was not released")
-            return item["call_id"], "late child result"
-
-        def prepare_tool(tc, **_kwargs):
-            return {
-                "call_id": tc["id"],
-                "func_name": "read_file",
-                "needs_approval": False,
-                "execute": blocked_execute,
-            }
-
-        item = {
-            "call_id": parent_call_id,
-            "prompt": "perform one read",
-            "_origin_cancel_event": generation_event,
-            "_origin_generation": generation,
-        }
-        auth_impl = session._model_backend_auth_token_for_principal
-        reap_impl = session._background_shells.reap
-        with (
-            patch.object(session, "_prepare_tool", side_effect=prepare_tool),
-            patch.object(
-                session,
-                "_model_backend_auth_token_for_principal",
-                wraps=auth_impl,
-            ) as auth,
-            patch.object(
-                session, "_report_tool_result", wraps=session._report_tool_result
-            ) as report,
-            patch.object(session._background_shells, "reap", wraps=reap_impl) as reap,
-        ):
-            thread = self._start_task(session, item, outcomes)
-            try:
-                assert execute_entered.wait(2)
-                assert len(child_ids) == 1
-                issued_child_id = child_ids[0]
-                assert issued_child_id.startswith(f"{parent_call_id}::")
-                survivor_child_id = f"{parent_call_id}::survivor"
-                ui.note_agent_child(survivor_child_id, parent_call_id)
-                with ui._agent_children_lock:
-                    assert ui._agent_children == {
-                        issued_child_id: parent_call_id,
-                        survivor_child_id: parent_call_id,
-                    }
-                assert session._parallel_model_cancel_scopes
-                assert provider.create_streaming.call_count == 1
-                assert auth.call_count == 1
-
-                # Discard the pre-close child-pending event.  Any event left
-                # after unwind would be a forbidden post-close publication.
-                while not listener.empty():
-                    listener.get_nowait()
-
-                session.close()
-                assert provider.handles[0].closed
-                assert session._publication_shutdown
-                assert session._cancel_event is generation_event
-                assert generation_event.is_set()
-
-                provider_calls_at_close = provider.create_streaming.call_count
-                auth_calls_at_close = auth.call_count
-                with pytest.raises(RuntimeError, match="closed session"):
-                    session._claim_generation()
-                with pytest.raises(GenerationCancelled):
-                    session._run_agent([Turn.user("must not dispatch")], label="task")
-                assert provider.create_streaming.call_count == provider_calls_at_close
-                assert auth.call_count == auth_calls_at_close
-            finally:
-                release_execute.set()
-                session.close()
-                thread.join(2)
-
-        assert not thread.is_alive()
-        assert len(outcomes) == 1
-        assert isinstance(outcomes[0], tuple)
-        assert outcomes[0][0] == parent_call_id
-        # The child executor returned a result after close released it.  The
-        # recursive ledger therefore records an observed completion, even
-        # though the terminal publication fence correctly discards it.  UNKNOWN
-        # is reserved for an issued child whose result was never observed.
-        disposition = outcomes[0][1]
-        assert isinstance(disposition, str)
-        assert "Completed before cancel: read_file." in disposition
-        assert "UNKNOWN" not in disposition
-        report.assert_not_called()
-        assert parent_call_id not in session._cancelled_tool_results
-        assert read_path not in session._read_files
-        assert parent_call_id not in ui._agent_trajectories
-        assert listener.empty()
-        assert shell_owners[0] is not None
-        reap.assert_called_once_with(owner=shell_owners[0])
-        with ui._agent_children_lock:
-            assert ui._agent_children == {survivor_child_id: parent_call_id}
-        assert session._parallel_model_cancel_shutdown
-        assert session._parallel_model_cancel_scopes == {}
-        assert session._cancel_event is generation_event
-        assert generation_event.is_set()
-
-    def test_close_aborts_live_agent_and_latches_future_registration(self, tmp_db):
+    def test_close_aborts_a_live_call_and_latches_future_registration(self, tmp_db):
         session = _make_session()
-        stream = _BlockingAgentStream()
+        stream = _BlockingModelStream()
         provider = self._install_blocking_provider(session, [stream])
         outcomes = []
-        thread = self._start_agent(session, [Turn.user("go")], outcomes)
-
-        try:
-            assert stream.read_started.wait(2)
-            session.close()
-        finally:
-            session.close()
-            thread.join(2)
+        with self._served_page():
+            thread = self._start_web_fetch(session, self._web_fetch_item(session), outcomes)
+            try:
+                assert stream.read_started.wait(2)
+                session.close()
+            finally:
+                session.close()
+                thread.join(2)
 
         assert not thread.is_alive()
         assert stream.closed.is_set()
@@ -2587,108 +1790,6 @@ class TestTaskAgentStreamAbort:
         assert provider.create_streaming.call_count == 1
         assert session._parallel_model_cancel_shutdown
         assert session._parallel_model_cancel_scopes == {}
-
-    def test_cancelled_task_preserves_answered_unknown_child_effect(self, tmp_db):
-        """A returned UNKNOWN child result remains unresolved in the parent ledger."""
-        session = _make_session()
-        session._task_tools = [
-            {"type": "function", "function": {"name": "read_file", "parameters": {}}}
-        ]
-        generation = session._claim_generation()
-        generation_event = session._cancel_event
-        parent_call_id = "task-with-unknown-child"
-        issued_child_ids: list[str] = []
-        stashed_steps: list[dict[str, object]] = []
-        outcomes: list[object] = []
-        second_request = _BlockingAgentStream()
-
-        first_request = [
-            StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, id="provider-child", name="read_file")]
-            ),
-            StreamChunk(
-                tool_call_deltas=[ToolCallDelta(index=0, arguments_delta='{"path":"ignored"}')],
-                finish_reason="tool_calls",
-            ),
-        ]
-        provider = provider_shell()
-        first_handle = MagicMock()
-        requests = [iter(first_request), second_request]
-
-        def create_streaming(**kwargs):
-            stream = requests.pop(0)
-            cancel_ref = kwargs["cancel_ref"]
-            cancel_ref.append(first_handle if stream is not second_request else second_request)
-            return stream
-
-        provider.create_streaming = MagicMock(side_effect=create_streaming)
-        replace_session_lane(session, provider=provider)
-
-        def execute_child(item):
-            child_id = item["call_id"]
-            issued_child_ids.append(child_id)
-            session._report_tool_result(
-                child_id,
-                "read_file",
-                "Timed out. Outcome UNKNOWN; reconcile before retrying.",
-                is_error=True,
-                status=EffectStatus.UNKNOWN,
-            )
-            return child_id, "Timed out. Outcome UNKNOWN; reconcile before retrying."
-
-        def prepare_child(tc, **_kwargs):
-            return {
-                "call_id": tc["id"],
-                "func_name": "read_file",
-                "needs_approval": False,
-                "execute": execute_child,
-            }
-
-        item = {
-            "call_id": parent_call_id,
-            "prompt": "inspect the file",
-            "_origin_cancel_event": generation_event,
-            "_origin_generation": generation,
-        }
-        with (
-            patch.object(session, "_prepare_tool", side_effect=prepare_child),
-            patch.object(
-                session,
-                "_stash_agent_steps",
-                side_effect=lambda _call_id, steps: stashed_steps.extend(steps),
-            ),
-        ):
-            thread = self._start_task(session, item, outcomes)
-            try:
-                assert second_request.read_started.wait(2)
-                session.cancel()
-            finally:
-                session.cancel()
-                thread.join(2)
-
-        assert not thread.is_alive()
-        assert provider.create_streaming.call_count == 2
-        assert second_request.closed.is_set()
-        assert len(outcomes) == 1
-        assert isinstance(outcomes[0], tuple)
-        assert outcomes[0][0] == parent_call_id
-        disposition = outcomes[0][1]
-        assert isinstance(disposition, str)
-        assert "Results received with UNKNOWN effects before cancel: read_file." in disposition
-        assert "Completed before cancel: read_file." not in disposition
-
-        assert len(stashed_steps) == 1
-        assert stashed_steps[0]["id"] == issued_child_ids[0]
-        assert stashed_steps[0]["is_error"] is True
-        assert "Outcome UNKNOWN" in str(stashed_steps[0]["output"])
-        assert issued_child_ids[0] not in session._tool_status
-        assert session._cancelled_tool_results[parent_call_id] == _CancelledToolResult(
-            detail=disposition,
-            effect_status=EffectStatus.UNKNOWN,
-            is_error=True,
-            preview=None,
-            live_emitted=True,
-        )
 
 
 class TestToolResultGenerationPublication:
@@ -2950,7 +2051,7 @@ class TestCancelRef:
     ) -> None:
         """Close aborts the foreground SDK read and latches future arrivals."""
         session = _make_registered_session()
-        blocking_stream = _BlockingAgentStream()
+        blocking_stream = _BlockingModelStream()
         provider = provider_shell()
 
         def create_streaming(**kwargs):
@@ -3362,7 +2463,7 @@ class TestSendGenerationInitializationPublication:
         prior_messages = tuple(session.messages)
         prior_cache = {("successor", (False, False, False)): {"content": "live"}}
         prior_partial = {"role": "assistant", "content": "successor partial"}
-        session._notify_count = 7
+        prior_budget = session._notify_budget
         session._generation_abandoned = True
         session._compaction_advised = True
         session._cancelled_partial_msg = prior_partial
@@ -3394,7 +2495,7 @@ class TestSendGenerationInitializationPublication:
             )
 
         assert tuple(session.messages) == prior_messages
-        assert session._notify_count == 7
+        assert session._notify_budget is prior_budget
         assert session._generation_abandoned is True
         assert session._compaction_advised is True
         assert session._cancelled_partial_msg is prior_partial
@@ -5062,8 +4163,8 @@ class TestSynthesizeCancelledResults:
 
         Provider call IDs may be reused by a successor generation.  Synthesis
         must consume every ephemeral entry for that ID while retaining the
-        task wrapper's exact disposition/status in the durable tool turn.  The
-        wrapper already published the live result, so synthesis must not emit
+        call's exact disposition/status in the durable tool turn.  The
+        call already published the live result, so synthesis must not emit
         a duplicate.
         """
         ui = self._ui_with_tool_result_tracking()
@@ -5079,7 +4180,7 @@ class TestSynthesizeCancelledResults:
         )
         session._msg_tokens.append(1)
 
-        # _exec_task publishes this result before staging it for the durable
+        # _exec_sub_agent publishes this result before staging it for the durable
         # cancellation fold.  Seed stale per-call state to prove a reused
         # provider ID cannot leak either value into a successor.
         ui.on_tool_result(call_id, "task_agent", disposition)
@@ -5225,239 +4326,6 @@ class TestTimeoutDisposition:
         assert "timed out" in result.lower()
         assert "UNKNOWN" not in result
         assert session._tool_status.get("c1") is None
-
-
-class TestCancelledAgentDisposition:
-    """A cancelled task_agent folds back an honest ledger, not a bare string.
-
-    Regression guard for the HYPOTHESIS.md cancellation appendix: ρ may
-    fabricate the acknowledgment but must not fabricate the outcome —
-    ``unknown``, never ``none``.
-    """
-
-    @staticmethod
-    def _assistant(call_id, name):
-        return Turn.assistant("", tool_calls=(ToolCall(id=call_id, name=name, arguments=""),))
-
-    @staticmethod
-    def _result(call_id, text="ok"):
-        return Turn.tool(call_id, text)
-
-    @staticmethod
-    def _journal(turns, *started_ids):
-        journal = _TaskExecutionJournal(turns)
-        for call_id in started_ids:
-            journal.mark_started(call_id)
-        journal.materialize_unstarted(turns)
-        return journal
-
-    def test_status_none_when_no_actions(self):
-        """Typed twin of the disposition: a task cancelled before any action is
-        NONE, not UNKNOWN — the complement of the in-flight case."""
-        assert self._journal([]).cancelled_status() is EffectStatus.NONE
-
-    def test_status_unknown_when_in_flight(self):
-        msgs = [self._assistant("t1", "bash")]  # issued, no result → in flight
-        assert self._journal(msgs, "t1").cancelled_status() is EffectStatus.UNKNOWN
-
-    def test_status_partial_when_all_answered(self):
-        """Every issued call returned but the agent was stopped before finishing
-        — effects are known (not UNKNOWN) yet the task is incomplete: PARTIAL."""
-        msgs = [self._assistant("t1", "bash"), self._result("t1")]
-        assert self._journal(msgs).cancelled_status() is EffectStatus.PARTIAL
-
-    def test_no_actions_reports_no_side_effects(self, tmp_db):
-        out = self._journal([]).cancelled_disposition("task")
-        assert "no side effects" in out
-        assert "UNKNOWN" not in out
-
-    def test_marks_in_flight_action_unknown(self, tmp_db):
-        # bash completed; web_fetch was in flight (issued, no result yet) —
-        # the first unanswered call is the in-flight boundary.
-        msgs = [
-            self._assistant("t1", "bash"),
-            self._result("t1"),
-            self._assistant("t2", "web_fetch"),
-        ]
-        out = self._journal(msgs, "t2").cancelled_disposition("task")
-        assert out != "(task interrupted by user)"
-        assert "Completed before cancel: bash." in out
-        assert "In flight at cancel: web_fetch" in out
-        assert "UNKNOWN" in out
-
-    def test_unanswered_tool_is_in_flight_unknown(self, tmp_db):
-        # An output-flowing bash SIGKILL'd mid-stream raises (no result row) —
-        # it is the in-flight boundary and must read UNKNOWN, never completed.
-        msgs = [self._assistant("t1", "bash")]  # issued, no result
-        out = self._journal(msgs, "t1").cancelled_disposition("task")
-        assert "In flight at cancel: bash" in out
-        assert "UNKNOWN" in out
-        assert "Completed before cancel" not in out
-
-    def test_all_answered_reports_completed_no_in_flight(self, tmp_db):
-        # Every issued call returned a result — cancel landed between turns,
-        # nothing in flight. Each result carries its own disposition; the
-        # summary just lists what completed, with no UNKNOWN boundary.
-        msgs = [self._assistant("t1", "bash"), self._result("t1", "(killed)")]
-        out = self._journal(msgs).cancelled_disposition("task")
-        assert "Completed before cancel: bash." in out
-        assert "In flight at cancel" not in out
-
-    def test_boundary_is_first_unanswered_not_last(self, tmp_db):
-        # Regression (bug-1): a turn issues [bash, web_fetch] executed
-        # sequentially; cancel hits during bash (unanswered, side effects
-        # possible) and web_fetch never runs. The in-flight UNKNOWN must be
-        # bash, and the journal's executor witness must record web_fetch as
-        # confirmed no-effect — NOT
-        # the inverse. The old code took the LAST issued call, labelling the
-        # never-run web_fetch UNKNOWN and the actually-in-flight bash "not
-        # started" — inviting a re-run of the destructive bash.
-        msgs = [
-            Turn.assistant(
-                "",
-                tool_calls=(
-                    ToolCall(id="t1", name="bash", arguments=""),
-                    ToolCall(id="t2", name="web_fetch", arguments=""),
-                ),
-            )
-        ]  # neither answered: bash raised mid-flight, web_fetch never ran
-        out = self._journal(msgs, "t1").cancelled_disposition("task")
-        assert "In flight at cancel: bash" in out
-        assert "In flight at cancel: web_fetch" not in out
-        assert "Confirmed no effect before cancel: web_fetch." in out
-
-    def test_counts_and_confirmed_unstarted(self, tmp_db):
-        # Turn 1 completes [bash, bash, read_file]; turn 2 issues
-        # [web_fetch (in flight), search (never ran)]. Exercises the ×N
-        # count summary, the first-gap boundary, and not-started.
-        msgs = [
-            Turn.assistant(
-                "",
-                tool_calls=(
-                    ToolCall(id="t1", name="bash", arguments=""),
-                    ToolCall(id="t2", name="bash", arguments=""),
-                    ToolCall(id="t3", name="read_file", arguments=""),
-                ),
-            ),
-            self._result("t1"),
-            self._result("t2"),
-            self._result("t3"),
-            Turn.assistant(
-                "",
-                tool_calls=(
-                    ToolCall(id="t4", name="web_fetch", arguments=""),
-                    ToolCall(id="t5", name="search", arguments=""),
-                ),
-            ),
-        ]
-        out = self._journal(msgs, "t4").cancelled_disposition("task")
-        assert "Completed before cancel: bash×2, read_file." in out
-        assert "In flight at cancel: web_fetch" in out
-        assert "Confirmed no effect before cancel: search." in out
-
-    def test_exec_task_routes_cancel_to_disposition(self, tmp_db):
-        """_exec_task converts a GenerationCancelled from _run_agent into the
-        honest disposition from the production execution journal."""
-        session = _make_session()
-
-        def fake_run_agent(agent_turns, **kwargs):
-            journal = kwargs["execution_journal"]
-            first = self._assistant("t1", "bash")
-            first_result = self._result("t1")
-            second = self._assistant("t2", "web_fetch")
-            agent_turns.extend((first, first_result, second))
-            journal.record_assistant(first)
-            journal.mark_started("t1")
-            journal.record_result(
-                "t1",
-                first_result.text,
-                is_error=first_result.is_error,
-                effect_status=first_result.effect_status,
-            )
-            journal.record_assistant(second)
-            journal.mark_started("t2")
-            raise GenerationCancelled()
-
-        with patch.object(session, "_run_agent", side_effect=fake_run_agent):
-            call_id, result = session._exec_task({"call_id": "c1", "prompt": "do x"})
-
-        assert call_id == "c1"
-        assert result != "(task interrupted by user)"
-        assert "UNKNOWN" in result
-        assert "web_fetch" in result  # in-flight boundary
-        assert "bash" in result  # completed
-        # The wrapper already published this exact result and stages its typed
-        # status for the outer cancellation synthesizer's durable fold.
-        assert session._cancelled_tool_results.get("c1") == _CancelledToolResult(
-            detail=result,
-            effect_status=EffectStatus.UNKNOWN,
-            is_error=True,
-            preview=None,
-            live_emitted=True,
-        )
-        assert "c1" not in session._tool_status
-
-    def test_execute_tools_keeps_exact_task_cancel_receipt_when_live_callback_raises(self, tmp_db):
-        """The outer executor cannot replace the task shell's exact ledger.
-
-        ``_exec_task`` publishes from inside the parent tool's nonzero
-        generation context.  If its live callback fails, the real
-        ``_execute_tools`` wrapper must still return the controller-authored
-        cancellation disposition instead of routing the callback exception
-        through its generic tool-error publisher and overwriting the receipt.
-        """
-        ui = NullUI()
-        ui.on_tool_result = MagicMock(
-            side_effect=[RuntimeError("first task result callback failed"), None]
-        )
-        session = _make_session(ui=ui)
-        generation = session._claim_generation()
-        issued_child = self._assistant("child-1", "bash")
-        expected_journal = self._journal([issued_child], "child-1")
-        expected_disposition = expected_journal.cancelled_disposition("task")
-
-        def fake_run_agent(agent_turns, **kwargs):
-            agent_turns.append(issued_child)
-            journal = kwargs["execution_journal"]
-            journal.record_assistant(issued_child)
-            journal.mark_started("child-1")
-            raise GenerationCancelled()
-
-        prepared = {
-            "call_id": "parent-1",
-            "func_name": "task_agent",
-            "prompt": "run a shell action",
-            "needs_approval": False,
-            "execute": session._exec_task,
-        }
-        with (
-            patch.object(session, "_safe_prepare_tool", return_value=prepared),
-            patch.object(session, "_run_agent", side_effect=fake_run_agent),
-        ):
-            results, feedback = session._execute_tools(
-                [
-                    {
-                        "id": "parent-1",
-                        "function": {
-                            "name": "task_agent",
-                            "arguments": '{"prompt": "run a shell action"}',
-                        },
-                    }
-                ],
-                offer=tool_offer("task_agent"),
-                my_generation=generation,
-            )
-
-        assert results == [("parent-1", expected_disposition)]
-        assert feedback is None
-        ui.on_tool_result.assert_called_once()
-        assert session._cancelled_tool_results["parent-1"] == _CancelledToolResult(
-            detail=expected_disposition,
-            effect_status=EffectStatus.UNKNOWN,
-            is_error=True,
-            preview=None,
-            live_emitted=False,
-        )
 
 
 class TestEffectStatusPersistence:

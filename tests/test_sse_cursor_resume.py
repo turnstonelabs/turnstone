@@ -107,6 +107,20 @@ def test_trim_unaffected_by_out_of_order_partial_result_saves() -> None:
     assert trimmed == [msgs[0]]  # whole in-flight turn (assistant + B) dropped
 
 
+def test_a_repeated_call_id_does_not_count_as_answered() -> None:
+    """Some servers number the calls of each reply from ``call_0``: the result of an earlier turn
+    says nothing about the call that runs now."""
+    earlier = [_user(10), _assistant(12, "call_0"), _tool("call_0", 15)]
+    msgs = [*earlier, _assistant(17, "call_0", "call_1"), _tool("call_1", 20)]
+    trimmed, cursor = _resume_cursor_and_trim(msgs, _FakeUI(True), awaiting_approval=False)
+    assert cursor == 15
+    assert trimmed == earlier
+
+    # Its own result does.
+    msgs.append(_tool("call_0", 22))
+    assert _resume_cursor_and_trim(msgs, _FakeUI(True), awaiting_approval=False) == (msgs, None)
+
+
 def test_no_trim_when_awaiting_approval() -> None:
     """Awaiting-approval orphans stay on the _pending_approval re-emit
     path — no cursor, full messages."""

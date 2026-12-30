@@ -1101,10 +1101,7 @@ async def cluster_ws_detail(request: Request) -> JSONResponse:
 
     # Private-project tenancy — the memoized predicate may resolve a project
     # row + membership from storage, so judge it off the event loop.
-    ws_visible = await asyncio.to_thread(
-        visibility.ws_visible, row.get("project_id") or "", row.get("user_id") or ""
-    )
-    if not ws_visible:
+    if not await asyncio.to_thread(visibility.row_visible, row):
         return JSONResponse({"error": "workstream not found"}, status_code=404)
 
     try:
@@ -1135,9 +1132,14 @@ async def cluster_ws_detail(request: Request) -> JSONResponse:
 
     return JSONResponse(
         {
-            # ``lease_node_id`` is an internal routing hint, as in coordinator inspect.
+            # ``lease_node_id`` is an internal routing hint and ``parent_call_id`` a
+            # sub-agent's mark: both stay out, as in coordinator inspect.
             "persisted": (
-                {key: value for key, value in row.items() if key != "lease_node_id"}
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in ("lease_node_id", "parent_call_id")
+                }
                 if isinstance(row, dict)
                 else row
             ),
@@ -1234,9 +1236,7 @@ async def cluster_ws_live_bulk(request: Request) -> JSONResponse:
         hidden: list[str] = []
         for wid in cleaned:
             row = rows.get(wid)
-            if row is None or not visibility.ws_visible(
-                row.get("project_id") or "", row.get("user_id") or ""
-            ):
+            if row is None or not visibility.row_visible(row):
                 hidden.append(wid)
                 continue
             visible.append((wid, row))
@@ -3237,11 +3237,7 @@ async def _resolve_fork_source(
         if (
             row is None
             or row.get("state") in {"creating", "deleted"}
-            or not await asyncio.to_thread(
-                visibility.ws_visible,
-                row.get("project_id") or "",
-                ws_owner=row.get("user_id") or "",
-            )
+            or not await asyncio.to_thread(visibility.row_visible, row)
         ):
             return JSONResponse({"error": "Workstream not found"}, status_code=404)
     except Exception:
@@ -3272,9 +3268,7 @@ async def _request_route(
     return await asyncio.to_thread(
         router.route,
         ws_id,
-        can_read=lambda row: visibility.ws_visible(
-            row.get("project_id") or "", ws_owner=row.get("user_id") or ""
-        ),
+        can_read=visibility.row_visible,
         known_row=known_row,
     )
 
@@ -3648,7 +3642,7 @@ async def proxy_api(request: Request) -> Response:
 
     server_url = _get_server_url(request, node_id)
     if not server_url:
-        return JSONResponse({"error": "Node not found"}, status_code=404)
+        return JSONResponse({"error": "Node not found", "code": "node_not_found"}, status_code=404)
 
     # Detect if this came through the /v1/ proxy route
     api_prefix = "api"

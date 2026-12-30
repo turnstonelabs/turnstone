@@ -846,9 +846,9 @@ def test_step5_interactive_pane_registered_and_wired() -> None:
     node so a reload restores the pane onto the same node.  The rail opens it
     passing the owning node; the console loads the shared interactive stylesheet."""
     shell = _SHELL_JS.read_text(encoding="utf-8")
-    assert 'import { createInteractivePane } from "./interactive.js"' in shell, (
-        "interactive is ESM — the shell imports it (as it now does the coordinator)"
-    )
+    assert re.search(
+        r'import \{[^}]*\bcreateInteractivePane\b[^}]*\} from "\./interactive\.js"', shell
+    ), "interactive is ESM — the shell imports it (as it now does the coordinator)"
     assert 'registerType("interactive"' in shell, "shell must register the interactive pane type"
     assert "createInteractivePane(pane.bodyEl, id, {" in shell, (
         "first activate must build the controller into the pane body"
@@ -1546,7 +1546,7 @@ def test_shell_closes_pane_on_ws_closed() -> None:
     for streams that die WITHOUT a ws_closed (node crash / network), where the
     session may still be revivable."""
     shell = _SHELL_JS.read_text(encoding="utf-8")
-    assert "const notifySessionClosed = (wsId)" in shell
+    assert "const notifySessionClosed = (wsId, reason)" in shell
     assert 'pm.getPane("interactive", wsId)' in shell
     assert "if (p) pm.close(p.id)" in shell, "ws_closed closes the pane, not mark-dead"
     assert "paintDeadBanner" in shell, "the banner lane must survive for non-closed deaths"
@@ -1683,7 +1683,7 @@ def test_a_session_closed_elsewhere_closes_its_coordinator_or_interactive_pane()
     on the real PaneManager): the open pane for that session closes whichever kind it is, its
     controller torn down, and a pane for another session, or an unknown id, closes nothing."""
     shell = _SHELL_JS.read_text(encoding="utf-8")
-    signature = "const notifySessionClosed = (wsId) => "
+    signature = "const notifySessionClosed = (wsId, reason) => "
     body = slice_braced_block(shell, shell.index(signature))
     assert body is not None
     _run_coordinator_registration(

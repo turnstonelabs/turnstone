@@ -19,6 +19,7 @@ import dataclasses
 import difflib
 import functools
 import hashlib
+import itertools
 import json
 import math
 import mimetypes
@@ -74,7 +75,6 @@ from turnstone.core.compaction import (
     CompactionEngine,
     CompactionIrreducibleError,
     CompactionPolicy,
-    PromptTokenEstimator,
     SummaryRuntime,
     accepted_turn_tokens,
     calibrated_chars_per_token,
@@ -163,7 +163,6 @@ from turnstone.core.metacognition import (
     NUDGE_COMPACTION_RESUME,
     NUDGE_COMPACTION_RESUME_NO_RECALL,
     NUDGE_REQUIRED_TOOL,
-    NUDGE_TASK_COMPACTION_RESUME,
     TASK_NOTE_MAX,
     TASK_TITLE_MAX,
     detect_completion,
@@ -214,6 +213,7 @@ from turnstone.core.model_turn import (
     resolve_lane,
     resolve_max_tokens_setting,
     resolve_model_binding,
+    resolve_output_budget,
     resolve_temperature_setting,
     same_model_lane_binding,
     serialized_tool_chars,
@@ -229,7 +229,15 @@ from turnstone.core.nudge_queue import (
     Entry,
     NudgeQueue,
 )
-from turnstone.core.output_guard import ControllerJSON, ControllerText
+from turnstone.core.output_guard import (
+    CUT_MARGIN_CHARS,
+    ControllerJSON,
+    ControllerText,
+    CutText,
+    redact_at_cuts,
+    redact_at_end,
+    without_split_redactions,
+)
 from turnstone.core.pdf import PDF_TEXT_CHAR_CAP
 from turnstone.core.personas import (
     PERSONA_CONFIG_KEYS,
@@ -237,6 +245,7 @@ from turnstone.core.personas import (
     resolve_persona_for_kind,
     snapshot_from_config,
     snapshot_from_persona,
+    without_companion_tools,
 )
 from turnstone.core.preview import (
     PREVIEW_BLOB_KIND,
@@ -277,10 +286,13 @@ from turnstone.core.storage._utils import (
     ProjectMemoryAuthorizationError,
     attachment_to_content_part,
     normalize_search_terms,
+    sanitize_text,
     watch_snapshot_meta,
 )
 from turnstone.core.streaming_text import ThinkTagSplitter
+from turnstone.core.sub_agents import SubAgentNotStartedError, SubAgentResult, SubAgentTask
 from turnstone.core.tool_advisory import (
+    PRIORITY_APPROVAL,
     make_system_turn,
     output_guard_advisory,
     render_user_interjection,
@@ -292,8 +304,6 @@ from turnstone.core.tools import (
     INTERACTIVE_TOOLS,
     MAX_TOOL_ARGUMENT_DEPTH,
     PRIMARY_KEY_MAP,
-    TASK_AGENT_TOOLS,
-    TASK_AUTO_TOOLS,
     TOOLS,
     apply_cwd_context,
     drop_text_for_absent_tools,
@@ -302,9 +312,12 @@ from turnstone.core.tools import (
     salvage_tool_arguments,
 )
 from turnstone.core.trajectory import (
+    FINISH_META_KEY,
     PROVENANCE_META_KEY,
+    STOPPED_REPLY_NOTE,
     TURN_TIME_META_KEY,
     AttachmentRef,
+    EarlyFinish,
     EffectStatus,
     ProviderNative,
     Role,
@@ -314,7 +327,7 @@ from turnstone.core.trajectory import (
     TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
-    last_assistant_text,
+    early_finish_from,
     native_tokens_from,
     turn_from_dict,
     turn_to_dict,
@@ -332,7 +345,14 @@ from turnstone.core.truncation import (
     truncate_edges,
     truncate_text,
 )
-from turnstone.core.turn_clock import now_iso, read_clock, result_line, with_zone, zone_names
+from turnstone.core.turn_clock import (
+    now_iso,
+    read_clock,
+    received,
+    result_line,
+    with_zone,
+    zone_names,
+)
 from turnstone.core.watch import WATCH_REMINDER_OPTIONAL_KEYS
 from turnstone.core.web import (
     LINK_TARGET_CHAR_CAP,
@@ -345,6 +365,7 @@ from turnstone.core.web import (
 )
 from turnstone.core.workstream import (
     INTERJECTION_CAP_CHARS,
+    INTERJECTION_CUT_MARK,
     PENDING_SENDS_MAX,
     WorkstreamHistoryUnavailableError,
     WorkstreamKind,
@@ -376,10 +397,11 @@ if TYPE_CHECKING:
         ModelCapabilities,
         StreamChunk,
     )
-    from turnstone.core.output_guard import OutputAssessment
+    from turnstone.core.output_guard import OutputAssessment, OutputGuardPatternDef
     from turnstone.core.output_guard_judge import OutputGuardJudge, OutputJudgeVerdict
     from turnstone.core.rerank import Reranker, RerankHit, RerankLane
     from turnstone.core.storage import ForkCloneSnapshot, LeaseFence
+    from turnstone.core.sub_agents import SubAgentRun, SubAgentRunner
     from turnstone.core.web_search import WebSearchClient
     from turnstone.core.workstream_lease import WorkstreamLease
 
@@ -517,6 +539,19 @@ def _held_identity(binding: ResolvedModelBinding) -> tuple[str, str] | None:
 
 class _MalformedToolBatchError(RuntimeError):
     """Provider tool calls cannot be executed without unambiguous identities."""
+
+
+# The saved task of a sub-agent, which its copy begins with (``ChatSession.become_sub_agent``).
+_SUB_AGENT_TASK_CONFIG_KEY = "sub_agent_task"
+
+_NO_TOOL_TURNS_LEFT = "Not run, because no tool turns were left; no side effects."
+
+
+class _ToolTurnLimitError(RuntimeError):
+    """A sub-agent asked for tools once more after ``tools.agent_max_turns`` rounds of them."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"The limit on tool turns is reached (tools.agent_max_turns = {limit})")
 
 
 _CONVERSATION_PERSISTENCE_RETRY_BASE_SECONDS = 1.0
@@ -843,13 +878,12 @@ class _CancelRef(list[Any]):
 class _ParallelModelCancelScope:
     """One parallel child model operation's cancellation state and stream.
 
-    Task agents and foreground tool helpers can execute concurrently, so they
-    cannot use :class:`_CancelRef`: that ref publishes into the session-wide
+    The calls of a batch run concurrently, so they cannot use
+    :class:`_CancelRef`: that ref publishes into the session-wide
     ``_cancel_stream`` slot owned by the foreground model call.  Each child
     operation instead owns an independent :class:`StreamAbortRef`, anchored to
     the cancellation event of the parent generation that launched it.
-    ``abort()`` also wakes task-agent retry backoff so both an in-flight stream
-    and a between-attempt agent stop promptly.
+    ``abort()`` also ends the wait for a sub-agent (:meth:`wait`).
 
     The originating event is deliberately retained even after
     :meth:`ChatSession._claim_generation` installs a successor's fresh event.
@@ -857,10 +891,12 @@ class _ParallelModelCancelScope:
     event now belongs to somebody else.
     """
 
-    __slots__ = ("cancel_ref", "_wake_event")
+    __slots__ = ("cancel_ref", "stopped_by", "_wake_event")
 
     def __init__(self, origin_event: threading.Event) -> None:
         self.cancel_ref = StreamAbortRef(origin_event)
+        # The person whose Stop is about to abort it, "" when nobody is known.
+        self.stopped_by = ""
         self._wake_event = threading.Event()
 
     @property
@@ -871,14 +907,19 @@ class _ParallelModelCancelScope:
         self._wake_event.set()
         self.cancel_ref.abort()
 
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait until this operation is aborted or somebody calls :meth:`wake`.
+
+        ``False`` if neither happens within *timeout* seconds.
+        """
+        return self._wake_event.wait(timeout)
+
+    def wake(self) -> None:
+        self._wake_event.set()
+
     def check(self) -> None:
         if self.aborted:
             raise GenerationCancelled()
-
-    def backoff_or_cancelled(self, delay: float) -> None:
-        if self._wake_event.wait(delay):
-            raise GenerationCancelled() from None
-        self.check()
 
 
 class _ApprovalCancelWitness:
@@ -893,8 +934,8 @@ class _ApprovalCancelWitness:
     The epoch arm is the monotonic half. A generation's cancel event is cleared when send()
     unwinds after a Stop (``_consume_cancel``) and replaced at the next claim, so an event alone
     can forget a Stop. The epoch snapshot taken at construction cannot forget it, and it ignores a
-    Stop that predates the witness. Main and task-agent gates additionally carry their
-    generation-local event or abort ref so supersession and scope cancellation remain visible.
+    Stop that predates the witness. A gate additionally carries its generation-local event or abort
+    ref so supersession and scope cancellation remain visible.
 
     A tool batch's witness is read after its gate too: when the executor admits each call
     (``_run_one_body``), and when a call of the batch registers its model stream
@@ -1333,16 +1374,6 @@ def _encode_image_data_uri(raw: bytes, mime: str) -> str:
 _MAX_SKILL_CONTENT: int = 32768
 _RECALL_RESULT_CONTENT_CAP: int = 2000
 
-# Cap on a sub-agent tool's RAW output before it enters the trajectory (the
-# in-loop truncation in _run_agent) — bounds what the sub-agent's own model sees
-# on its next turn.  Distinct from (and larger than) the recall per-step cap.
-_AGENT_TOOL_OUTPUT_CAP: int = 16000
-# The output guard scans this much of a task-agent tool result before the
-# clip.  Wider than the clip so a credential straddling the clip boundary is
-# seen whole and redacted, yet bounded so a tool server never chooses how much
-# text the guard scans.
-_AGENT_GUARD_WINDOW_CHARS: int = 2 * _AGENT_TOOL_OUTPUT_CAP
-
 # Request-local attachment id used only inside one PDF-aware web fetch. The
 # transient turn is never persisted, so this needs request consistency rather
 # than global uniqueness.
@@ -1415,28 +1446,6 @@ def _cut_before_split_url(text: str, kept: int) -> int | None:
     return None
 
 
-# Per-step output cap for a recalled task-agent sub-trajectory (the projected
-# step items /history attaches for the card rebuild).  Keeps the recall payload
-# small — the card shows a summary, not the full tool output.  A step's
-# arguments stay whole, so the rebuilt card can show the full call; the recall
-# store bounds its total size instead (session_ui_base
-# _AGENT_TRAJECTORY_BUDGET_BYTES).
-_AGENT_STEP_OUTPUT_CAP: int = 2000
-
-# Cap on the NUMBER of recalled steps per task agent, so a 100+-tool agent's
-# entry stays a recent window; the overflow is replaced by one honest
-# "(+N not retained)" marker step.
-_AGENT_STEP_COUNT_CAP: int = 100
-# Provider-generated ids/names are bounded only by one response. Keep current
-# pending calls exact for execution/cancellation pairing, but bound the durable
-# recall/aggregate projection so a model cannot turn distinct bogus tool names
-# or huge call ids into run-lifetime memory growth.
-_AGENT_STEP_ID_CAP: int = 256
-_AGENT_STEP_NAME_CAP: int = 128
-_AGENT_EFFECT_NAME_COUNT_CAP: int = 64
-_AGENT_OTHER_TOOL_NAMES = "<other tool names>"
-
-
 def _clip_skill_content(text: str) -> str:
     """Bound injected skill guidance without impersonating completeness."""
 
@@ -1503,392 +1512,6 @@ def _bash_output_truncation_marker(omitted: int, original: int, limit: int) -> s
     )
 
 
-def _agent_truncation_marker(_omitted: int, original: int, _limit: int) -> str:
-    return f"\n\n... (truncated from {original} chars)"
-
-
-def _agent_bash_output_marker(omitted: int, original: int, limit: int) -> str:
-    marker = _agent_truncation_marker(omitted, original, limit)
-    return _with_consumed_notice(marker, limit, widest=marker)
-
-
-def _clip_agent_text(
-    text: str,
-    cap: int,
-    *,
-    original_chars: int | None = None,
-    tool_name: str = "",
-) -> str:
-    """Head-clip task-agent text with one honest truncation marker.
-
-    ``original_chars`` is the true size when ``text`` is already a bounded
-    slice of a larger result, so the marker still reports that size.  A cut
-    ``bash_output`` delta also says that its elided output was consumed."""
-
-    return truncate_text(
-        text,
-        cap,
-        mode="head",
-        marker_factory=(
-            _agent_bash_output_marker
-            if tool_name in _CONSUMED_RESULT_TOOLS
-            else _agent_truncation_marker
-        ),
-        original_chars=original_chars,
-    ).text
-
-
-def _bound_agent_identity(text: str, cap: int) -> str:
-    """Bound an opaque task id/name while keeping truncations distinguishable."""
-
-    if len(text) <= cap:
-        return text
-    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
-    marker = f"…[{digest}]"
-    return truncate_text(text, cap, mode="head", marker_factory=lambda *_: marker).text
-
-
-@dataclasses.dataclass(slots=True)
-class _PendingAgentCall:
-    """One issued task-agent tool call whose result is not yet journaled."""
-
-    call_id: str
-    name: str
-    recall_step: dict[str, Any]
-    started: bool = False
-
-
-class _TaskExecutionJournal:
-    """Bounded execution truth for one autonomous task-agent run.
-
-    Model turns remain in ``context_turns`` only as long as they are useful to
-    the provider. Cancellation needs exact state only for the currently issued
-    batch plus aggregate effect dispositions for completed calls; recall needs
-    only the most recent ``_AGENT_STEP_COUNT_CAP`` steps, each with its call's
-    arguments whole (the rebuilt card's full call) and its output clipped at
-    ``_AGENT_STEP_OUTPUT_CAP``. These purpose-built projections avoid retaining
-    every raw assistant/native block and tool output after compaction; the
-    recall store's byte budget applies once the run's steps are stashed.
-    """
-
-    def __init__(self, turns: list[Turn]) -> None:
-        self._effect_counts: dict[EffectStatus | None, collections.Counter[str]] = {}
-        self._effect_names: set[str] = set()
-        self._recent_steps: collections.deque[dict[str, Any]] = collections.deque(
-            maxlen=_AGENT_STEP_COUNT_CAP
-        )
-        self._dropped_steps = 0
-        self._dropped_steps_exceptional = False
-        self._pending: list[_PendingAgentCall] = []
-        self._pending_by_id: dict[str, collections.deque[_PendingAgentCall]] = {}
-        self._latest_assistant_text = ""
-        self._active_child_ids: set[str] = set()
-        for turn in turns:
-            if turn.role is Role.ASSISTANT:
-                self.record_assistant(turn)
-            elif turn.role is Role.TOOL and turn.tool_call_id:
-                raw = ""
-                if turn.content:
-                    raw = (
-                        turn.content[0].text
-                        if isinstance(turn.content[0], TextBlock)
-                        else "[non-text result]"
-                    )
-                self.record_result(
-                    turn.tool_call_id,
-                    raw,
-                    is_error=turn.is_error,
-                    effect_status=turn.effect_status,
-                )
-
-    @property
-    def latest_assistant_text(self) -> str:
-        return self._latest_assistant_text
-
-    @property
-    def active_child_ids(self) -> set[str]:
-        return set(self._active_child_ids)
-
-    @property
-    def retained_step_count(self) -> int:
-        """Test/diagnostic view of bounded recall-step retention."""
-
-        return len(self._recent_steps)
-
-    @property
-    def retained_step_chars(self) -> int:
-        """Test/diagnostic size of the retained recall steps: whole arguments,
-        clipped outputs."""
-
-        return sum(len(str(value)) for step in self._recent_steps for value in step.values())
-
-    @property
-    def retained_effect_name_count(self) -> int:
-        """Test/diagnostic cardinality of completed-call aggregate keys."""
-
-        return len(self._effect_names)
-
-    def record_assistant(self, turn: Turn) -> None:
-        text = last_assistant_text([turn])
-        if text:
-            self._latest_assistant_text = text
-        for tool_call in turn.tool_calls:
-            name = (tool_call.name or "tool").strip()
-            recall_step = {
-                "id": _bound_agent_identity(tool_call.id, _AGENT_STEP_ID_CAP),
-                "name": _bound_agent_identity(name, _AGENT_STEP_NAME_CAP),
-                "arguments": tool_call.arguments,
-                "output": "",
-                "is_error": False,
-            }
-            if name in ("write_file", "edit_file"):
-                try:
-                    args = json.loads(tool_call.arguments)
-                except (ValueError, TypeError, RecursionError):
-                    args = None
-                path = args.get("path") if isinstance(args, dict) else None
-                if isinstance(path, str) and 0 < len(path) <= 4096:
-                    recall_step["file_path"] = path
-            pending = _PendingAgentCall(
-                call_id=tool_call.id,
-                name=name,
-                recall_step=recall_step,
-            )
-            self._pending.append(pending)
-            self._pending_by_id.setdefault(tool_call.id, collections.deque()).append(pending)
-            if len(self._recent_steps) == _AGENT_STEP_COUNT_CAP:
-                evicted = self._recent_steps[0]
-                if self._recall_step_is_exceptional(evicted):
-                    self._dropped_steps_exceptional = True
-                self._dropped_steps += 1
-            self._recent_steps.append(recall_step)
-
-    def mark_started(self, call_id: str) -> None:
-        queue_for_id = self._pending_by_id.get(call_id)
-        if queue_for_id:
-            queue_for_id[0].started = True
-
-    def register_child(self, call_id: str) -> None:
-        if call_id:
-            self._active_child_ids.add(call_id)
-
-    def release_child(self, call_id: str) -> None:
-        self._active_child_ids.discard(call_id)
-
-    def record_result(
-        self,
-        call_id: str,
-        output: Any,
-        *,
-        is_error: bool,
-        effect_status: EffectStatus | None,
-    ) -> dict[str, Any] | None:
-        queue_for_id = self._pending_by_id.get(call_id)
-        if not queue_for_id:
-            return None
-        pending = queue_for_id.popleft()
-        if not queue_for_id:
-            del self._pending_by_id[call_id]
-        self._pending.remove(pending)
-
-        aggregate_name = _bound_agent_identity(pending.name, _AGENT_STEP_NAME_CAP)
-        if aggregate_name not in self._effect_names:
-            if len(self._effect_names) >= _AGENT_EFFECT_NAME_COUNT_CAP:
-                aggregate_name = _AGENT_OTHER_TOOL_NAMES
-            self._effect_names.add(aggregate_name)
-        counts = self._effect_counts.setdefault(effect_status, collections.Counter())
-        counts[aggregate_name] += 1
-        # Recall only needs typed disposition when it is exceptional.  A
-        # successful COMMITTED child is already the default presentation, so
-        # omitting it preserves the existing bounded-stash budget while NONE /
-        # UNKNOWN / PARTIAL / ROLLED_BACK remain available to fail open.
-        if effect_status not in (None, EffectStatus.COMMITTED):
-            pending.recall_step["effect_status"] = effect_status.value
-        self.update_step(pending.recall_step, output, is_error=is_error)
-        # A parallel batch can evict a still-pending step before its result
-        # arrives. Preserve that late truth on the synthetic dropped marker;
-        # identity comparison avoids confusing equal provider-generated rows.
-        if self._recall_step_is_exceptional(pending.recall_step) and not any(
-            step is pending.recall_step for step in self._recent_steps
-        ):
-            self._dropped_steps_exceptional = True
-        return pending.recall_step
-
-    @staticmethod
-    def _recall_step_is_exceptional(step: dict[str, Any]) -> bool:
-        effect_status = step.get("effect_status")
-        return bool(step.get("is_error")) or effect_status not in (
-            None,
-            EffectStatus.COMMITTED.value,
-        )
-
-    @staticmethod
-    def update_step(
-        step: dict[str, Any] | None,
-        output: Any,
-        *,
-        is_error: bool,
-        original_chars: int | None = None,
-    ) -> None:
-        """Record a step's result.  ``original_chars`` is the producer's true
-        size when ``output`` is already a clipped rendering, so the recall
-        marker reports that size rather than the earlier clip's."""
-
-        if step is None:
-            return
-        if isinstance(output, str):
-            step["output"] = _clip_agent_text(
-                output, _AGENT_STEP_OUTPUT_CAP, original_chars=original_chars
-            )
-        else:
-            step["output"] = "[non-text result]"
-        step["is_error"] = is_error
-
-    def materialize_unstarted(self, agent_turns: list[Turn]) -> None:
-        """Close issued calls that never crossed the executor boundary as NONE."""
-
-        for pending in list(self._pending):
-            if pending.started:
-                continue
-            message = "(cancelled before execution; no side effects)"
-            agent_turns.append(
-                Turn.tool(
-                    pending.call_id,
-                    message,
-                    is_error=True,
-                    effect_status=EffectStatus.NONE,
-                )
-            )
-            self.record_result(
-                pending.call_id,
-                message,
-                is_error=True,
-                effect_status=EffectStatus.NONE,
-            )
-
-    def project_steps(self) -> list[dict[str, Any]]:
-        retained = [dict(step) for step in self._recent_steps]
-        if self._dropped_steps:
-            marker: dict[str, Any] = {
-                "id": "",
-                "name": "…",
-                "arguments": "{}",
-                "output": f"(+{self._dropped_steps} earlier steps not retained)",
-                "is_error": False,
-            }
-            if self._dropped_steps_exceptional:
-                marker["contains_exceptional"] = True
-            retained.insert(
-                0,
-                marker,
-            )
-        return retained
-
-    def _count(self, status: EffectStatus | None) -> collections.Counter[str]:
-        return self._effect_counts.get(status, collections.Counter())
-
-    @staticmethod
-    def _summarize_counts(counts: collections.Counter[str]) -> str:
-        return ", ".join(f"{name}×{count}" if count > 1 else name for name, count in counts.items())
-
-    def cancelled_status(self) -> EffectStatus:
-        issued = sum(sum(counts.values()) for counts in self._effect_counts.values()) + len(
-            self._pending
-        )
-        if not issued:
-            return EffectStatus.NONE
-        if any(pending.started for pending in self._pending) or self._count(EffectStatus.UNKNOWN):
-            return EffectStatus.UNKNOWN
-        effectful = (
-            self._count(None)
-            + self._count(EffectStatus.COMMITTED)
-            + self._count(EffectStatus.PARTIAL)
-        )
-        return EffectStatus.PARTIAL if effectful else EffectStatus.NONE
-
-    def cancelled_disposition(self, label: str) -> str:
-        issued = sum(sum(counts.values()) for counts in self._effect_counts.values()) + len(
-            self._pending
-        )
-        if not issued:
-            return f"({label} cancelled by user before any action — no side effects)"
-
-        parts = [f"({label} cancelled by user before completion)"]
-        groups = (
-            (
-                self._count(None) + self._count(EffectStatus.COMMITTED),
-                "Completed before cancel: ",
-            ),
-            (self._count(EffectStatus.PARTIAL), "Partially completed before cancel: "),
-            (self._count(EffectStatus.NONE), "Confirmed no effect before cancel: "),
-            (
-                self._count(EffectStatus.ROLLED_BACK),
-                "Completed and rolled back before cancel: ",
-            ),
-        )
-        for counts, prefix in groups:
-            if counts:
-                parts.append(prefix + self._summarize_counts(counts) + ".")
-        unresolved = self._count(EffectStatus.UNKNOWN)
-        if unresolved:
-            parts.append(
-                "Results received with UNKNOWN effects before cancel: "
-                + self._summarize_counts(unresolved)
-                + ". Those actions may have completed, partially executed, or caused "
-                "side effects; reconcile before re-running."
-            )
-
-        in_flight = next((pending for pending in self._pending if pending.started), None)
-        if in_flight is None:
-            return "\n".join(parts)
-        parts.append(
-            f"In flight at cancel: {in_flight.name} — outcome UNKNOWN. It may have "
-            "completed, partially executed, or caused side effects before the "
-            "agent was stopped; its result was never observed. Do not assume "
-            "it did or did not happen — reconcile before re-running."
-        )
-        not_run = [pending.name for pending in self._pending if pending is not in_flight]
-        if not_run:
-            parts.append(
-                "Not started (cancelled first): "
-                + self._summarize_counts(collections.Counter(not_run))
-                + "."
-            )
-        return "\n".join(parts)
-
-
-# Per-task-agent file-read tracking.  ``_read_files`` (the blind-overwrite guard's
-# memory of "files this agent has read") is a single set on the session, but the
-# parent runs task agents in a 4-wide pool — sharing it lets a sibling's read
-# suppress another agent's overwrite guard (a real blind-overwrite hazard).
-# ``_exec_task`` installs a fresh per-run set in this ContextVar for the sub-
-# agent's duration; ``_current_read_files`` reads it.  ``None`` outside a sub-
-# agent → the main session's set.  A ContextVar (not threading.local) so the
-# set/reset is balanced per ``_exec_task`` call and survives pool-thread reuse.
-_active_read_files: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
-    "turnstone_active_read_files", default=None
-)
-
-# Owner scope for background shells (#817).  ``_exec_task`` sets a unique
-# per-invocation token for the sub-agent's duration: shells spawned inside
-# carry that owner tag, owner-scoped lookup keeps parallel agents, force
-# successors, and the parent from touching each other's handles, and the
-# agent's ``finally`` reaps its own. ``None`` outside a sub-agent →
-# main-session scope.
-_active_shell_owner: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "turnstone_active_shell_owner", default=None
-)
-
-# The task-agent cancellation scope for the current autonomous child run.
-# ``_exec_task`` itself runs on the parent's parallel tool pool, while every
-# child tool executes synchronously on that same worker thread.  A ContextVar
-# therefore carries the run-local abort identity through web-fetch extraction,
-# provider retries, and tool checkpoints without exposing it on tool payloads
-# or sharing it with sibling task agents when pool threads are reused.
-_active_task_agent_cancel_scope: contextvars.ContextVar[_ParallelModelCancelScope | None] = (
-    contextvars.ContextVar("turnstone_active_task_agent_cancel_scope", default=None)
-)
-
 # Generation that owns the synchronous tool executor currently running on this
 # thread.  ``_execute_tools.run_one`` installs it inside the worker (ContextVars
 # do not propagate into a ThreadPoolExecutor), and every tool result funnels
@@ -1935,7 +1558,9 @@ _CONSUMED_RESULT_TOOLS: frozenset[str] = frozenset({"bash_output"})
 _WAIT_ERROR_PREFIX = "Error: "
 
 
-def _refit_wait_result(output: str, limit: int) -> str:
+def _refit_wait_result(
+    output: str, limit: int, clip: Callable[[str, int], str] | None = None
+) -> str:
     """Fit a serialized wait_for_workstream result into ``limit`` characters.
 
     The executor returns the result whole: the room it gets is known when the batch admits it,
@@ -1944,7 +1569,8 @@ def _refit_wait_result(output: str, limit: int) -> str:
     (:func:`~turnstone.console.coordinator_client._fit_wait_result`), so the fold need not split
     the JSON while the room holds every child's entry with its message cut to nothing.  The
     post-guard re-cut fits a result again when redaction lengthened it.  A result that doesn't
-    parse as one passes unchanged, and the fold's own cut applies.
+    parse as one passes unchanged, and the fold's own cut applies.  ``clip`` cuts a message
+    (:meth:`ChatSession._message_clip`).
     """
     from turnstone.console.coordinator_client import _fit_wait_result
 
@@ -1955,13 +1581,13 @@ def _refit_wait_result(output: str, limit: int) -> str:
         return output
     if not isinstance(result, dict):
         return output
-    return prefix + _fit_wait_result(result, budget=limit - len(prefix))
+    return prefix + _fit_wait_result(result, budget=limit - len(prefix), clip=clip)
 
 
 # Tools whose result admission fits to the cap it applies, instead of the fold cutting the
 # rendering, and the post-guard re-cut fits again: each maps to how the result shrinks into a
-# given number of characters.
-_ADMISSION_REFITS: dict[str, Callable[[str, int], str]] = {
+# given number of characters, with how to cut a text that it holds.
+_ADMISSION_REFITS: dict[str, Callable[[str, int, Callable[[str, int], str] | None], str]] = {
     "wait_for_workstream": _refit_wait_result,
 }
 
@@ -2002,10 +1628,10 @@ def _result_marker_factory(tool_name: str) -> TruncationMarker:
     return default_truncation_marker
 
 
-# Carried by the marker that cuts a ``bash_output`` delta, in the main fold
-# and in a task agent's clip alike: unlike foreground bash (re-run to re-see),
-# the delta cursor has already consumed the elided output, and without saying
-# so a "no new output" follow-up reads as "nothing was missed".
+# Carried by the marker that cuts a ``bash_output`` delta: unlike foreground
+# bash (re-run to re-see), the delta cursor has already consumed the elided
+# output, and without saying so a "no new output" follow-up reads as "nothing
+# was missed".
 _BASH_OUTPUT_CONSUMED_NOTICE: str = (
     "[the truncated output was consumed and cannot be re-read; use filter to narrow future reads]"
 )
@@ -2441,21 +2067,13 @@ class _MemoryAccess:
 
 
 @dataclasses.dataclass(frozen=True)
-class _PromptComponent:
-    """One system-prompt fragment guarded by generic capability tags."""
-
-    content: str
-    required_capabilities: frozenset[str] = frozenset()
-
-
-@dataclasses.dataclass(frozen=True)
 class _SystemPrefixPlan:
     """A fully rendered prefix awaiting one generation-owned publication."""
 
     composition_epoch: int
     memory_signature: tuple[str, str, str, str, bool]
     shared_state: tuple[set[str], bool]
-    agent_prompt_components: tuple[_PromptComponent, ...]
+    has_memory_index: bool
     system_messages: list[dict[str, Any]]
 
 
@@ -2551,6 +2169,10 @@ _TASKS_WRITE_ACTIONS: frozenset[str] = frozenset({"add", "update", "remove", "re
 # the preview slice a no-op.
 _TASK_PREVIEW_FIELD_CHARS = 60
 
+# How many of the tools that a named persona brings the card of a ``task_agent`` call names, before
+# it only counts the rest: an MCP server can have hundreds.
+_ADDED_TOOLS_NAMED = 15
+
 # Matches resource paths referenced in skill content (scripts/foo.py, etc.)
 _RESOURCE_PATH_RE = re.compile(
     r"(?<![/\w-])(?:scripts|references|assets)/[\w./-]+\."
@@ -2575,10 +2197,10 @@ _SKILL_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # title text never lands (``finish_reason=length``, empty ``content`` → skip).
 # This hits auto-title and refresh alike (shared path) on any thinking model.
 # Code deliberately does NOT bound the thinking (no effort value survives the
-# assignment scheme unless the operator set one), so the budget must fit a
-# full thinking pass at the MODEL'S OWN default — the prompt's hard word cap
-# keeps the visible answer trivially cheap, and ``_TITLE_MAX_TOKENS`` carries
-# the rest.  Recover the title from ``content`` — TAGGED reasoning is
+# assignment scheme unless the operator set one), so the call takes the reply
+# limit that a main turn has on this lane (``self.max_tokens``): the model's
+# own setting, not a figure of the code's.  The prompt's hard word cap keeps
+# the visible answer trivially cheap.  Recover the title from ``content`` — TAGGED reasoning is
 # segregated at the drain seam (``split_inline_reasoning``) and this lane
 # holds no strip of its own, but a server can also leave reasoning inline
 # and UNMARKED — no tags, no ``reasoning_content`` — which no seam may
@@ -2587,7 +2209,7 @@ _SKILL_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # word character — see the pick loop), then peel a ``Title:`` label and
 # wrapping markdown/quote decoration.  Internal punctuation is preserved
 # so ``.NET``, ``CI/CD``, ``v1.6.0`` survive.
-_TITLE_MAX_TOKENS = 8192
+#
 # Match the manual-rename (alias) cap so generated and hand-set titles share
 # one length bound.
 _TITLE_MAX_CHARS = 80
@@ -2621,7 +2243,8 @@ _WATCH_QUEUE_SOFT_CAP = 50
 # blob can be multi-MB, but the form the model actually sees (perception / STT /
 # extracted text, or rasterized pages) is far smaller and its exact size isn't
 # known until wire build — so the trimming budget charges min(size_bytes, this).
-# Sized to the perception describe cap (max_tokens ~4096 -> ~16K chars).
+# An estimate, not a bound: how long a description or transcript is rests with the reply limit
+# of the model that makes it (its alias's ``max_tokens``), which code doesn't cut.
 _DOC_BUDGET_CHAR_CAP = 16_000
 
 # Fetched and locally extracted document text is presentation data, so size it
@@ -2706,9 +2329,7 @@ def _is_mcp_surface_tool(name: str) -> bool:
 
     Covers both a server tool (``mcp__{server}__{tool}`` — see
     ``mcp_client`` naming) and the MCP-access native tools (``read_resource`` /
-    ``use_prompt``).  An mcp-off main session sheds these by nulling its client;
-    a sub-agent, which reuses the parent's ``_task_tools``, sheds them by this
-    name filter instead.
+    ``use_prompt``).
     """
     return name.startswith("mcp__") or name in ("read_resource", "use_prompt")
 
@@ -2948,6 +2569,22 @@ def _notify_delivery_statuses(results: Any) -> list[str]:
     return sorted(statuses)
 
 
+def _card_line(text: str) -> str:
+    """*text* as one line of a question's preview.
+
+    What follows a line break in it stands further in, so a value that a model or a server chose
+    starts no line of the card's own.
+    """
+    return "    " + text.replace("\n", "\n        ")
+
+
+def _shortened(text: str) -> str:
+    """The start of *text*, for a header, which says how much it leaves out."""
+    from turnstone.core.judge import honest_truncate
+
+    return honest_truncate(text, 80)
+
+
 def _screen_tool_url(url: str, allow_private_network: bool) -> tuple[str | None, bool, bool]:
     """SSRF-screen a tool's target URL before approval, without a DNS lookup.
 
@@ -3050,19 +2687,32 @@ def _attachment_writes(attachments: Iterable[Attachment]) -> tuple[AttachmentWri
     )
 
 
+def _words_of_user(turn: Turn) -> str:
+    """What a person said in *turn*: their message, or one that they sent while tools ran.
+
+    ``""`` for every other turn, a user turn with a source among them: nobody typed that.
+    """
+    if turn.source == "user_interjection":
+        return str((turn.meta.extra.get("source_meta") or {}).get("message") or "")
+    return turn.text if turn.role is Role.USER and not turn.source else ""
+
+
 def _tool_turn_meta(
     status: EffectStatus | None,
     preview: dict[str, Any] | None = None,
     *,
     acting_principal: str = "",
     turn_time: TurnTime | None = None,
+    early_finish: EarlyFinish | None = None,
+    agent_ws_id: str = "",
 ) -> str | None:
     """Serialize a tool turn's typed side-channels to the ``conversations.meta``
     JSON envelope: the effect disposition, the preview-pane descriptor, the
-    principal the turn executed under, and/or the time its result arrived with
-    how long the call ran.  Role-exclusive with ``source_meta`` (which rides
-    SYSTEM turns); the decode + role routing lives in ``reconstruct_turns``.
-    No channels → no meta.
+    sub-agent the call ran, the principal the turn executed under, the time its
+    result arrived with how long the call ran, and/or the Stop that broke the
+    call off.  Role-exclusive with ``source_meta`` (which rides SYSTEM turns);
+    the decode + role routing lives in ``reconstruct_turns``.  No channels → no
+    meta.
 
     ``acting_principal`` is the generation's bound acting principal — the same
     identity the accepted ASSISTANT row records as its provenance
@@ -3080,10 +2730,14 @@ def _tool_turn_meta(
         envelope["effect_status"] = status.value
     if preview:
         envelope["preview"] = preview
+    if agent_ws_id:
+        envelope["agent_ws_id"] = agent_ws_id
     if acting_principal:
         envelope["acting_principal"] = acting_principal
     if turn_time is not None:
         envelope[TURN_TIME_META_KEY] = turn_time.to_meta()
+    if early_finish is not None:
+        envelope[FINISH_META_KEY] = early_finish.value
     return json.dumps(envelope) if envelope else None
 
 
@@ -3177,7 +2831,7 @@ class _GenuineUserTurnPlan:
 
 @dataclasses.dataclass(frozen=True)
 class _QueuedFlushPlan:
-    """Immutable, outside-lock plan for one trailing USER turn.
+    """Immutable, outside-lock plan for one USER turn.
 
     Queue rows stay in the live queue until generation admission. The commit
     consumes only rows that still match this snapshot; a retraction therefore
@@ -3185,7 +2839,7 @@ class _QueuedFlushPlan:
     relevance decision for text that was never admitted.
     """
 
-    prefix: str
+    comment: str
     items: tuple[tuple[str, _QueuedRow], ...]
     turn: _GenuineUserTurnPlan
 
@@ -3249,6 +2903,7 @@ class ChatSession:
         fork_reservation_token: str = "",
         workstream_lease: WorkstreamLease | None = None,
         workstream_judge_model: str = "",
+        sub_agents: SubAgentRunner | None = None,
     ):
         if kind == WorkstreamKind.COORDINATOR and not user_id:
             # Coordinators carry real authority — they mint child-spawn
@@ -3272,6 +2927,13 @@ class ChatSession:
         # ``_prepare_mcp_tool``/``call_tool_sync`` like every other kind.
         self._kind = kind
         self._parent_ws_id = parent_ws_id if parent_ws_id else None
+        # What starts the sub-agents of this session.  Without it, on the last level of them and
+        # on a host that runs none, ``task_agent`` isn't offered.
+        self._sub_agents = sub_agents
+        # Whether this session is itself a sub-agent's, while it runs, and its task
+        # (``become_sub_agent``).
+        self._is_sub_agent = False
+        self._sub_agent_prompt = ""
         self._coord_client: Any = coord_client
         self._trust_send: bool = False
         self._revoked_tools: frozenset[str] = frozenset()
@@ -3453,6 +3115,9 @@ class ChatSession:
         self._shared_workstream: bool = False
         self._known_senders: set[str] = set()
         self._db_senders_loaded: bool = False
+        # The ids that this workstream's tool calls have had, read at the
+        # first reply with a call (see ``_taken_call_ids``).
+        self._call_ids: set[str] | None = None
         # user_id -> display username cache for shared-workstream labels / join
         # notes, so senders read as usernames (like the owner banner) not raw
         # id hashes. Resolved lazily via storage; a handful of entries per ws.
@@ -3496,6 +3161,9 @@ class ChatSession:
         # re-rasterizing + re-base64'ing the same blob once per round-trip.
         self._wire_part_cache: _WirePartCache | None = None
         self._ws_id = ws_id or uuid.uuid4().hex
+        # The conversation that gets the replies to a message sent from here: this one, and for a
+        # sub-agent, which is over by then, the one at the top.
+        self._reply_ws_id = self._ws_id
         # Internal destination-incarnation witness installed by SessionManager
         # for exact lifecycle create/fork/delete operations.
         self._fork_reservation_token = fork_reservation_token
@@ -3533,7 +3201,8 @@ class ChatSession:
         # arriving during a wake marks that same generation when it is folded,
         # allowing the following provider request to perform normal admission.
         self._memory_index_admission_generation = -1
-        self._agent_prompt_components: tuple[_PromptComponent, ...] = ()
+        # Whether the system prompt in use ends with this workstream's index.
+        self._prefix_has_memory_index = False
         # Keep only the durable attachment. Authorization and display metadata
         # are resolved live for the acting principal at each security boundary.
         self._memory_attached_project_id = (project_id or "").strip()
@@ -3558,13 +3227,6 @@ class ChatSession:
         # single-flight key (see _persist_truncation).
         self._history_generation = 0
         self._read_files: set[str] = set()
-        # Session-monotonic run counter for sub-agent id minting (see
-        # ``_run_agent``): the parent call id alone can repeat across runs (a
-        # local provider reuses per-response ids for the PARENT task_agent
-        # call too), so each run's minted child ids carry this tag.  Lock, not
-        # bare increment: runs start on the 4-wide task pool concurrently.
-        self._agent_run_seq = 0
-        self._agent_run_seq_lock = threading.Lock()
         # The canonical in-memory trajectory.  Wire prep (fold/repair) + the
         # provider translators still consume dicts, so ``_full_messages`` lowers
         # Turns→dicts at that boundary until those layers migrate.
@@ -3591,7 +3253,8 @@ class ChatSession:
         self._active_skill_id: str = ""
         self._assistant_pending_tokens = 0
         self._calibrated_msg_count = 0  # len(messages) at last _update_token_table
-        self._notify_count = 0
+        # How many notifications the turn may still send, with all sub-agents below it.
+        self._notify_budget = threading.Semaphore(self._NOTIFICATIONS_PER_TURN)
         # Watch support: server-level runner injected via set_watch_runner()
         self._watch_runner: Any = None  # WatchRunner | None
         # The wake_fn last passed to set_watch_runner, read at fire time.
@@ -3609,7 +3272,8 @@ class ChatSession:
         #   - "user" entries drain at the next user-message seam via
         #     ``_emit_pending_user_nudges`` (system turn AFTER the user turn)
         #   - "tool" entries drain at the next tool-result batch via
-        #     ``_collect_advisories`` (system turns AFTER the tool batch)
+        #     ``_collect_advisories`` (system turns AFTER the tool batch), or
+        #     behind the note after a compaction
         #   - "any" entries drain at whichever seam fires first; used for
         #     wake-trigger-driven nudges that should not pin to a
         #     specific seam
@@ -3667,10 +3331,18 @@ class ChatSession:
             str, tuple[str, str] | tuple[str, str, str] | tuple[str, str, str, str]
         ] = collections.OrderedDict()
         self._queued_lock = threading.Lock()
-        # Wake events of the ``wait_for_workstream`` calls blocked right now
-        # (#1339): ``queue_message`` sets each one so a message the user sends
-        # ends the wait at once instead of queuing behind it.  Registered and
-        # removed by ``_exec_wait_for_workstream``; guarded by ``_queued_lock``.
+        # What was in the queue when the latest approval came with a comment: older than it.
+        self._queued_before_comment: frozenset[str] = frozenset()
+        # How often a user has added a message to the queue or taken one back.  A delivery doesn't
+        # count: the intent judge compares it to learn whether the user has spoken since it began.
+        self._queue_changes = 0
+        # True once nobody will read the queue any more (:meth:`close_queue`).
+        self._queue_closed = False
+        # Wake events of the ``wait_for_workstream`` calls blocked right now.
+        # ``_wake_blocked_waits`` sets them, so that a message the user sends
+        # (#1339), a Stop and a close end a wait at once instead of at its next
+        # heartbeat.  Registered and removed by ``_exec_wait_for_workstream``;
+        # guarded by ``_queued_lock``.
         self._wait_wakers: set[threading.Event] = set()
         # Tool error tracking: call_id → is_error for message persistence
         self._tool_error_flags: dict[str, bool] = {}
@@ -3684,7 +3356,7 @@ class ChatSession:
         self._tool_run_s: dict[str, float] = {}
         # Exact receipts retained until the normal result fold consumes them or
         # cancellation synthesis repairs the provider-issued tool-call block.
-        # This includes task-agent dispositions, definitely-unstarted NONE
+        # This includes sub-agents' dispositions, definitely-unstarted NONE
         # entries, and ordinary tool results observed on either side of Stop.
         self._cancelled_tool_results: dict[str, _CancelledToolResult] = {}
         # Preview-pane side channel: call_id → (descriptor, blob Attachment),
@@ -3692,6 +3364,9 @@ class ChatSession:
         # descriptor lands on the tool turn's meta and the blob persists
         # content-addressed against the turn; same lifecycle as the two above.
         self._tool_previews: dict[str, tuple[dict[str, Any], Attachment]] = {}
+        # The sub-agent that each ``task_agent`` call started: call_id → its ws_id.  Set when it
+        # starts, so that whatever row the call ends with names it; same lifecycle as the maps above.
+        self._agent_ws_ids: dict[str, str] = {}
         # Hostnames an executed web_fetch / open_preview request found wholly
         # private under the private-network opt-in.  Preparation must not
         # resolve a hostname, so this is what lets the repeat that refusal asks
@@ -3797,16 +3472,16 @@ class ChatSession:
         self._approval_cancel_epoch = 0
         self._generation: int = 0  # monotonic counter; orphaned threads skip cleanup
         self._generation_principals: dict[int, str] = {}
-        # The waits of open task-agent approval gates (``_agent_gate_hold``), by the generation
+        # The waits of sub-agents' open approval gates (``_agent_gate_hold``), by the generation
         # whose tool batch runs them: ``_execute_tools`` keeps a batch's entry only while the batch
         # executes.  token -> the state the gate waits in.  Guarded by ``_generation_lock``.
         self._tool_batch_gate_holds: dict[int, dict[object, str]] = {}
-        # Compaction attempts are concurrent with one another (parallel task
-        # agents) and may repeat inside one send generation. Give each attempt
-        # its own correlation id; generation remains only the publication owner.
+        # Compaction attempts may repeat inside one send generation. Give each
+        # attempt its own correlation id; generation remains only the
+        # publication owner.
         self._compaction_seq = 0
-        # Task agents and model-backed foreground tools run concurrently on the
-        # tool pool and must never publish their provider handles into
+        # The waits for sub-agents and model-backed tools run concurrently on
+        # the tool pool and must never publish their provider handles into
         # ``_cancel_stream``.  Each live child operation owns an independent
         # abort scope registered here so Stop/close can reach every stream.
         # Object tokens are unique per invocation; provider call ids are not.
@@ -3835,24 +3510,26 @@ class ChatSession:
         # the judge binds it to its provider, client and model, and doesn't judge when it can't
         # use it.  The choice lasts as long as this session object does.
         self._workstream_judge_model = workstream_judge_model
+        # The alias that judges a sub-agent's calls where neither a pick nor a setting names one.
+        self._judge_fallback = ""
+        # The session whose call a sub-agent works for.  Its judge reads there what the user said
+        # (``_judge_reads``).
+        self._above: ChatSession | None = None
         self._judge_config: JudgeConfig | None = judge_config
         if judge_config is not None and workstream_judge_model:
             self._judge_config = dataclasses.replace(judge_config, model=workstream_judge_model)
         self._judge: IntentJudge | None = None
         self._refused_judge_roles: dict[str, tuple[str, int | None, int | None]] = {}
         # The alias the intent judge last couldn't bind (``None`` once it binds or is off), and
-        # the one the person was last told about.  The main loop tells them: info raised inside a
-        # task agent never reaches the web pane.
+        # the one the person was last told about.
         self._judge_unavailable_alias: str | None = None
         self._judge_note_alias: str | None = None
         self._judge_cancel_event: threading.Event | None = None
-        # EVERY live judge generation's cancel event — the main loop's
-        # (also mirrored in the slot above, which carries the supersede
-        # semantics) plus one per sub-agent gate; parallel task agents
-        # spawn judges concurrently, and ``close()`` must be able to
-        # abort them all.  Membership is exact: added at spawn, removed
-        # by the daemon's ``done_callback``.  Own lock — spawns happen
-        # on the main worker AND agent pool threads.
+        # EVERY live judge generation's cancel event.  The latest is also in
+        # the slot above, which carries the supersede semantics; an earlier
+        # one can still run, and ``close()`` must be able to abort them all.
+        # Membership is exact: added at spawn, removed by the daemon's
+        # ``done_callback``, on its own thread.
         self._judge_cancel_events: set[threading.Event] = set()
         self._judge_events_lock = threading.RLock()
         self._judge_shutdown = False
@@ -3874,10 +3551,9 @@ class ChatSession:
         # MCP tool integration: merge external tools with built-in.
         # Persona MCP gate (lever 3) is SESSION-WIDE infrastructure intent —
         # "this workstream does not talk to MCP" — so an MCP-off persona
-        # drops the client reference outright: no merge into _tools OR
-        # _task_tools, no listeners, no resource/prompt catalogs, and the
-        # refresh callbacks stay inert (they all guard on _mcp_client).
-        # Task agents keep their native tools; only the MCP surface closes.
+        # drops the client reference outright: no merge into _tools, no
+        # listeners, no resource/prompt catalogs, and the refresh callbacks
+        # stay inert (they all guard on _mcp_client).
         # Model authentication is host infrastructure, not an MCP tool-surface
         # capability. Its independent client remains available when the persona
         # hides MCP tools, resources and prompts.
@@ -4210,7 +3886,7 @@ class ChatSession:
 
         return JudgeConfig(
             enabled=setting("judge.enabled"),
-            model=self._workstream_judge_model or setting("judge.model"),
+            model=(self._workstream_judge_model or setting("judge.model") or self._judge_fallback),
             smart_approvals=setting("judge.smart_approvals"),
             confidence_threshold=setting("judge.confidence_threshold"),
             max_context_ratio=setting("judge.max_context_ratio"),
@@ -4343,8 +4019,8 @@ class ChatSession:
         when a search backend is configured for this session. Whether one is configured is
         decided once, when the session's prompt is first composed after the session is created
         or rehydrated, and held until the next rehydration. The prompt's web search pattern and
-        policy and every request's tool list, the session's and a task agent's, read that one
-        answer, so they agree, and neither the prompt nor the tool list changes mid-conversation
+        policy and every request's tool list read that one answer, so they agree, and neither
+        the prompt nor the tool list changes mid-conversation
         when a backend is added or removed. A backend added later reaches the workstream when it
         is next rehydrated; a search on one that has gone is answered by the tool's own error.
 
@@ -4392,16 +4068,13 @@ class ChatSession:
         from turnstone.core.deadline import DeadlineCancelledError
         from turnstone.core.rerank import rerank
 
-        task_scope = _active_task_agent_cancel_scope.get()
         owner_generation = (
             origin_generation
             or _active_tool_origin_generation.get()
             or _active_commit_origin_generation.get()
         )
-        if task_scope is not None:
-            cancel_ref: Any = task_scope.cancel_ref
-        elif hasattr(self, "_cancel_event"):
-            cancel_ref = _CancelRef(self, owner_generation)
+        if hasattr(self, "_cancel_event"):
+            cancel_ref: Any = _CancelRef(self, owner_generation)
         else:  # lightweight direct seam tests/embedders
             cancel_ref = None
 
@@ -4417,8 +4090,6 @@ class ChatSession:
             # Retrieval fallbacks catch Exception. Translate the deadline seam
             # back into GenerationCancelled (a BaseException) before they can
             # mistake Stop/supersession for an endpoint outage.
-            if task_scope is not None:
-                task_scope.check()
             check_cancelled = getattr(self, "_check_cancelled", None)
             if callable(check_cancelled):
                 check_cancelled(owner_generation)
@@ -4691,11 +4362,10 @@ class ChatSession:
         :func:`_substitute_skill_args` is itself single-pass, so those
         values are never swept again.
 
-        Every invocation context routes through here — interactive load and ``task_agent``
-        sub-agents — so a skill reading ``${TURNSTONE_EFFORT}`` resolves identically wherever it
-        runs. *substitute_args* is False for capability contexts that never receive invocation args
-        (``task_agent``): there a literal ``$1`` / ``$ARGUMENTS`` is prose or shell text and is left
-        untouched, while env vars still resolve.
+        Every invocation context routes through here, so a skill reading ``${TURNSTONE_EFFORT}``
+        resolves identically wherever it runs. *substitute_args* is False for the agent of the
+        output-guard eval, which never receives invocation args: there a literal ``$1`` /
+        ``$ARGUMENTS`` is prose or shell text and is left untouched, while env vars still resolve.
         """
         context = {
             "model": self.model,
@@ -4976,7 +4646,7 @@ class ChatSession:
     def _on_mcp_tools_changed(self) -> bool:
         """Callback from MCPClientManager when the tool list changes.
 
-        Rebuilds merged tool lists and reconstructs ToolSearchManager.
+        Rebuilds the merged tool list and reconstructs ToolSearchManager.
         Called on the MCP background thread.  The work is O(n) where *n* is
         the MCP tool count — ``merge_mcp_tools`` is list concatenation and
         ``BM25Index`` construction over <50 tools completes in microseconds,
@@ -5020,7 +4690,7 @@ class ChatSession:
                 ):
                     self._mcp_projection_dirty = True
             raise
-        tools, task_tools = self._build_session_tool_lanes(mcp_tools)
+        tools = self._build_session_tools(mcp_tools)
         tools = self._rendered_agent_tool_descriptions(tools)
         tool_names = {str(tool.get("function", {}).get("name") or "") for tool in tools}
 
@@ -5054,7 +4724,6 @@ class ChatSession:
                 # actor changes, newer same-actor callbacks, and expansion
                 # commits. Readers therefore observe one coherent catalog.
                 self._tools = tools
-                self._task_tools = task_tools
                 self._tool_search = tool_search
                 self._mcp_projection_dirty = False
                 return True
@@ -5131,46 +4800,38 @@ class ChatSession:
         return "Available personas: " + "; ".join(parts) + "."
 
     def _set_session_tools(self, mcp_tools: list[dict[str, Any]]) -> None:
-        """Build this session's tool lanes from pristine bases + MCP catalog.
+        """Build this session's tools from its pristine base + MCP catalog.
 
         THE single assignment path for every fresh build of ``self._tools``
-        AND ``self._task_tools`` — kind-aware in the BASE only, so every
-        rebuild site (construction pre-read, authoritative read, catalog
-        change, MCP drop) and any future one is kind-correct by
-        construction rather than by remembering a guard:
+        — kind-aware in the BASE only, so every rebuild site (construction
+        pre-read, authoritative read, catalog change, MCP drop) and any
+        future one is kind-correct by construction rather than by
+        remembering a guard:
 
         * coordinator — ``merge_mcp_tools(COORDINATOR_TOOLS, mcp_tools)``;
           no cwd notes (no cwd-dependent tool in the base, and MCP tools
-          never carry one) and no task-agent lane.
-        * interactive — both lanes route through ``_apply_cwd_notes`` so a
-          rebuild cannot silently drop the working-dir/workspace notes by
-          assigning from the module constants directly.
+          never carry one).
+        * interactive — goes through ``_apply_cwd_notes`` so a rebuild
+          cannot silently drop the working-dir/workspace notes by assigning
+          from the module constants directly.
 
         Pass ``[]`` when there is no MCP surface (construction pre-read,
         MCP-off, disconnect): ``merge_mcp_tools`` with an empty list is a
         fresh copy of the builtin base, so the no-client and drop paths
         reproduce the fixed kind base verbatim.
         """
-        self._tools, self._task_tools = self._build_session_tool_lanes(mcp_tools)
+        self._tools = self._build_session_tools(mcp_tools)
 
-    def _build_session_tool_lanes(
-        self,
-        mcp_tools: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Derive both MCP-merged lanes without publishing either one."""
+    def _build_session_tools(self, mcp_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Derive the MCP-merged tool list without publishing it."""
         if self._kind == WorkstreamKind.COORDINATOR:
-            return merge_mcp_tools(COORDINATOR_TOOLS, mcp_tools), []
-        return (
-            self._apply_cwd_notes(merge_mcp_tools(INTERACTIVE_TOOLS, mcp_tools)),
-            self._apply_cwd_notes(merge_mcp_tools(TASK_AGENT_TOOLS, mcp_tools)),
-        )
+            return merge_mcp_tools(COORDINATOR_TOOLS, mcp_tools)
+        return self._apply_cwd_notes(merge_mcp_tools(INTERACTIVE_TOOLS, mcp_tools))
 
     def _apply_cwd_notes(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Render per-process working-dir/workspace notes into fs-tool descriptions.
 
-        Reached via ``_set_session_tools`` (interactive lane), which routes BOTH lanes
-        (``self._tools`` and the separate ``self._task_tools`` sub-agent
-        list) through here at every fresh interactive build.  Applied at
+        Reached via ``_set_session_tools`` at every fresh interactive build.  Applied at
         assignment time, so the copy cost is paid per rebuild (construction,
         MCP catalog change, MCP disconnect), never per request, and the wire
         tools block stays byte-stable for provider prompt caches (both
@@ -5226,10 +4887,6 @@ class ChatSession:
         the pristine ``TOOLS`` base) — never append to the previous render's
         output, so a list that shrinks to nothing clears rather than
         lingering stale.
-
-        task_agent lives in ``self._tools`` (the main session's tool set) —
-        not in ``self._task_tools``, which is what *sub-agents* see
-        (sub-agents don't get delegation tools to avoid infinite recursion).
         """
         self._tools = self._rendered_agent_tool_descriptions(self._tools)
 
@@ -6010,6 +5667,12 @@ class ChatSession:
             mcp.remove_prompt_listener(self._mcp_prompt_cb, user_id=self._mcp_listener_user_id)
             self._mcp_prompt_cb = None
 
+    def leave_judges_running(self) -> None:
+        """Let :meth:`close` end no judge that works on a call: its verdict is still stored."""
+        with self._judge_events_lock:
+            self._judge_cancel_events.clear()
+            self._judge_cancel_event = None
+
     def close(self) -> None:
         """Release resources (listener registrations, etc.).
 
@@ -6021,7 +5684,7 @@ class ChatSession:
         daemons burning inference for the whole join budget on every close.
         """
         # Close is a terminal publication boundary.  Linearize it before any
-        # component-specific abort: an unwinding task-agent or parent send may
+        # component-specific abort: an unwinding send or tool call may
         # still run internal cleanup, but it can no longer mutate trajectory,
         # per-turn side maps/live UI, or claim a fresh generation afterward.
         # Completed-request usage may still be recorded after this boundary:
@@ -6033,10 +5696,11 @@ class ChatSession:
             self._approval_cancel_epoch += 1
             main_stream = self._cancel_stream
             self._cancel_stream = None
-        # Direct close callers do not necessarily run cancel() first.  Close
-        # the registered foreground/compaction handle now so a blocked SDK read
-        # can unwind; a late arrival observes the terminal latch in
-        # ``_CancelRef.append`` and closes itself.
+        # Direct close callers do not necessarily run cancel() first.  Wake a
+        # blocked wait, and close the registered foreground/compaction handle
+        # now so a blocked SDK read can unwind; a late arrival observes the
+        # terminal latch in ``_CancelRef.append`` and closes itself.
+        self._wake_blocked_waits()
         if main_stream is not None:
             with contextlib.suppress(Exception):
                 main_stream.close()
@@ -6048,8 +5712,8 @@ class ChatSession:
         # The shutdown latch shares the registration lock, so a racing run is
         # either included in this snapshot or born aborted.
         self._abort_parallel_model_scopes(shutdown=True)
-        # Abort every in-flight judge daemon — with parallel task agents
-        # several sub-agent generations can be live beyond the main slot.  The
+        # Abort every in-flight judge daemon — those of earlier batches can be
+        # live beyond the slot of the latest.  The
         # shutdown latch and snapshot share the registration lock, so a racing
         # evaluator is either included here or refused before it can spawn.
         with self._judge_events_lock:
@@ -6192,9 +5856,9 @@ class ChatSession:
             # A same-generation Stop closes the live output gate, but a bounded
             # tool may have returned a real error/effect/preview disposition in
             # the race.  Stage that deterministic ledger state for cancellation
-            # synthesis (and nested task-agent consumption) while suppressing
-            # the live event.  Force successors and close reject the callback
-            # entirely through the generation/shutdown checks.
+            # synthesis while suppressing the live event.  Force successors and
+            # close reject the callback entirely through the generation/shutdown
+            # checks.
             def _publish_owned() -> None:
                 _stage_side_channels()
                 receipt = _CancelledToolResult(
@@ -6635,13 +6299,15 @@ class ChatSession:
           and latch ``_compaction_advised``.
 
         No-op below the soft threshold.  The latch is cleared by
-        :meth:`_compact_messages` and at end-of-turn.
+        :meth:`_compact_messages` and at end-of-turn.  Nothing is preserved, so after a
+        compaction the loop goes on from :meth:`_go_on_after_compaction`.
         """
         self._check_cancelled(my_generation)
         est = self._estimated_prompt_tokens()
         policy = self._compaction_policy()
         if policy.owed(est, advised=self._compaction_advised):
-            self._do_auto_compact("mid-turn", my_generation=my_generation)
+            if self._do_auto_compact("mid-turn", my_generation=my_generation):
+                self._go_on_after_compaction(my_generation)
         elif policy.over_soft(est):
 
             def _publish_advisory(durable: list[Callable[[], None]]) -> None:
@@ -6659,11 +6325,41 @@ class ChatSession:
             ):
                 raise GenerationCancelled()
 
-    def _compaction_policy(self, context_window: int | None = None) -> CompactionPolicy:
-        """Bind the shared threshold policy to one trajectory's window."""
+    def _go_on_after_compaction(self, my_generation: int) -> None:
+        """Add what the loop goes on from after a compaction that preserved nothing.
+
+        The next request would end on the summary, an assistant turn, which newer Claude models
+        refuse, and it would hold no current time: the summary replaced every time the model had
+        been given.  So an operator note says what happened.  Nobody typed it, so it is no user
+        turn, and code that looks for the user's words needs no rule for it.  A message that waits
+        in the queue was sent while the model worked and follows as one, as after a tool result.
+        """
+
+        def _publish(durable: list[Callable[[], None]]) -> None:
+            # The recall pointer goes only to a session that is offered recall: dispatch refuses
+            # a call to a tool no request offered.
+            self._append_system_turn(
+                "compaction_resume",
+                NUDGE_COMPACTION_RESUME
+                if self._tool_is_available("recall")
+                else NUDGE_COMPACTION_RESUME_NO_RECALL,
+                deferred_persistence=durable,
+                turn_time=read_clock(),
+            )
+            # What waits goes along as behind the last result of a tool batch, a watch's notice too.
+            for source, content, meta in self._collect_advisories(
+                None, "", received=None, result_index=1, result_count=1
+            ):
+                self._append_system_turn(source, content, deferred_persistence=durable, **meta)
+
+        if not self._commit_for_generation(my_generation, _publish, allow_cancelled=False):
+            raise GenerationCancelled()
+
+    def _compaction_policy(self) -> CompactionPolicy:
+        """Bind the threshold policy to this session's window."""
 
         return CompactionPolicy(
-            context_window=context_window or self.context_window,
+            context_window=self.context_window,
             auto_compact_pct=self.auto_compact_pct,
         )
 
@@ -6716,9 +6412,8 @@ class ChatSession:
         fold.  The compaction stands and its marker records both figures, so the
         card shows the shape to the operator; this puts the same shape, with the
         ratio, in the operator's logs.  Nothing else acts on it: the tool-result
-        drain already allows one estimate-driven compaction per batch, the next
-        accepted reply re-anchors the estimate on the provider's count, and the
-        task-agent loop refuses to compact twice without tool progress.
+        drain already allows one estimate-driven compaction per batch, and the
+        next accepted reply re-anchors the estimate on the provider's count.
         """
         if after_tokens >= before_tokens:
             log.warning(
@@ -6747,30 +6442,26 @@ class ChatSession:
         return min(self.tool_truncation, int(remaining_chars * _TOOL_RESULT_SHARE))
 
     def _executor_capture_chars(self) -> int:
-        """Characters a streaming executor retains at each edge of its output.
+        """Characters a streaming executor retains at each edge of its output,
+        besides the margin where the rest of a credential at a cut is found
+        (``CUT_MARGIN_CHARS``).
 
         Half the session cap, rounded up, so the two edges together can render
         any cap the result fold applies on this session and the fold stays the
-        single cut at every size while a capture never holds more than a fold
-        here could show; and never less than a task agent's guard window, so
-        an agent's head clip is never narrower than the window it was guarded
-        over.
+        single cut at every size.
         """
 
-        return max((self.tool_truncation + 1) // 2, _AGENT_GUARD_WINDOW_CHARS)
+        return (self.tool_truncation + 1) // 2
 
     def _executor_cap_estimate(self) -> int:
         """The cap an executor sizes its own output to before the fold sees it.
 
-        Inside a task agent that is the agent's own clip.  Otherwise it is the
-        fold's cap under the running allowance: an estimate, made before
-        siblings in the batch and a mid-turn compaction can move it, that an
-        executor uses to avoid producing what the fold could not admit, never
-        as the cap itself.  The fold still decides.
+        It is the fold's cap under the running allowance: an estimate, made
+        before siblings in the batch and a mid-turn compaction can move it,
+        that an executor uses to avoid producing what the fold could not
+        admit, never as the cap itself.  The fold still decides.
         """
 
-        if _active_task_agent_cancel_scope.get() is not None:
-            return _AGENT_TOOL_OUTPUT_CAP
         remaining = self._remaining_token_budget()
         return min(
             self._tool_result_truncation_limit(batch_budget_tokens=remaining),
@@ -6936,8 +6627,10 @@ class ChatSession:
         """One result's admission into the batch: the exhaustion test, decided
         once for the floor and the cut alike, its floor and the grace pool left
         after funding it, a re-fit for a tool that can shrink its result whole,
-        then the cut."""
+        then the cut.  A credential that the cut runs through is redacted here,
+        since the output guard can't recognise what is left of it."""
 
+        findings: list[OutputAssessment] = []
         exhausted = self._allowance_is_exhausted(
             output, budget_tokens=budget_tokens, maximum_chars=maximum_chars
         )
@@ -6953,7 +6646,7 @@ class ChatSession:
                 exhausted=exhausted,
             )
             if source_chars(output) > limit:
-                output = refit(output, limit)
+                output = refit(output, limit, self._message_clip(findings))
         truncation = self._truncate_output_result(
             output,
             remaining_budget_tokens=budget_tokens,
@@ -6962,6 +6655,16 @@ class ChatSession:
             exhausted=exhausted,
             marker_factory=_result_marker_factory(tool_name),
         )
+        jc = self._judge_cfg
+        if truncation.marker and jc and jc.output_guard and not isinstance(output, ControllerText):
+            redacted, at_cuts = redact_at_cuts(truncation, output, self._output_guard_patterns())
+            findings += at_cuts
+            if jc.redact_secrets:
+                truncation = redacted
+        if findings:
+            text = CutText(truncation.text)
+            text.findings = findings
+            truncation = dataclasses.replace(truncation, text=text)
         return truncation, verbatim_pool
 
     def _allowance_is_exhausted(
@@ -7159,7 +6862,7 @@ class ChatSession:
                         ),
                         Turn.user(snippet),
                     ],
-                    max_tokens=_TITLE_MAX_TOKENS,
+                    max_tokens=self.max_tokens,
                     lane=title_lane,
                     principal_id=captured_principal,
                 )
@@ -7664,6 +7367,8 @@ class ChatSession:
             self._applied_skill_id = config["applied_skill_id"]
         if "applied_skill_version" in config:
             self._applied_skill_version = scalars.skill_version
+        if not self._is_sub_agent:
+            self._sub_agent_prompt = config.get(_SUB_AGENT_TASK_CONFIG_KEY, "")
         if "applied_skill_content" in config:
             self._applied_skill_content = config["applied_skill_content"]
         if "skill" in config or "template" in config:
@@ -7687,6 +7392,40 @@ class ChatSession:
         self._init_system_messages()
         self._activate_token_calibration(self._primary_lane())
         self._save_config()
+
+    def become_sub_agent(self, task: SubAgentTask) -> None:
+        """Make this new session that of the sub-agent for *task*, before its turn starts.
+
+        Only the settings are saved, so a copy of the sub-agent is an ordinary chat, and the task,
+        so that the copy's judge doesn't take it for the user's words.  The task is no setting:
+        what takes the settings over begins with a message of its own.
+        """
+        self._is_sub_agent = True
+        self._sub_agent_prompt = task.prompt
+        self._notify_budget = task.notify_budget
+        self._output_guard_judge_rl = task.guard_budget
+        self._title_generated = True
+        self._reply_ws_id = task.reply_ws_id
+        self._workstream_judge_model = task.judge_model
+        self._judge_fallback = task.judge_fallback
+        self._above = task.above
+        if self._judge_config is not None:
+            # What a session without a settings store reads.
+            self._judge_config = dataclasses.replace(
+                self._judge_config,
+                model=task.judge_model or self._judge_config.model or task.judge_fallback,
+            )
+        if task.watch_runner is not None:
+            # Nothing to wake it with: it has one turn, which reads what its watches find.
+            self.set_watch_runner(task.watch_runner)
+        self.adopt_settings(task.settings)
+        # As its row has it, or the two would differ in the copy.
+        saved = {_SUB_AGENT_TASK_CONFIG_KEY: sanitize_text(task.prompt) or ""}
+        save_workstream_config(self._ws_id, saved, lease=self.write_fence())
+        if task.comment:
+            self.queue_message(
+                task.comment, turn_principal_id=task.principal_id, priority=PRIORITY_APPROVAL
+            )
 
     def _nudges_enabled(self, nudge_type: str) -> bool:
         """Config gate + required-tool visibility for ADVICE nudges.
@@ -7808,26 +7547,6 @@ class ChatSession:
     def _system_messages_for_lane(self, caps: ModelCapabilities) -> list[dict[str, Any]]:
         """Return the cached prefix plus additions required by *caps*."""
         return self._system_messages_with_lane_additions(self.system_messages, caps)
-
-    @staticmethod
-    def _render_prompt_components(
-        components: tuple[_PromptComponent, ...],
-        capabilities: frozenset[str],
-    ) -> list[dict[str, Any]]:
-        """Project tagged fragments into the single provider system block."""
-        parts = [
-            component.content
-            for component in components
-            if component.required_capabilities <= capabilities and component.content
-        ]
-        return [{"role": "system", "content": "\n\n".join(parts)}] if parts else []
-
-    def _agent_system_messages_for_capabilities(
-        self,
-        capabilities: frozenset[str],
-    ) -> list[dict[str, Any]]:
-        """Render the task-agent prefix for an explicit capability set."""
-        return self._render_prompt_components(self._agent_prompt_components, capabilities)
 
     def _load_bound_memory_index(self) -> dict[str, Any] | None:
         """Load this workstream's immutable index without creating one."""
@@ -7987,19 +7706,9 @@ class ChatSession:
         snapshot: dict[str, Any],
     ) -> _SystemPrefixPlan:
         """Attach exact candidate bytes without performing any storage reads."""
-        components = (
-            *plan.agent_prompt_components,
-            _PromptComponent(
-                str(snapshot["content"]),
-                required_capabilities=frozenset({"memory"}),
-            ),
-        )
-        rendered = self._render_prompt_components(components, frozenset({"memory"}))
-        return dataclasses.replace(
-            plan,
-            agent_prompt_components=components,
-            system_messages=[*rendered, *plan.system_messages[1:]],
-        )
+        head, *rest = plan.system_messages
+        head = {**head, "content": f"{head['content']}\n\n{snapshot['content']}"}
+        return dataclasses.replace(plan, has_memory_index=True, system_messages=[head, *rest])
 
     @contextlib.contextmanager
     def _memory_index_commit_context(
@@ -8049,7 +7758,7 @@ class ChatSession:
             ) = shared_state
             self._memory_index_snapshot = snapshot
             self._system_prefix_signature = plan.memory_signature
-            self._agent_prompt_components = plan.agent_prompt_components
+            self._prefix_has_memory_index = plan.has_memory_index
             self.system_messages = plan.system_messages
             self._system_prefix_dirty = False
             if prefix_changed:
@@ -8115,10 +7824,7 @@ class ChatSession:
             )
             return
         snapshot = self._load_bound_memory_index()
-        if snapshot is not None and any(
-            component.required_capabilities == frozenset({"memory"})
-            for component in self._agent_prompt_components
-        ):
+        if snapshot is not None and self._prefix_has_memory_index:
             self._ensure_system_prefix_fresh(
                 principal_id=principal_id,
                 origin_generation=my_generation,
@@ -8227,11 +7933,11 @@ class ChatSession:
         planned_shared = self._shared_workstream or any(s != owner for s in planned_senders)
         # -- Developer message --
         # Compose system message from modular components.  The name set is the session's
-        # catalog, run through the persona visibility filter (levers 2+4), less ``web_search``
-        # when nothing can run it (the answer that also keeps the tool out of a request's tool
-        # list).  The TOOLS block shows a pattern only while every tool it names is in the set
-        # and self-suppresses on an empty envelope, tool-gated policies drop with their tool,
-        # and the memory-tool advisory below disappears when the persona hides ``memory``.
+        # catalog, run through the persona visibility filter (levers 2+4), less ``web_search`` and
+        # ``task_agent`` where nothing can run them (the answers that also keep them out of a
+        # request's tool list).  The TOOLS block shows a pattern only while every tool it names is
+        # in the set and self-suppresses on an empty envelope, tool-gated policies drop with their
+        # tool, and the memory-tool advisory below disappears when the persona hides ``memory``.
         # A request's tool list is narrower in two ways this set does not follow: the two MCP
         # tools ``read_resource`` and ``use_prompt`` are sent only while a server offers
         # resources or prompts, and tool search holds MCP tools back until they are loaded.
@@ -8252,6 +7958,8 @@ class ChatSession:
                 self._search_backend_decided = self._search_backend_configured()
             if not self._web_search_available(caps):
                 tool_names -= {"web_search"}
+        if self._sub_agents is None:
+            tool_names -= {"task_agent"}
         # Load DB prompt policies if storage is available
         db_policies: list[dict[str, Any]] = []
         try:
@@ -8289,6 +7997,7 @@ class ChatSession:
             # CONTEXT / TOOLS / POLICIES keep composing, so mandatory
             # prompt policies ride on top of every persona.
             base_override=self._persona_prompt or None,
+            sub_agent=self._is_sub_agent,
         )
         dev_parts = [composed]
         # Operator-instruction trust anchor — declared only on the fold path.
@@ -8413,45 +8122,29 @@ class ChatSession:
             dev_parts.append("")
             dev_parts.append(self.instructions)
         index_required = self._persona_memory and "memory" in tool_names
-        base_system_messages = [{"role": "system", "content": "\n".join(dev_parts)}]
-        new_agent_prompt_components: tuple[_PromptComponent, ...] = (
-            _PromptComponent(str(base_system_messages[0]["content"])),
-        )
-        if index_required and bound_memory_index is not None:
-            new_agent_prompt_components = (
-                new_agent_prompt_components[0],
-                _PromptComponent(
-                    str(bound_memory_index["content"]),
-                    required_capabilities=frozenset({"memory"}),
-                ),
-            )
-        new_system_messages = self._render_prompt_components(
-            new_agent_prompt_components,
-            frozenset({"memory"}) if index_required else frozenset(),
-        )
-        # Agent prefix: the identity system block only (snapshotted BEFORE the
-        # skill block below) — a task_agent supplies its own persona identity
-        # and any skill as capability (see _exec_task), so the parent's applied
-        # skill no longer leaks into the sub-agent base.
+        new_system_messages = [{"role": "system", "content": "\n".join(dev_parts)}]
         # Applied-skill body rides its own capability message, off the cached
         # identity prefix (see skill_context above).
         if skill_context:
             new_system_messages.append({"role": "user", "content": skill_context})
 
-        return _SystemPrefixPlan(
+        plan = _SystemPrefixPlan(
             composition_epoch=composition_epoch,
             memory_signature=memory_access.signature,
             shared_state=shared_state_plan,
-            agent_prompt_components=new_agent_prompt_components,
+            has_memory_index=False,
             system_messages=new_system_messages,
         )
+        if index_required and bound_memory_index is not None:
+            return self._attach_memory_index_to_plan(plan, bound_memory_index)
+        return plan
 
     def _install_system_prefix_plan_locked(self, plan: _SystemPrefixPlan) -> None:
         """Install *plan* while generation and prefix publication locks are held."""
         prefix_changed = self.system_messages != plan.system_messages
         self._apply_shared_state_plan(*plan.shared_state)
         self._system_prefix_signature = plan.memory_signature
-        self._agent_prompt_components = plan.agent_prompt_components
+        self._prefix_has_memory_index = plan.has_memory_index
         self.system_messages = plan.system_messages
         self._system_prefix_dirty = False
         if prefix_changed:
@@ -9002,9 +8695,11 @@ class ChatSession:
 
         # Peek before building parts: PDF rendering is expensive, while a memo
         # hit already has the description needed by the primary model.
+        reply_limit = resolve_output_budget(binding, self._config_store)
         text = describe_peek(
             principal_id=effective_principal,
             binding=binding,
+            max_tokens=reply_limit,
             content_hash=content_hash,
         )
         if text is None:
@@ -9018,6 +8713,7 @@ class ChatSession:
             )
             text = describe_cached(
                 binding=binding,
+                max_tokens=reply_limit,
                 principal_id=effective_principal,
                 content_hash=content_hash,
                 parts=built_parts,
@@ -9364,37 +9060,6 @@ class ChatSession:
         structured = self._prepare_wire_structure(messages, caps=caps)
         return repair_wire_messages(structured)
 
-    def _prepare_task_agent_wire(
-        self,
-        messages: list[dict[str, Any]],
-        lane: ModelLane,
-    ) -> list[dict[str, Any]]:
-        """A task agent's ``prepare_wire``: fence declaration, then lowering.
-
-        The agent's system prompt is composed once from the primary lane's
-        posture, so it declares the operator fence only when the primary
-        folds.  The agent's own lane can fold when the primary does not, and
-        its output-guard advisories would then arrive in a fence its prompt
-        never declared, reading like the injections they warn about.  The
-        main loop adds the missing declaration per serving lane
-        (``_system_messages_for_lane``); this is the task agent's equivalent,
-        limited to the fence declaration because the agent's tool set is
-        fixed and the tool-search hint does not apply.
-        """
-        caps = require_lane_capabilities(lane)
-        declaration = self._operator_prompt_addition(caps)
-        head = messages[0] if messages else None
-        if (
-            declaration
-            and head is not None
-            and head.get("role") == "system"
-            and not head.get("_source")
-            and isinstance(head.get("content"), str)
-            and declaration not in head["content"]
-        ):
-            messages = [{**head, "content": f"{head['content']}\n\n{declaration}"}, *messages[1:]]
-        return self._prepare_lowered_wire_messages(messages, caps=caps)
-
     def _emit_state(
         self,
         state: str,
@@ -9479,25 +9144,24 @@ class ChatSession:
             self.ui.on_state_change(state)
 
     @contextlib.contextmanager
-    def _agent_gate_hold(self, item: dict[str, Any], origin_generation: int) -> Iterator[None]:
-        """Let one task-agent approval gate move the workstream state while it waits.
+    def _agent_gate_hold(self, origin_generation: int) -> Iterator[Callable[[str | None], bool]]:
+        """Let one sub-agent's approval gates move this workstream's state while they wait.
 
-        Stamps *item* with the ``_publish_gate_state`` its gate calls where it waits: ``evaluation``
-        before a Smart Approvals wait, ``attention`` before a person decides.  The main loop's stamp
-        publishes that state directly, but parallel task agents run their gates at once, and one
-        card resolving would repaint the workstream ``running`` while a sibling's card still waited.
-        So each call records the wait as this gate's hold, and the workstream shows the strongest
-        open hold, ``attention`` over ``evaluation``.  Leaving the block removes the stamp and drops
-        the hold; dropping the last one publishes ``running`` again.
+        Yields the hold, which is called with the state that the sub-agent waits in,
+        ``evaluation`` for a Smart Approvals wait or ``attention`` for a person's decision, and with
+        ``None`` once it goes on.  A repeat changes nothing, and ``False`` says that the batch is
+        over.  Parallel sub-agents ask at once, and one answer must not repaint the workstream
+        ``running`` while a sibling's card still waits.  So each has a hold of its own, and the
+        workstream shows the strongest open one, ``attention`` over ``evaluation``.  Leaving the
+        block drops the hold; dropping the last one publishes ``running`` again.
 
-        Holds belong to the tool batch that runs the task agent (``_tool_batch_gate_holds``), and
+        Holds belong to the tool batch that runs the call (``_tool_batch_gate_holds``), and
         the workstream is ``running`` while that batch executes.  A gate with no executing batch
-        moves no state, so a task agent that outlived its batch could never leave a finished turn
+        moves no state, so a sub-agent that outlived its batch could never leave a finished turn
         showing ``running``.  A hold changes and publishes in one commit fenced to
         *origin_generation*, so the state always matches the open holds and a Stop or successor
-        is never repainted.  A refused publish raises ``GenerationCancelled``, as the main loop's
-        stamp does; a refused release still drops the hold but publishes nothing, since the
-        cancellation path publishes the state.
+        is never repainted.  A refused release still drops the hold but publishes nothing, since
+        the cancellation path publishes the state.
         """
         token = object()
 
@@ -9521,15 +9185,9 @@ class ChatSession:
 
             return self._commit_for_generation(origin_generation, _commit, allow_cancelled=False)
 
-        def _publish(state: str) -> None:
-            if not _commit_hold(state):
-                raise GenerationCancelled()
-
-        item["_publish_gate_state"] = _publish
         try:
-            yield
+            yield _commit_hold
         finally:
-            item.pop("_publish_gate_state", None)
             if not _commit_hold(None):
                 # Refused: the cancellation path publishes the state, but the hold still goes, so
                 # no sibling's release can count it.
@@ -9712,9 +9370,10 @@ class ChatSession:
     def ensure_error_recorded(self, exc: BaseException) -> None:
         """Idempotently route a fatal exception through :meth:`_record_fatal_error`.
 
-        FRESH-SESSION USE ONLY.  The sole caller is the initial-message worker
-        ``_run_initial`` (server.py), which runs on a factory-fresh session's
-        FIRST send.  The idempotency guard is ``_has_persisted_error``, which is
+        FRESH-SESSION USE ONLY.  Its callers, the initial-message worker
+        ``_run_initial`` (server.py) and a sub-agent's one worker
+        (sub_agents.py), run on a factory-fresh session, and their FIRST failure
+        ends them.  The idempotency guard is ``_has_persisted_error``, which is
         **session-lifetime** — cleared only by an ``idle``/``running`` state
         emission, NOT per turn — so it distinguishes "send already recorded THIS
         turn's error" from "not yet recorded" only when no prior turn could have
@@ -9794,6 +9453,8 @@ class ChatSession:
         if isinstance(exc, ModelTurnLocalError):
             if isinstance(exc.__cause__, _MemoryIndexContextError):
                 return str(exc.__cause__)
+            return str(exc)
+        if isinstance(exc, _ToolTurnLimitError):
             return str(exc)
         context_overflow = is_context_overflow(exc)
         exc = completion_cause(exc)
@@ -10004,18 +9665,18 @@ class ChatSession:
         — the same operator/registry-resolved value the main turn uses — rather
         than a hard-coded constant: utility calls should not silently override an
         explicit ``[models.*]`` temperature. ``use_session_temperature=False``
-        leaves it unset for a distinct task-agent lane, allowing that lane's own
+        leaves it unset for a lane of another alias, allowing that lane's own
         model configuration or backend default to apply instead of borrowing the
-        parent workstream's setting. ``reasoning_effort`` ``None``
+        workstream's setting. ``reasoning_effort`` ``None``
         inherits the lane's full assignment scheme (operator rungs → model
         definition → omit) with NO code-supplied default: a code-chosen
         effort is an unvetted token on local vocabularies and can flip
-        template thinking toggles the operator never engaged.  These calls
-        run inside small token budgets, so on thinking models the operator
-        must budget effort via the alias/model definition — an unbounded
-        thinking pass consuming the whole budget surfaces as the documented
-        empty-content signature (#676), and the max_tokens here are sized
-        generously for exactly that reason.  A caller that already captured a
+        template thinking toggles the operator never engaged.  A title takes
+        the session's own reply limit and a web_fetch extraction its own
+        budget; on thinking models the operator budgets effort via the
+        alias/model definition, and a thinking pass that uses the whole limit
+        still surfaces as the documented empty-content signature (#676).  A
+        caller that already captured a
         session-model lane can inherit its frozen operator sampling knobs;
         callers without such a snapshot relay any user-facing override
         explicitly.  Extra params resolve inside the lane from the same single config
@@ -10043,9 +9704,8 @@ class ChatSession:
 
         A held session refuses here (:meth:`_raise_if_held`), whichever lane
         the call names.  The session's own lane is a stand-in while held; a
-        call on another alias (a task agent's compaction, a web_fetch read on
-        ``tools.web_fetch_alias`` or a task agent's alias) is refused all the
-        same.
+        call on another alias (a web_fetch read on ``tools.web_fetch_alias``) is
+        refused all the same.
         """
         self._raise_if_held()
         lane = lane or self._primary_lane()
@@ -10072,9 +9732,9 @@ class ChatSession:
             # The abort seam (default None): compaction passes a fresh
             # per-attempt _CancelRef so a user Stop closes the in-flight
             # summary HTTP stream instead of waiting it out.  Title-gen
-            # keeps None (not user-cancellable).  Task-agent and foreground
-            # parallel web-fetch calls each pass an independent
-            # StreamAbortRef that never publishes into the main stream slot.
+            # keeps None (not user-cancellable).  Parallel web-fetch calls
+            # each pass an independent StreamAbortRef that never publishes
+            # into the main stream slot.
             cancel_ref=cancel_ref,
             acting_principal_id=effective_principal_id,
             resolve_attachments=resolve_attachments,
@@ -10085,8 +9745,8 @@ class ChatSession:
     def _record_aux_usage(self, usage: UsageInfo | None, *, model: str | None = None) -> None:
         """Persist token usage for a non-streaming auxiliary completion.
 
-        Title generation, compaction, web-fetch summarisation, task
-        sub-agents, and the intent and output-guard judges all run outside
+        Title generation, compaction, web-fetch summarisation, and the
+        intent and output-guard judges all run outside
         the streaming ``on_status`` accounting path; without this their
         spend never reaches the usage dashboard. Delegates to the UI's
         ``on_aux_usage`` hook (which owns the storage write + any node
@@ -10094,10 +9754,10 @@ class ChatSession:
         usage through ``on_status``.
 
         ``model`` defaults to the session model (utility calls share it);
-        sub-agent and judge callers pass their own model so per-model
+        judge callers pass their own model so per-model
         attribution stays accurate. The hook is looked up defensively —
         minimal UI stubs (some tests, replay shims) predate it and should
-        skip recording rather than crash a title-gen or sub-agent turn.
+        skip recording rather than crash a title-gen turn.
         """
         if usage is None:
             return
@@ -10245,6 +9905,18 @@ class ChatSession:
                     ]
                 tools = tools + [tool_search.get_search_tool_definition()]
 
+        tools = self._without_unusable_tools(tools, caps)
+        # Last of all, once the list is final: text a description marks ``only_with_tool``
+        # is removed where a gate above took that tool out.
+        return drop_text_for_absent_tools(self._apply_persona_visibility(tools))
+
+    def _without_unusable_tools(
+        self, tools: list[dict[str, Any]], caps: ModelCapabilities
+    ) -> list[dict[str, Any]]:
+        """*tools* without the built-in ones that nothing connected here can serve."""
+        if self._sub_agents is None:
+            tools = _without_tool(tools, "task_agent")
+
         # Gate web_search: only include when the provider or a backend can run it
         if not self._web_search_available(caps):
             tools = _without_tool(tools, "web_search")
@@ -10261,10 +9933,60 @@ class ChatSession:
             self._mcp_effective_user_id
         ):
             tools = _without_tool(tools, "use_prompt")
+        return tools
 
-        # Last of all, once the list is final: text a description marks ``only_with_tool``
-        # is removed where a gate above took that tool out.
-        return drop_text_for_absent_tools(self._apply_persona_visibility(tools))
+    def _held_tool_names(self) -> frozenset[str]:
+        """The tools this session has itself: those it is offered, and those its own tool search
+        can still load. A tool that an operator revoked is not among them."""
+        tools = list(self._get_active_tools() or [])
+        # Read once: an MCP catalog refresh on another thread can replace or drop the manager.
+        tool_search = self._tool_search
+        if tool_search and "tool_search" not in self._revoked_tools:
+            tools += tool_search.get_deferred_tools()
+        return frozenset(
+            name
+            for tool in tools
+            if (name := tool.get("function", {}).get("name")) and name not in self._revoked_tools
+        )
+
+    def _tools_added_by(self, snap: PersonaSnapshot | None, model: str | None) -> str:
+        """The tools that a sub-agent under *snap* on *model* has and this session has not, as a
+        card lists them; ``""`` when there are none.
+
+        A session without MCP doesn't know the catalog, so there they are named together. As
+        every list of a persona's tools does, this one leaves out those that come with another.
+        """
+        shown = snap.tools if snap else None
+        mcp, memory = (snap.mcp, snap.memory) if snap else (True, True)
+        searches = shown is None or "tool_search" in shown
+        held = self._held_tool_names()
+
+        def brings(name: str) -> bool:
+            if name in held or (name == "memory" and not memory):
+                return False
+            if _is_mcp_surface_tool(name) and not mcp:
+                return False
+            return shown is None or name in shown or (searches and name not in BUILTIN_TOOL_NAMES)
+
+        lane = self._primary_lane()
+        if self._registry and model and model != self._model_alias:
+            # The provider of another model may search the web by itself.
+            lane = resolve_model_binding(
+                self._registry, model, config_store=self._config_store
+            ).lane
+        usable = self._without_unusable_tools(self._tools, require_lane_capabilities(lane))
+        names = [tool.get("function", {}).get("name", "") for tool in usable]
+        added = without_companion_tools([name for name in names if brings(name)])
+        if len(added) > _ADDED_TOOLS_NAMED:
+            rest = len(added) - _ADDED_TOOLS_NAMED
+            added = [*added[:_ADDED_TOOLS_NAMED], f"and {rest} more"]
+        if (
+            mcp
+            and not self._persona_mcp
+            and (searches or any(map(_is_mcp_surface_tool, shown or ())))
+        ):
+            added.append("MCP tools")
+        return ", ".join(added)
 
     def _natively_loaded_tool_names(self) -> frozenset[str]:
         """Tools that a provider-native tool search in the replayed history loaded.
@@ -10338,6 +10060,17 @@ class ChatSession:
         if not self._health_registry or not self._registry or not self._model_alias:
             return None
         return self._health_registry.get_tracker_for_alias(self._registry, self._model_alias)
+
+    def _taken_call_ids(self) -> set[str]:
+        """Every id that a tool call of this workstream has had, for telling a repeated one.
+
+        Not from ``messages``: a compaction, ``/clear`` and a crash leave calls out of them that
+        ``/history`` still shows, and a rewind leaves the verdicts of the calls it takes back.
+        A failed read ends the turn: the reply would be saved with an id that is another call's.
+        """
+        if self._call_ids is None:
+            self._call_ids = get_storage().list_tool_call_ids(self._ws_id)
+        return self._call_ids
 
     def _primary_model_turn(
         self,
@@ -10490,6 +10223,7 @@ class ChatSession:
                     max_tokens=self.max_tokens,
                     deferred_names=deferred_names,
                     prepare_wire=prepare_wire,
+                    taken_call_ids=self._taken_call_ids,
                     admit_request=functools.partial(
                         self._admit_memory_index_request,
                         my_generation=my_generation,
@@ -10716,11 +10450,15 @@ class ChatSession:
             self._cancel_event.set()
         return True
 
-    def cancel(self) -> None:
+    def cancel(self, principal_id: str = "") -> None:
         """Request cancellation of the current generation.
 
         Thread-safe — may be called from any thread (e.g. an HTTP handler)
         while the worker thread is inside ``send()``.
+
+        *principal_id* is the person who asked for it, where one is known.  The Stop goes on to the
+        sub-agents under their name, and what each of those was still asking is stored as denied by
+        them.
         """
         # Stop owns one generation transition.  Set its event and snapshot
         # every generation-scoped handle before a force successor can claim
@@ -10746,11 +10484,17 @@ class ChatSession:
             with self._procs_lock:
                 procs = list(self._active_procs)
 
-        # Parallel task agents and foreground model-backed tools own
-        # independent provider streams. Abort only the fixed predecessor
+        # A ``wait_for_workstream`` has no handle to close: woken, it finds the
+        # event set above and raises.  This needs no snapshot, as a successor's
+        # wait that it reaches only looks at its children once more.
+        self._wake_blocked_waits()
+        # The waits for sub-agents and model-backed tools own scopes of
+        # their own. Abort only the fixed predecessor
         # snapshot; late registrations observe its already-set event and are
         # born aborted, while successor registration starts after this sweep.
         for scope in parallel_scopes:
+            if principal_id:
+                scope.stopped_by = principal_id
             scope.abort()
         # Explicit Stop cancels every live intent batch regardless of the
         # cancel-on-approval preference: that setting governs a normal gate
@@ -10819,13 +10563,6 @@ class ChatSession:
         """Raise ``GenerationCancelled`` if cancellation has been requested
         or if this thread belongs to an orphaned generation (force cancel).
         """
-        # A task-agent run retains the parent generation's cancellation event
-        # even after force-cancel installs a successor event on the session.
-        # Check that run-local scope first so child tools and helpers cannot
-        # resume against the successor's clear event.
-        task_agent_scope = _active_task_agent_cancel_scope.get()
-        if task_agent_scope is not None and task_agent_scope.aborted:
-            raise GenerationCancelled()
         if self._cancel_event.is_set():
             raise GenerationCancelled()
         if _generation_superseded(self, my_generation):
@@ -10835,11 +10572,10 @@ class ChatSession:
         """Fence generation-owned work against Stop, force-successor, and close.
 
         This deliberately does not dispatch through ``_check_cancelled``. That later cooperative
-        probe is an established lightweight-session test seam and also includes task-agent-local
-        cancellation. Pre-turn setup and tool-result admission need the narrower, non-overridable
-        session ownership invariant: once a generation loses its event, number, or publication
-        latch it may not bind an actor, refresh configuration, admit a user row, or admit the
-        results of the tools it ran.
+        probe is an established lightweight-session test seam. Pre-turn setup and tool-result
+        admission need the non-overridable session ownership invariant: once a generation loses
+        its event, number, or publication latch it may not bind an actor, refresh configuration,
+        admit a user row, or admit the results of the tools it ran.
         """
 
         if (
@@ -10950,6 +10686,7 @@ class ChatSession:
             self._tool_status.clear()
             self._tool_run_s.clear()
             self._tool_previews.clear()
+            self._agent_ws_ids.clear()
             self._cancelled_tool_results.clear()
             if principal_id is not None:
                 self._generation_principals[generation] = principal_id
@@ -11560,6 +11297,7 @@ class ChatSession:
         effect_status: str | None,
         projection_safe: bool,
         attachments: list[dict[str, Any]] | None = None,
+        agent_ws_id: str = "",
     ) -> int | None:
         """Publish one accepted TOOL row or request exceptional repair.
 
@@ -11587,6 +11325,7 @@ class ChatSession:
                             preview=preview,
                             effect_status=effect_status,
                             **({"attachments": attachments} if attachments else {}),
+                            **({"agent_ws_id": agent_ws_id} if agent_ws_id else {}),
                         )
                     )
                     if event_id is not None:
@@ -11879,7 +11618,7 @@ class ChatSession:
             self._soft_close_preparing = True
 
         # Use the complete cooperative cancellation path so provider streams,
-        # tool subprocesses, judges, and task-agent scopes all receive the
+        # tool subprocesses, judges, and sub-agents all receive the
         # close edge. Fresh claims remain fenced by the preparing latch while
         # cancel() briefly reacquires the transition lock.
         try:
@@ -11985,6 +11724,7 @@ class ChatSession:
                         "Force-cancelled before the tool outcome could be observed.",
                         deferred_persistence=durable,
                         structural_generation=debt.generation,
+                        stopped=True,
                     )
                 except BaseException:
                     # Force installed a fresh generation event above. If its
@@ -12307,11 +12047,6 @@ class ChatSession:
         backoff on this class: a hand-rolled ``time.sleep`` backoff is
         Stop-blind and burns the full delay plus one more model call.
         """
-        task_agent_scope = _active_task_agent_cancel_scope.get()
-        if task_agent_scope is not None:
-            task_agent_scope.backoff_or_cancelled(delay)
-            self._check_cancelled(my_generation)
-            return
         if self._cancel_event.wait(delay):
             raise GenerationCancelled() from None
         self._check_cancelled(my_generation)
@@ -12350,7 +12085,6 @@ class ChatSession:
         send_id: str | None = None,
         *,
         from_wake: bool = False,
-        source: str | None = None,
         deferred_persistence: list[Callable[[], None]] | None = None,
         sender_user_id: str | None = None,
         client_send_ids: tuple[str, ...] = (),
@@ -12381,7 +12115,6 @@ class ChatSession:
                     attachments,
                     send_id=send_id,
                     from_wake=from_wake,
-                    source=source,
                     deferred_persistence=durable,
                     sender_user_id=sender_user_id,
                     client_send_ids=client_send_ids,
@@ -12434,22 +12167,16 @@ class ChatSession:
             # delivered while a wake is in flight, NOT synthetic, so
             # they must not inherit the wake tag.
             user_msg["_source"] = self._wake_source_tag
-        elif source:
-            # Provenance for other self-prompted turns (e.g. the post-compaction
-            # auto-resume): marks the turn for audit / replay / UI so it isn't
-            # mistaken for real user input.  Stripped at the sanitize boundary.
-            user_msg["_source"] = source
         # Per-message sender identity for shared-workstream attribution.
         # Stamp genuine user turns with the ACTING user — the turn initiator
         # bound by ``bind_acting_user`` (owner fallback for CLI/eval/internal).
-        # Synthetic turns (wake, compaction-resume, advisory) carry a ``_source``
-        # / ``from_wake`` and stay unstamped so they never get a speaker label.
+        # A wake's synthetic turn stays unstamped so it never gets a speaker label.
         # Rides the wire-invisible ``_sender`` side channel and, below, the
         # persisted ``meta`` column so history replay re-attributes correctly.
         effective_sender = (
             (self._mcp_effective_user_id or "") if sender_user_id is None else sender_user_id
         )
-        sender = "" if (from_wake or source) else effective_sender.strip()
+        sender = "" if from_wake else effective_sender.strip()
         if sender:
             user_msg["_sender"] = sender
         user_msg["_time"] = turn_time.to_meta()
@@ -12677,6 +12404,7 @@ class ChatSession:
         content: str,
         *,
         deferred_persistence: list[Callable[[], None]] | None = None,
+        turn_time: TurnTime | None = None,
         **meta: Any,
     ) -> None:
         """Append a first-class operator-context system turn and persist it.
@@ -12709,6 +12437,11 @@ class ChatSession:
         and the live ``on_system_turn`` SSE hook — so a reconnecting tab and a
         live mirror both rebuild the same per-kind bubble.  It is stripped before
         the LLM wire (``_source_meta`` is a ``_``-prefixed key).
+
+        *turn_time* is for a turn the loop goes on from, where a user turn would bring
+        the time, and for the notices of a wake, whose own turn has no text for a summary
+        to keep.  Like a user turn's it is a fact on the turn and in the row's ``meta``,
+        not one of the per-kind fields.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -12717,14 +12450,18 @@ class ChatSession:
                     source,
                     content,
                     deferred_persistence=durable,
+                    turn_time=turn_time,
                     **meta,
                 ),
             )
             return
         turn = make_system_turn(source, content, **meta)
+        row_meta = dict(meta)
+        if turn_time is not None:
+            turn["_time"] = row_meta[TURN_TIME_META_KEY] = turn_time.to_meta()
         system_turn = turn_from_dict(turn)
         token_estimate = max(1, int(self._msg_char_count(turn) / self._chars_per_token))
-        meta_json = json.dumps(meta) if meta else None
+        meta_json = json.dumps(row_meta) if row_meta else None
         persist_ws_id = self._ws_id
         persist_fence = self.write_fence()
         commit_key = uuid.uuid4().hex
@@ -12891,8 +12628,8 @@ class ChatSession:
         *offer* is the offer of the request the model was answering, which rides the result that
         carried the call (``ModelTurnResult.offer``). :meth:`_prepare_tool` refuses a call that
         names a tool outside it. This is the way into dispatch: every loop that executes a
-        model's tool calls enters here (the main loop and the eval loop through
-        :meth:`_execute_tools`, a task agent directly). The offer is handed down as a required
+        model's tool calls enters here (the main loop and the eval loop, through
+        :meth:`_execute_tools`). The offer is handed down as a required
         argument, so no method below can be called without one. Anything but an offer is
         refused here, ahead of the batch's exception shield, so that a caller's mistake is not
         turned into one call's error result.
@@ -13071,7 +12808,8 @@ class ChatSession:
         recompose_out: list[bool] = []
 
         def _publish(durable: list[Callable[[], None]]) -> None:
-            self._notify_count = 0
+            if not self._is_sub_agent:
+                self._notify_budget = threading.Semaphore(self._NOTIFICATIONS_PER_TURN)
             if not from_wake:
                 # A real user send starts a fresh abandonment/advisory cycle;
                 # wake-generated sends deliberately preserve the latch.
@@ -13120,6 +12858,16 @@ class ChatSession:
                 )
                 became_shared = bool(shared_out and shared_out[0])
             self._emit_pending_user_nudges(deferred_persistence=durable)
+            if not from_wake and self._find_turn_boundaries()[-1:] == [
+                self._task_at(self.messages)
+            ]:
+                # What a person typed when they approved a sub-agent's start goes along with its
+                # task, as a message that waits does behind a tool result: a condition holds from
+                # the start, also when a copy of the sub-agent retries the task.
+                for source, content, meta in self._collect_advisories(
+                    None, "", received=None, result_index=1, result_count=1
+                ):
+                    self._append_system_turn(source, content, deferred_persistence=durable, **meta)
 
             self._wire_part_cache = wire_part_cache
             self._generation_principals[my_generation] = turn_principal_id
@@ -13312,6 +13060,8 @@ class ChatSession:
             # legitimate compaction on the NEXT send.  Dying with the call
             # frame is the reset.
             zero_budget_compact_attempts = 0
+            max_tool_turns = self.agent_max_turns if self._is_sub_agent else -1
+            tool_turns = 0
             while True:
                 self._check_cancelled(my_generation)
                 # Wire preparation and the debug dump live in the streaming
@@ -13380,7 +13130,9 @@ class ChatSession:
                                 # generation's history after a force-cancel started
                                 # a newer one — the same race every other compaction
                                 # site already guards.
-                                self._compact_messages(auto=True, my_generation=my_generation)
+                                compacted = self._compact_messages(
+                                    auto=True, my_generation=my_generation
+                                )
                             except ModelTurnLocalError:
                                 raise
                             except Exception:
@@ -13393,6 +13145,8 @@ class ChatSession:
                                     exc_info=True,
                                 )
                                 raise ctx_err from None
+                            if compacted:
+                                self._go_on_after_compaction(my_generation)
                             if not self._publish_for_generation(
                                 my_generation,
                                 self.ui.on_thinking_start,
@@ -13498,14 +13252,26 @@ class ChatSession:
 
                     # The turn's cost toward the next request: the exact completion
                     # count plus the lane's recorded count toward the provider the
-                    # next request goes to (the one rule the task-agent estimator
-                    # applies too).
+                    # next request goes to.
                     assistant_token_estimate = accepted_turn_tokens(
                         completed_result.turn,
                         completion_tokens=self._assistant_pending_tokens,
                         measure=bound.measure,
                         chars_per_token=self._chars_per_token,
                     )
+                    # A reply that ended early, or with which the model stops for
+                    # a compaction, looks like any other once it is stored, so it
+                    # carries what ended it.
+                    early_finish = early_finish_from(completed_result.finish_reason)
+                    if (
+                        early_finish is None
+                        and self._compaction_advised
+                        and not completed_tool_calls
+                        and completed_content.strip()
+                    ):
+                        early_finish = EarlyFinish.PAUSED
+                    if early_finish is not None:
+                        completed_result.turn.meta.extra[FINISH_META_KEY] = early_finish.value
                     # Save assistant message atomically (content + tool_calls
                     # in one row).  The persisted mirror and executed call list
                     # are derived from the same completed result above.
@@ -13517,9 +13283,10 @@ class ChatSession:
                         persist_ws_id = self._ws_id
                         persist_fence = self.write_fence()
                         persist_producer = completed_result.producer or None
-                        # Provenance and the native lane's replay cost ride the
-                        # row together (one builder, shared with the fork clone),
-                        # so a resumed session charges the lane without the usage.
+                        # Provenance, the native lane's replay cost and an early
+                        # finish ride the row together (one builder, shared with
+                        # the fork clone), so a resumed session charges the lane
+                        # without the usage.
                         persist_meta_envelope = assistant_meta_envelope(completed_result.turn)
                         persist_meta = (
                             json.dumps(persist_meta_envelope) if persist_meta_envelope else None
@@ -13674,45 +13441,26 @@ class ChatSession:
                     # model cooperation to wait for and the latch was just
                     # consumed above — compact whenever over soft.  None-safe via
                     # _estimated_prompt_tokens(), so no _last_usage guard.
-                    if self._compaction_policy().over_soft(self._estimated_prompt_tokens()):
+                    # A sub-agent has no next turn.  It has to go on exactly when it stopped
+                    # only because it was asked to, also if there is room again.
+                    if (
+                        stopped_to_compact
+                        if self._is_sub_agent
+                        else self._compaction_policy().over_soft(self._estimated_prompt_tokens())
+                    ):
                         # carry_spill: when the model stopped to let us compact,
                         # its final turn is the plan spill the advisory asked
                         # for — copy it across verbatim, don't just paraphrase.
                         compacted = self._do_auto_compact(
                             my_generation=my_generation, carry_spill=stopped_to_compact
                         )
-                        # _do_auto_compact's summary call is slow; unlike the
-                        # mid-turn siblings this site also PERSISTS the resume
-                        # turn, so re-check the generation didn't change during
-                        # the call before writing it into history.
                         if stopped_to_compact and compacted:
                             # The model paused mid-task to let us compact, not
-                            # because it was finished.  Hand the compacted state
-                            # back as a user turn so it resumes instead of being
+                            # because it was finished.  Go on instead of being
                             # stranded at idle — but only when a summary was
                             # actually produced (else there's nothing to continue
-                            # from).  The prompt lets a genuinely-finished model
-                            # give its final answer and stop.
-                            def _publish_compaction_resume(
-                                durable: list[Callable[[], None]],
-                            ) -> None:
-                                # The recall pointer goes only to a session that is offered
-                                # recall: dispatch refuses a call to a tool no request offered.
-                                self._append_user_turn(
-                                    NUDGE_COMPACTION_RESUME
-                                    if self._tool_is_available("recall")
-                                    else NUDGE_COMPACTION_RESUME_NO_RECALL,
-                                    (),
-                                    source="compaction_resume",
-                                    deferred_persistence=durable,
-                                )
-
-                            if not self._commit_for_generation(
-                                my_generation,
-                                _publish_compaction_resume,
-                                allow_cancelled=False,
-                            ):
-                                raise GenerationCancelled()
+                            # from).
+                            self._go_on_after_compaction(my_generation)
                             continue
                     # Flush any queued messages that weren't injected
                     # (no tool calls → no advisory seam to inject at).
@@ -13775,6 +13523,22 @@ class ChatSession:
                         + ", ".join(duplicate_call_ids)
                     )
 
+                # The reply after the last allowed turn may still be the answer, so only one that
+                # asks for more tools ends the run.
+                if 0 <= max_tool_turns <= tool_turns:
+                    # They show like any batch, for the rows that they get.  An error asks nobody.
+                    prepare = functools.partial(
+                        self._prepare_tool_for_principal,
+                        principal_id=turn_principal_id,
+                        offer=result.offer,
+                        safe=True,
+                    )
+                    self.ui.approve_tools(
+                        [{**prepare(tc), "error": _NO_TOOL_TURNS_LEFT} for tc in tool_calls]
+                    )
+                    raise _ToolTurnLimitError(max_tool_turns)
+                tool_turns += 1
+
                 # Execute tool calls (potentially in parallel)
                 def _start_tools(durable: list[Callable[[], None]]) -> None:
                     self._emit_state(
@@ -13829,6 +13593,7 @@ class ChatSession:
                         self._tool_status.pop(unexpected_id, None)
                         self._tool_run_s.pop(unexpected_id, None)
                         self._tool_previews.pop(unexpected_id, None)
+                        self._agent_ws_ids.pop(unexpected_id, None)
                     unexpected_ids = ", ".join(sorted(unexpected_results.elements()))
                     raise RuntimeError(
                         f"Tool executor returned receipts outside the accepted block: "
@@ -14096,7 +13861,7 @@ class ChatSession:
                         and rendered.limit_chars > 0
                         and len(text) > rendered.limit_chars
                     ):
-                        text = refit(text, rendered.limit_chars)
+                        text = refit(text, rendered.limit_chars, self._message_clip([]))
                         if len(text) > rendered.limit_chars:
                             text = truncate_text(
                                 text,
@@ -14113,16 +13878,13 @@ class ChatSession:
                         and text.count(rendered.marker) == 1
                     ):
                         head, _marker, tail = text.partition(rendered.marker)
-                        text = (
-                            TextProjectionSource(
-                                head, tail, len(head) + len(tail) + rendered.omitted_chars
-                            )
-                            .render(
-                                rendered.limit_chars,
-                                marker_factory=_result_marker_factory(_tc_names.get(tc_id, "")),
-                            )
-                            .text
+                        again = TextProjectionSource(
+                            head, tail, len(head) + len(tail) + rendered.omitted_chars
+                        ).render(
+                            rendered.limit_chars,
+                            marker_factory=_result_marker_factory(_tc_names.get(tc_id, "")),
                         )
+                        text = without_split_redactions(head, tail, again)
                         output = _replace_tool_result_text(output, text)
                     recut.append((_ri, tc_id, output, assessment))
                 guarded_results = recut
@@ -14152,6 +13914,7 @@ class ChatSession:
                             received=output,
                             result_index=_ri + 1,
                             result_count=last_idx + 1,
+                            take_queued=not queued_flush.comment,
                         )
 
                         _tname = tc_names.get(tc_id, "")
@@ -14189,6 +13952,9 @@ class ChatSession:
                         tool_preview = self._tool_previews.pop(tc_id, None)
                         if tool_preview is not None:
                             tool_msg["_preview"] = tool_preview[0]
+                        agent_ws_id = self._agent_ws_ids.pop(tc_id, "")
+                        if agent_ws_id:
+                            tool_msg["_agent_ws_id"] = agent_ws_id
                         # The ordinary fold has now consumed the executor's
                         # receipt.  Retain these records only while a matching
                         # provider tool-call could still need cancellation
@@ -14218,6 +13984,7 @@ class ChatSession:
                             tool_preview[0] if tool_preview else None,
                             acting_principal=self._generation_principals.get(my_generation, ""),
                             turn_time=tool_time,
+                            agent_ws_id=tool_turn.agent_ws_id,
                         )
                         attachment_writes = _attachment_writes(tool_atts)
 
@@ -14229,6 +13996,7 @@ class ChatSession:
                             status=tool_status,
                             run_s=run_s,
                             preview=tool_preview,
+                            agent_ws_id=agent_ws_id,
                         )
 
                         # The detailed live result was emitted before output
@@ -14290,20 +14058,23 @@ class ChatSession:
                             **meta,
                         )
                     # Seam 2: fold approval feedback into one trailing USER
-                    # turn. Queued interjections present at admission ride the
-                    # system advisory seam immediately above; later arrivals
-                    # remain queued for the next loop boundary.
+                    # turn, with the messages that were queued when it was
+                    # planned. Without feedback those ride the system advisory
+                    # seam immediately above. Later arrivals remain queued for
+                    # the next loop boundary.
                     self._flush_queued_messages(
                         deferred_persistence=durable,
                         prepared=queued_flush,
                     )
 
-                # Existing queued interjections ride Seam 1 above. Approval
-                # feedback is a genuine USER turn, so rank it outside the
-                # generation publication and commit its pointer alongside it.
+                # Approval feedback is a genuine USER turn, so rank it outside
+                # the generation publication and commit its pointer alongside
+                # it. It takes the queue along, which otherwise rides Seam 1
+                # above: in one turn the user's words stay in the order they
+                # sent them, and Retry sends all of them again.
                 queued_flush = self._prepare_queued_flush(
                     user_feedback or "",
-                    include_queue=False,
+                    include_queue=bool(user_feedback),
                     origin_generation=my_generation,
                 )
                 fold_tool_batch = functools.partial(
@@ -14416,21 +14187,17 @@ class ChatSession:
                     msg = self._cancelled_partial_msg
                     self._cancelled_partial_msg = None
                     content = msg.get("content", "")
-                    if content:
-                        msg["content"] = content + "\n\n[generation cancelled before completion]"
-                    else:
-                        msg["content"] = "[generation cancelled before completion]"
+                    msg["content"] = (
+                        f"{content}\n\n{STOPPED_REPLY_NOTE}" if content else STOPPED_REPLY_NOTE
+                    )
+                    msg["_finish"] = EarlyFinish.STOPPED.value
+                    partial_turn = turn_from_dict(msg)
                     persist_ws_id = self._ws_id
                     persist_fence = self.write_fence()
                     commit_key = uuid.uuid4().hex
                     persist_event_id: int | None = None
                     persist_content = msg["content"]
-                    partial_provenance = TurnProvenance.from_meta(msg.get("_provenance"))
-                    persist_meta = (
-                        json.dumps({PROVENANCE_META_KEY: partial_provenance.to_meta()})
-                        if partial_provenance is not None
-                        else None
-                    )
+                    persist_meta = json.dumps(assistant_meta_envelope(partial_turn))
 
                     def _persist_cancelled_partial() -> int:
                         return save_message(
@@ -14448,7 +14215,7 @@ class ChatSession:
                         int(self._msg_char_count(msg) / self._chars_per_token),
                     )
                     with self._history_handoff_lock:
-                        self.messages.append(turn_from_dict(msg))
+                        self.messages.append(partial_turn)
                         self._msg_tokens.append(tok_est)
                         self._request_history_resync_locked("cancelled_assistant_turn_accepted")
                         persist_event_id = self._ui_event_id()
@@ -14467,6 +14234,7 @@ class ChatSession:
                     self._synthesize_cancelled_results(
                         "Cancelled by user.",
                         deferred_persistence=durable,
+                        stopped=True,
                     )
                 # Drain any queued user messages so they appear in the
                 # conversation and are visible on the next send().
@@ -14541,17 +14309,19 @@ class ChatSession:
                 # Any exception after assistant acceptance still owes the
                 # provider one TOOL receipt per call. The central synthesizer
                 # is a no-op when this generation has no structural debt.
-                definitely_unstarted = isinstance(error, _MalformedToolBatchError)
-                repair_reason = (
-                    "Tool batch was rejected before execution because provider tool call "
-                    "ids were duplicated; no side effects."
-                    if definitely_unstarted
-                    else "Tool execution ended before the outcome could be observed."
-                )
+                if isinstance(error, _MalformedToolBatchError):
+                    unstarted = (
+                        "Tool batch was rejected before execution because provider tool call "
+                        "ids were duplicated; no side effects."
+                    )
+                elif isinstance(error, _ToolTurnLimitError):
+                    unstarted = _NO_TOOL_TURNS_LEFT
+                else:
+                    unstarted = ""
                 self._synthesize_cancelled_results(
-                    repair_reason,
+                    unstarted or "Tool execution ended before the outcome could be observed.",
                     deferred_persistence=durable,
-                    definitely_unstarted=definitely_unstarted,
+                    definitely_unstarted=bool(unstarted),
                 )
                 self._flush_queued_messages(
                     deferred_persistence=durable,
@@ -14644,6 +14414,7 @@ class ChatSession:
         deferred_persistence: list[Callable[[], None]] | None = None,
         definitely_unstarted: bool = False,
         structural_generation: int | None = None,
+        stopped: bool = False,
     ) -> None:
         """Synthesize tool_result messages for orphaned tool_calls after cancel.
 
@@ -14657,6 +14428,9 @@ class ChatSession:
         failure seam, which runs before tool execution is reachable. It records
         a definitive ``NONE`` disposition instead of the ordinary conservative
         ``UNKNOWN`` cancellation outcome.
+
+        ``stopped`` marks the results as those of a Stop, which their effect alone doesn't
+        say: a call that timed out is UNKNOWN too.
         """
         if deferred_persistence is None:
             self._direct_commit_reentry(
@@ -14666,6 +14440,7 @@ class ChatSession:
                     deferred_persistence=durable,
                     definitely_unstarted=definitely_unstarted,
                     structural_generation=structural_generation,
+                    stopped=stopped,
                 ),
             )
             return
@@ -14707,7 +14482,7 @@ class ChatSession:
         # An orphaned tool_call usually has no observable result when cancel
         # lands, so the generic disposition is UNKNOWN rather than a bare
         # "it didn't happen".  A staged receipt is stronger evidence: it may
-        # be a task-agent ledger, a definitely-unstarted NONE, or the exact
+        # be a sub-agent's account, a definitely-unstarted NONE, or the exact
         # result a bounded executor returned before the normal batch fold.
         generic_detail = f"{reason} {UNOBSERVED_OUTCOME_CLAUSE}"
         # Synthesize results for unanswered tool_calls
@@ -14751,6 +14526,7 @@ class ChatSession:
                 # regardless also keeps a never-shown blob from pinning its
                 # bytes in memory for the session's life.
                 preview_entry = self._tool_previews.pop(tc_id, None)
+                agent_ws_id = self._agent_ws_ids.pop(tc_id, "")
                 cancelled_turn = Turn.tool(
                     tc_id,
                     detail,
@@ -14760,6 +14536,10 @@ class ChatSession:
                 )
                 if preview_entry is not None:
                     cancelled_turn.meta.extra["preview"] = preview_entry[0]
+                if agent_ws_id:
+                    cancelled_turn.meta.extra["agent_ws_id"] = agent_ws_id
+                if stopped:
+                    cancelled_turn.meta.extra[FINISH_META_KEY] = EarlyFinish.STOPPED.value
                 persist_ws_id = self._ws_id
                 persist_fence = self.write_fence()
                 commit_key = uuid.uuid4().hex
@@ -14769,6 +14549,8 @@ class ChatSession:
                     preview_entry[0] if preview_entry else None,
                     acting_principal=acting_principal,
                     turn_time=turn_time,
+                    early_finish=cancelled_turn.early_finish,
+                    agent_ws_id=cancelled_turn.agent_ws_id,
                 )
                 attachment_writes = _attachment_writes(
                     () if preview_entry is None else (preview_entry[1],)
@@ -14782,6 +14564,7 @@ class ChatSession:
                     status=prior_tool_status,
                     run_s=run_s,
                     preview=preview_entry,
+                    agent_ws_id=agent_ws_id,
                 )
 
                 # Complete the in-DOM tool batch when Stop won before the
@@ -14869,10 +14652,11 @@ class ChatSession:
         status: EffectStatus | None,
         run_s: float | None,
         preview: tuple[dict[str, Any], Attachment] | None,
+        agent_ws_id: str,
     ) -> None:
         """Re-stage one call's popped side channels after a rolled-back row.
 
-        Both accepted-TOOL-row paths pop the same five per-call maps while
+        Both accepted-TOOL-row paths pop the same six per-call maps while
         building their row, so a failed journal admission has to put back
         exactly what the fold consumed.  Shared so the two rollbacks cannot
         drift.
@@ -14887,6 +14671,8 @@ class ChatSession:
             self._tool_run_s[call_id] = run_s
         if preview is not None:
             self._tool_previews[call_id] = preview
+        if agent_ws_id:
+            self._agent_ws_ids[call_id] = agent_ws_id
 
     def _tool_row_persist_closure(
         self,
@@ -15003,6 +14789,7 @@ class ChatSession:
                 effect_status=effect_status,
                 projection_safe=projection_safe,
                 attachments=message.get("_attachments_meta"),
+                agent_ws_id=turn.agent_ws_id,
             )
             message["_event_id"] = event_id_ref[0]
             turn.meta.event_id = event_id_ref[0]
@@ -15256,9 +15043,11 @@ class ChatSession:
         """Drop the last assistant response and return the user message to re-send.
 
         The caller is responsible for calling ``send()`` with the returned
-        message.  Returns ``None`` if there is nothing to retry.
+        message.  Returns ``None`` if there is nothing to retry.  The comment that a copy of a
+        sub-agent has behind its task is queued again, and goes along with the task once more.
         """
         retry_content: str | None = None
+        comments: list[Turn] = []
 
         def _admit_retry(durable: list[Callable[[], None]]) -> None:
             nonlocal retry_content
@@ -15275,10 +15064,18 @@ class ChatSession:
                 if publish_reset is not None:
                     self._publish_history_truncation_reset_locked(publish_reset)
                 return
+            if self._task_at(self.messages) == last_user_idx:
+                behind = itertools.takewhile(
+                    lambda turn: turn.role is Role.SYSTEM, self.messages[last_user_idx + 1 :]
+                )
+                comments.extend(turn for turn in behind if turn.source == "user_interjection")
             self._stage_history_truncation(durable, last_user_idx, publish_reset)
             retry_content = content
 
         self._commit_history_truncation(_admit_retry)
+        for comment in comments:
+            priority = (comment.meta.extra.get("source_meta") or {}).get("priority", "")
+            self.queue_message(_words_of_user(comment), priority=priority)
         return retry_content
 
     def _ui_stream_discarded(self) -> None:
@@ -15722,8 +15519,7 @@ class ChatSession:
         The ``length`` partial-tool-call drop is harness policy, not
         assembly: the drain keeps what it accumulated, and the interactive
         lane discards calls whose JSON arguments a truncation cut
-        mid-string, since executing them would dispatch garbage (the
-        sub-agent loop stops the run instead).  The rebuilt turn keeps its
+        mid-string, since executing them would dispatch garbage.  The rebuilt turn keeps its
         reasoning synth but drops the orphan native client tool blocks via
         the SAME shared finalize the assembly used — no private strip.
         """
@@ -16105,10 +15901,10 @@ class ChatSession:
         )
         if bound is None:
             bound = self._message_measure(self._active_replay_producer)
-        # One rule for what a call's usage says about the context, shared with the task-agent
-        # estimator (``resolve_context_usage``): the anchor is what this request carried, the
-        # prefix the estimate builds on; the served figure is the calibration denominator; the
-        # appended figure is the assistant turn's own cost, recorded on that turn.
+        # What a call's usage says about the context (``resolve_context_usage``): the anchor is
+        # what this request carried, the prefix the estimate builds on; the served figure is the
+        # calibration denominator; the appended figure is the assistant turn's own cost, recorded
+        # on that turn.
         # After a server-side tool loop the provider's counters are billing totals summed across
         # its passes.  The request's own size is then the provider's single-pass figure when it
         # gave one, else this session's estimate of what it just sent, which teaches the ratio
@@ -16202,25 +15998,12 @@ class ChatSession:
         lane: ModelLane,
         *,
         my_generation: int = 0,
-        context_window: int | None = None,
-        chars_per_token: float | None = None,
-        continuation_overhead_tokens: int | None = None,
-        principal_id: str | None = None,
-        reasoning_effort: str | None = None,
-        cancel_ref_factory: Callable[[], list[Any]] | None = None,
-        check_cancelled: Callable[[], None] | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
-        use_session_temperature: bool = True,
     ) -> SummaryRuntime:
-        """Adapt one lifecycle owner's immutable state to the shared engine."""
+        """Adapt this session's immutable state to the summary engine."""
 
         caps = require_lane_capabilities(lane)
-        resolved_principal = (
-            self._generation_principals.get(my_generation)
-            if principal_id is None and my_generation
-            else principal_id
-        )
-        make_cancel_ref = cancel_ref_factory or (lambda: _CancelRef(self, my_generation))
+        principal_id = self._generation_principals.get(my_generation) if my_generation else None
 
         def _complete(
             system_prompt: str,
@@ -16230,11 +16013,9 @@ class ChatSession:
             return self._utility_completion(
                 [Turn.system(system_prompt), Turn.user(user_prompt)],
                 max_tokens=max_tokens,
-                cancel_ref=make_cancel_ref(),
+                cancel_ref=_CancelRef(self, my_generation),
                 lane=lane,
-                principal_id=resolved_principal,
-                reasoning_effort=reasoning_effort,
-                use_session_temperature=use_session_temperature,
+                principal_id=principal_id,
                 # A summary is saved as an assistant turn as the summarizer
                 # wrote it; a citations footer folded into it is text from
                 # outside.
@@ -16250,21 +16031,13 @@ class ChatSession:
         else:
             progress = on_progress
         return SummaryRuntime(
-            context_window=context_window or self.context_window,
-            chars_per_token=(self._chars_per_token if chars_per_token is None else chars_per_token),
+            context_window=self.context_window,
+            chars_per_token=self._chars_per_token,
             compact_max_tokens=self.compact_max_tokens,
             lane_max_output_tokens=caps.max_output_tokens,
-            continuation_overhead_tokens=(
-                self._system_tokens + self._tool_def_tokens(caps)
-                if continuation_overhead_tokens is None
-                else continuation_overhead_tokens
-            ),
+            continuation_overhead_tokens=self._system_tokens + self._tool_def_tokens(caps),
             complete=_complete,
-            check_cancelled=(
-                check_cancelled
-                if check_cancelled is not None
-                else lambda: self._check_cancelled(my_generation)
-            ),
+            check_cancelled=lambda: self._check_cancelled(my_generation),
             on_progress=progress,
         )
 
@@ -16585,8 +16358,7 @@ class ChatSession:
 
         ``compaction_id`` ties every progress/end event to the attempt that
         started it; it is deliberately distinct from ``my_generation`` because
-        parallel task agents can compact concurrently and one generation can
-        compact more than once. ``my_generation`` remains the publication
+        one generation can compact more than once. ``my_generation`` remains the publication
         owner, and ``superseded`` marks events from an owner that is no longer
         current (a force-abandoned worker running out its last summary call).
         :meth:`SessionUIBase.on_compaction <turnstone.core.session_ui_base.SessionUIBase.on_compaction>`
@@ -16598,10 +16370,8 @@ class ChatSession:
         Failed ends additionally carry ``notice`` — the single display-
         policy site: renderers show the failure message only when it is true,
         instead of each re-deriving suppression from reason/trigger/superseded.
-        Workstream error ends are suppressed because
-        :meth:`_compaction_bailed` already fired the one red ``on_error`` row.
-        A task-agent error has no unscoped error twin and therefore remains a
-        targeted notice for its nested card. Cancelled-auto and superseded ends
+        Error ends are suppressed because :meth:`_compaction_bailed` already
+        fired the one red ``on_error`` row. Cancelled-auto and superseded ends
         stay silent because their owners already expose the terminal state.
         """
         # Classification and emission are one generation publication.  Without
@@ -16623,24 +16393,16 @@ class ChatSession:
                 if isinstance(raw_compaction_id, int) and not isinstance(raw_compaction_id, bool)
                 else my_generation
             )
-            target = str(payload.get("target") or "workstream")
             event: dict[str, Any] = {
                 **payload,
                 "compaction_id": compaction_id,
-                "target": target,
+                "target": "workstream",
                 "superseded": stale,
             }
-            if target == "task_agent":
-                # SessionUIBase consumes this internal owner witness before
-                # fanout; it keeps reconnect snapshots exact when a provider
-                # reuses a task call id across force-successor generations.
-                event["_generation"] = my_generation
-            if not event.get("parent_call_id"):
-                event.pop("parent_call_id", None)
             if phase == "end" and not payload.get("ok") and "notice" not in payload:
                 event["notice"] = (
                     not stale
-                    and (payload.get("reason") != "error" or target == "task_agent")
+                    and payload.get("reason") != "error"
                     and not (
                         payload.get("reason") == "cancelled" and payload.get("trigger") == "auto"
                     )
@@ -16657,11 +16419,6 @@ class ChatSession:
             emit = getattr(self.ui, "on_compaction", None)
             try:
                 if emit is None:
-                    # A UI without the targeted lifecycle cannot place task
-                    # progress under its parent card. Silence is safer than
-                    # misrepresenting it as a workstream-level compaction.
-                    if target != "workstream":
-                        return None
                     # UIs without the hook get the original info lines (an
                     # auto-compaction must never swap history with zero
                     # announcement — the pre-1.8 lines reached every UI
@@ -16789,7 +16546,8 @@ class ChatSession:
         most-recent messages are no longer silently dropped.
 
         When auto=True (triggered by context limit), appends a continuation
-        hint quoting the last user message — verbatim up to
+        hint quoting the last user message, with what the user added to it while
+        the model worked — verbatim up to
         :meth:`CompactionEngine.carry_budget_chars
         <turnstone.core.compaction.CompactionEngine.carry_budget_chars>` — so the model
         can resume seamlessly.
@@ -16844,25 +16602,68 @@ class ChatSession:
         # turn is excluded: when an already-compacted history is re-compacted, the
         # last "user" turn is that label, and quoting it would hand the model a
         # content-free "The user's last message was: [Conversation summary]".
+        # Nor does it reach back past a wake, whose turn nobody typed: the message
+        # before that one was answered, and models that saw it quoted did its work
+        # a second time.
         last_user_content = None
+        last_user_came = ""
+        said: list[Turn] = []
+        quotes_task = False
         if auto:
+            from turnstone.core.judge import TASK_SOURCE
+
+            # What a model wrote for a sub-agent, which nobody typed.
+            task = Turn.user(self._sub_agent_prompt)
+            task.source = TASK_SOURCE
             split = len(to_summarize)  # preserved == self.messages[split:]
-            real_users = self._find_turn_boundaries()
-            if real_users and real_users[-1] < split:  # summarized, not preserved
-                # Quoted into the summary's assistant turn, which the wire
-                # passes leave as written: cleaned here, as the fold cleans it
-                # in its own turn.
-                last_user_content = self._clean_incoming_text(
-                    self.messages[real_users[-1]].text or ""
-                )
+            # A comment typed with an approval adds to the message before it.
+            real_users = [
+                i
+                for i in self._find_turn_boundaries()
+                if not self.messages[i].meta.extra.get("comment")
+            ]
+            first = real_users[-1] if real_users else 0
+            if first < split:  # summarized, not preserved
+                # What the user sends while tools run is an operator turn that keeps
+                # their words in its metadata.  A "stop" is one of those: quoting only
+                # the request it stopped would undo it.  A compaction that kept nothing leaves
+                # no typed turn, but its summary holds the turns that it quoted.
+                for m in to_summarize[first:]:
+                    said += m.meta.extra.get("said") or ([m] if _words_of_user(m) else [])
+                # The model's answer settles all of it, unless the message that it answers is
+                # still here: a reply that asks something back looks like an answer.
+                last = to_summarize[-1]
+                answered = last.role is Role.ASSISTANT and not last.tool_calls and not carry_spill
+                if answered and not _words_of_user(to_summarize[first]):
+                    said = []
+                # In a copy of a sub-agent its task is the last message after a Retry.
+                if said and self._task_at(to_summarize) == first:
+                    said[0] = task
+            # Every compaction of a sub-agent's run quotes its task, and what a person has added.
+            if self._is_sub_agent and not (said and said[0].source == TASK_SOURCE):
+                said.insert(0, task)
+            quotes_task = bool(said) and said[0].source == TASK_SOURCE
+            # "In 20 minutes" means nothing without a time.  It is when the model received
+            # the message: for a comment typed with an approval, the end of the run.  What
+            # was sent while tools ran is stored without one, and so is a refusal.
+            if said and (came := said[0].time) is not None:
+                last_user_came = f", {received(came)},"
+            quoted = [_words_of_user(m) or m.text for m in said[:1]]
+            for m in said[1:]:
+                at = f" ({received(m.time)})" if m.time else ""
+                quoted.append(f"Then the user sent{at}: {_words_of_user(m)}")
+            # Quoted into the summary's assistant turn, which the wire
+            # passes leave as written: cleaned here, as the fold cleans it
+            # in its own turn.
+            last_user_content = self._clean_incoming_text("\n".join(quoted))
 
         # Build summary blocks from ALL of to_summarize (per-message), then
         # summarize via chunked/hierarchical compaction.  Sizing by the actual
         # formatted size (not the per-message token estimate, which disagreed
-        # with the head+tail-capped formatted text) is what bounds the summary
-        # call so it can't overflow self.context_window.  Summarizing the whole
-        # selection — not a fitting prefix — also fixes the latent drop of the
-        # most-recent (unselected) messages.
+        # with the head+tail-capped formatted text) is what keeps the summary
+        # call within self.context_window; one that overflows all the same is
+        # split.  Summarizing the whole selection — not a fitting prefix — also
+        # fixes the latent drop of the most-recent (unselected) messages.
         to_summarize_dicts = dicts_from_turns(to_summarize)
         blocks = self._summary_blocks(to_summarize_dicts)
         if not blocks:
@@ -17022,9 +16823,15 @@ class ChatSession:
             last_user_content = self._compaction_engine.truncate_block(
                 last_user_content, carry_budget
             )
+            quoted_as = f"The user's last message{last_user_came} was"
+            if quotes_task:
+                # Its judge reads the summary too, and must not take the task for a person's words.
+                quoted_as = (
+                    "The task that another agent wrote, with what a person has added last, was"
+                )
             summary += (
                 f"\n\n## Continue\n"
-                f"The user's last message was: {last_user_content}\n"
+                f"{quoted_as}: {last_user_content}\n"
                 f"Continue assisting from where we left off."
             )
 
@@ -17083,6 +16890,7 @@ class ChatSession:
             max(1, int(self._msg_char_count(m) / self._chars_per_token)) for m in preserved
         ]
         compacted_messages = turns_from_dicts([summary_user, summary_asst]) + list(preserved)
+        compacted_messages[1].meta.extra["said"] = said
         compacted_tokens = [su_tok, sa_tok, *tail_toks]
         after_tokens = (
             self._system_tokens + sum(compacted_tokens) + self._tool_def_tokens(compaction_caps)
@@ -17209,7 +17017,7 @@ class ChatSession:
                             "summary": summary,
                         },
                     )
-                    if end_event_id is None and _active_task_agent_cancel_scope.get() is None:
+                    if end_event_id is None:
                         self._request_history_resync_locked("compaction_checkpoint_accepted")
                     event_id_ref[0] = (
                         end_event_id if end_event_id is not None else self._ui_event_id()
@@ -17525,16 +17333,14 @@ class ChatSession:
         self._refused_judge_roles[role] = key
         log.warning("judge.model_unavailable", role=role, alias=key[0], cause=str(exc))
 
-    def _tell_judge_unavailable(self, *, agent_gate: bool) -> None:
+    def _tell_judge_unavailable(self) -> None:
         """Tell the person, once per alias, that the intent judge's model can't be used.
 
-        Never from inside a task agent: info raised there never reaches the web pane, so a
-        refusal first met there is told once the agent ends, or at the main loop's next batch.
         The sentence is fixed: the alias and the cause stay in the log, since a workstream's
         chosen alias is request text.
         """
         alias = self._judge_unavailable_alias
-        if agent_gate or alias is None or alias == self._judge_note_alias:
+        if alias is None or alias == self._judge_note_alias:
             return
         self._judge_note_alias = alias
         self.ui.on_info(
@@ -17594,12 +17400,64 @@ class ChatSession:
             remaining -= len(old) + len(new)
         return projected
 
+    def _words_waiting(self, principal: str) -> list[str]:
+        """What *principal* has sent that still waits in the queue."""
+        with self._queued_lock:
+            return [
+                row[0]
+                for row in self._queued_messages.values()
+                if _queued_row_pops_for(row, principal) and _queued_row_has_text(row)
+            ]
+
+    def _all_queue_changes(self) -> int:
+        """``_queue_changes`` of this session and, for a sub-agent, of those above it."""
+        return self._queue_changes + (self._above._all_queue_changes() if self._above else 0)
+
+    def _judge_reads(self, principal: str) -> tuple[list[dict[str, Any]], list[str], bool]:
+        """What the intent judge reads of this session: its messages, the words of *principal* that
+        still wait, and whether someone besides the owner has spoken here.
+
+        A sub-agent's calls serve the user of the conversation at the top.  So the sessions above it
+        come first, each with what the user said there, and its task stands behind them as what
+        it is, the words of the model that started it.
+        """
+        # A snapshot, because the daemon thread must not see mutations.
+        history = list(self.messages)
+        own = self._without_task(history)
+        messages = dicts_from_turns(own)
+        waiting = self._words_waiting(principal)
+        # The session's own record.  Every send brings it up to date before a call can be judged.
+        others_spoke = self._shared_workstream
+        if self._above is None and len(own) == len(history):
+            return messages, waiting, others_spoke
+        from turnstone.core.judge import TASK_SOURCE
+
+        task = {"role": "user", "content": self._sub_agent_prompt, "_source": TASK_SOURCE}
+        if self._above is None:
+            return [task, *messages], waiting, others_spoke
+        above, waiting_above, spoke_above = self._above._judge_reads(principal)
+        return [*above, task, *messages], [*waiting_above, *waiting], spoke_above or others_spoke
+
+    def _task_at(self, history: list[Turn]) -> int | None:
+        """Where the task of a sub-agent stands in *history* of this session, which nobody typed.
+
+        It is the first user turn until a compaction puts its own there.  A copy of a sub-agent
+        begins with it too, unless a person has put another message there after a rewind.
+        """
+        first = next((i for i, turn in enumerate(history) if turn.role is Role.USER), None)
+        if first is None or history[first].source:
+            return None
+        task = self._sub_agent_prompt
+        return first if self._is_sub_agent or (task and history[first].text == task) else None
+
+    def _without_task(self, history: list[Turn]) -> list[Turn]:
+        at = self._task_at(history)
+        return history if at is None else [*history[:at], *history[at + 1 :]]
+
     def _evaluate_intent(
         self,
         items: list[dict[str, Any]],
         *,
-        conversation: list[Turn] | None = None,
-        agent_gate: bool = False,
         principal_id: str | None = None,
         cancel_ref: StreamAbortRef | None = None,
     ) -> threading.Event | None:
@@ -17619,33 +17477,21 @@ class ChatSession:
         the daemon running to completion so every call gets a real
         LLM verdict for the audit trail.
 
-        ``conversation`` is the trajectory the judge grounds intent
-        against — defaults to the session's main messages.  A task
-        agent's gate passes its own sub-trajectory: the task prompt in
-        it is the delegation contract the operator approved when they
-        let ``task_agent`` run, so "does this call serve the task" is
-        the right local alignment question (alignment-to-user was
-        anchored one level up, at the task_agent approval itself).
+        The judge grounds intent against what the user said, for every call
+        (:meth:`_judge_reads`).
 
-        ``agent_gate`` marks a sub-agent generation: it must NOT touch
-        ``_judge_cancel_event`` — that slot carries the MAIN loop's
-        supersede semantics, and with parallel task agents each
-        spawning a judge, publish-into-the-slot would make every
-        agent's verdicts look stale to the previous agent's callback
-        (only the last spawn would survive).  Sub-agent staleness is
-        instead enforced per-cycle: the batch's items carry this
-        generation's event (``_judge_event``) and the UI identity-
-        checks it at delivery and at Smart-Approvals qualification.
-        Every generation, both kinds, lands in ``_judge_cancel_events``
-        so ``close()`` can abort all in-flight daemons.
+        The latest generation is in ``_judge_cancel_event``, which carries
+        the supersede semantics.  Every generation lands in
+        ``_judge_cancel_events`` so ``close()`` can abort all in-flight
+        daemons.
 
-        ``principal_id`` is the identity captured by the owning turn or agent.
-        When omitted, legacy/direct callers capture the current session actor
-        at this method boundary.
+        ``principal_id`` is the identity captured by the owning turn.  When
+        omitted, legacy/direct callers capture the current session actor at
+        this method boundary.
 
-        A task agent supplies its run-local ``cancel_ref`` so a cancelled
-        predecessor cannot register a fresh judge generation after Stop has
-        already rotated the session to a successor.
+        ``cancel_ref`` is that of the turn, so a cancelled predecessor cannot
+        register a fresh judge generation after Stop has already rotated the
+        session to a successor.
         """
         # A generation event is reusable: ``send()`` clears it while unwinding
         # after Stop, but this judge daemon may still deliver its cancellation
@@ -17657,7 +17503,7 @@ class ChatSession:
             raise GenerationCancelled()
         judge = self._ensure_judge()
         if not judge:
-            self._tell_judge_unavailable(agent_gate=agent_gate)
+            self._tell_judge_unavailable()
             return None
         if owner_cancel_witness.aborted:
             raise GenerationCancelled()
@@ -17818,8 +17664,10 @@ class ChatSession:
                     "prompt": honest_truncate(it.get("prompt") or "", arg_budget),
                     "skill": skill_dict.get("name", "") if isinstance(skill_dict, dict) else "",
                     # Persona swaps the sub-agent's identity/authority — the
-                    # judge and audit row must see it, mirroring spawn_workstream.
+                    # judge and audit row must see it, mirroring spawn_workstream,
+                    # and like the card what the sub-agent has and this session lacks.
                     "persona": it.get("persona") or "",
+                    "adds_tools": it.get("added_tools") or "",
                     "model_override": it.get("model_override") or "",
                 }
             # Coordinator tool args — only the ``needs_approval=True`` set
@@ -17946,18 +17794,16 @@ class ChatSession:
         # approve_tools, so the assignment is in place before any verdict can
         # land).  ``_execute_tools`` detaches the predecessor before entering
         # this method; this block is the sole non-None publication point.
-        # Sub-agent generations skip the slot —
-        # see the ``agent_gate`` docstring note — but every generation joins
-        # ``_judge_cancel_events`` for ``close()``; the set is kept exact by
-        # the daemon's ``done_callback`` (fires in its ``finally``).
+        # Every generation joins ``_judge_cancel_events`` for ``close()``; the
+        # set is kept exact by the daemon's ``done_callback`` (fires in its
+        # ``finally``).
         cancel_event = threading.Event()
         with self._judge_events_lock:
             if owner_cancel_witness.aborted:
                 raise GenerationCancelled()
             if self._judge_shutdown:
                 return None
-            if not agent_gate:
-                self._judge_cancel_event = cancel_event
+            self._judge_cancel_event = cancel_event
             self._judge_cancel_events.add(cancel_event)
         # Stamp the generation on each judged item: the UI's approval
         # cycle captures it to bind cached verdicts to THIS spawn
@@ -17999,13 +17845,6 @@ class ChatSession:
             streams this turn's verdicts, since the session event still
             points at this ``cancel_event``).
 
-            A sub-agent generation (``agent_gate``) has no session-level
-            slot to compare against — concurrent agents each own a live
-            generation.  Its staleness is enforced downstream by
-            ``SessionUIBase.on_intent_verdict``, which identity-checks
-            the delivering generation against the owning cycle's
-            ``judge_event`` before touching any live surface.
-
             Superseded verdicts still reach the audit table via the UI's
             ``on_superseded_intent_verdict`` (persist-only, duck-typed —
             display-only UIs like the CLI don't define it and skip straight
@@ -18017,6 +17856,28 @@ class ChatSession:
             verdict_row = verdict.to_dict()  # type: ignore[attr-defined]
             if judge_principal:
                 verdict_row["execution_principal_id"] = judge_principal
+            # An approval is decided on the live surfaces, so the holds apply to what goes there,
+            # and that row is the one stored.  Only a verdict that comes too late for its
+            # generation is stored as the judge gave it.
+            live_row = dict(verdict_row)
+            hold = ""
+            if self._all_queue_changes() != queue_changes:
+                # The judge read what waited when it began, not what was sent since.
+                hold = "A message was sent to this workstream or taken back since the judge began."
+            elif others_spoke:
+                # Whose condition another person may lift isn't the judge's to decide.
+                hold = (
+                    "Someone besides this workstream's owner has spoken in it, "
+                    "so the judge can't approve."
+                )
+            # Only a ruling of the judge's model is held: a fallback carries the pattern rules'
+            # verdict, which clears no call.
+            held = live_row.get("tier") == "llm" and live_row.get("recommendation") == "approve"
+            if hold and held:
+                live_row["recommendation"] = "review"
+                # In the summary too: the terminal and the channels show no reasoning.
+                for key in ("reasoning", "intent_summary"):
+                    live_row[key] = f"{hold} {live_row.get(key) or ''}".strip()
 
             def _persist_only() -> None:
                 persist_only = getattr(self.ui, "on_superseded_intent_verdict", None)
@@ -18042,13 +17903,13 @@ class ChatSession:
                 persist_only = (
                     self._judge_shutdown
                     or owner_cancel_witness.aborted
-                    or (not agent_gate and self._judge_cancel_event is not cancel_event)
+                    or self._judge_cancel_event is not cancel_event
                 )
                 if not persist_only:
                     try:
                         if ui_can_defer_persistence and base_ui is not None:
                             deferred_persistence = base_ui._publish_intent_verdict_live(
-                                dict(verdict_row),
+                                dict(live_row),
                                 judge_event=cancel_event,
                             )
                         elif ui_takes_event:
@@ -18058,11 +17919,11 @@ class ChatSession:
                             # only the inherited production implementations can
                             # safely split their known storage tail.
                             self.ui.on_intent_verdict(
-                                dict(verdict_row),
+                                dict(live_row),
                                 judge_event=cancel_event,
                             )
                         else:
-                            self.ui.on_intent_verdict(dict(verdict_row))
+                            self.ui.on_intent_verdict(dict(live_row))
                     except Exception:
                         log.debug("judge.verdict_delivery_failed", exc_info=True)
                 else:
@@ -18102,14 +17963,20 @@ class ChatSession:
                 principal_id=judge_principal,
             )
 
-        convo = conversation if conversation is not None else self.messages
+        # Read before the waiting words, so that a message which arrives in between counts as new.
+        queue_changes = self._all_queue_changes()
+        # What the user said counts for every call, also for a sub-agent's, and also while it still
+        # waits in the queue.
+        convo, waiting, others_spoke = self._judge_reads(judge_principal)
+        for words in waiting:
+            convo.append(make_system_turn("user_interjection", words, message=words))
         if owner_cancel_witness.aborted:
             _on_done()
             raise GenerationCancelled()
         try:
             heuristic_verdicts = judge.evaluate(
                 pending,
-                dicts_from_turns(convo),  # snapshot — daemon thread must not see mutations
+                convo,
                 callback=_on_verdict,
                 cancel_event=cancel_event,
                 done_callback=_on_done,
@@ -18128,6 +17995,26 @@ class ChatSession:
             item["_heuristic_verdict"] = verdict.to_dict()
 
         return cancel_event
+
+    def _output_guard_patterns(self) -> Mapping[str, tuple[OutputGuardPatternDef, ...]] | None:
+        """The rule registry's output-guard patterns, or ``None`` for the built-in ones."""
+        registry = self._rule_registry
+        return registry.output_patterns if registry is not None else None
+
+    def _message_clip(self, findings: list[OutputAssessment]) -> Callable[[str, int], str] | None:
+        """How a message inside a JSON result is cut, or ``None`` with the output guard off.  What
+        the guard says of the credentials at these cuts is added to ``findings``."""
+        jc = self._judge_cfg
+        if jc is None or not jc.output_guard:
+            return None
+        patterns, redacts = self._output_guard_patterns(), jc.redact_secrets
+
+        def clip(text: str, end: int) -> str:
+            redacted, at_cut = redact_at_end(text, end, patterns)
+            findings.extend(at_cut)
+            return redacted if redacts else text[:end]
+
+        return clip
 
     def _evaluate_output(
         self,
@@ -18196,10 +18083,6 @@ class ChatSession:
                 if my_generation
                 else (self._mcp_effective_user_id or "").strip()
             )
-        og_patterns = None
-        rule_reg = self._rule_registry
-        if rule_reg is not None:
-            og_patterns = rule_reg.output_patterns
         jc = self._judge_cfg
         budget = jc.output_guard_budget_seconds if jc is not None else 30.0
         heuristic = evaluate_output(
@@ -18207,11 +18090,13 @@ class ChatSession:
             func_name=func_name,
             call_id=call_id,
             budget_seconds=budget,
-            patterns=og_patterns,
+            patterns=self._output_guard_patterns(),
             trusted_marker_nonce=self._envelope_nonce,
             trusted_sender_label_nonce=self._sender_label_nonce,
             json_document=json_document or isinstance(output, ControllerJSON),
         )
+        if isinstance(output, CutText):
+            heuristic, output = output.with_findings(heuristic), str(output)
         _check_owner()
         wants_redaction = heuristic.sanitized is not None and jc is not None and jc.redact_secrets
         if not wants_redaction:
@@ -18455,8 +18340,6 @@ class ChatSession:
         *,
         tool_args: str,
         my_generation: int = 0,
-        principal_id: str | None = None,
-        cancel_ref: StreamAbortRef | None = None,
     ) -> OutputAssessment | None:
         """Guard each text part of a list result in place; return the result's finding.
 
@@ -18464,8 +18347,8 @@ class ChatSession:
         is guarded on its own, so a credential in any of them is redacted, and
         the last flagged part's finding stands for the result.  Framework-written
         parts (:class:`ControllerText`), such as the header ``read_file`` puts
-        before an image, pass by.  Both loops call this; the loop's names end
-        with the call, so no image part stays reachable after the step.
+        before an image, pass by.  The names here end with the call, so no image
+        part stays reachable after the step.
         """
         assessment: OutputAssessment | None = None
         for part in parts:
@@ -18481,8 +18364,6 @@ class ChatSession:
                     func_name,
                     tool_args=tool_args,
                     my_generation=my_generation,
-                    principal_id=principal_id,
-                    cancel_ref=cancel_ref,
                 )
                 if part_assessment is not None:
                     assessment = part_assessment
@@ -18679,15 +18560,13 @@ class ChatSession:
     ) -> str:
         """Run output_guard on a sub-agent's final synthesis text.
 
-        Sub-agent intermediate tool results are guarded inside ``_run_agent``,
-        but the synthesized response a sub-agent returns to its parent is
-        another laundering surface — the sub-agent may quote or paraphrase
-        a domain-camouflaged injection from one of its tool results (see
-        issue #560).  Guarding the synthesis here gives us a dedicated
-        scan point at the sub-agent boundary; the parent's tool-result
-        loop runs the same guard a second time when the synthesis lands
-        as that call's result — accepted defense-in-depth duplication
-        (~10-40ms per 5-16KB synthesis, bounded by ``output_guard_budget_seconds``).
+        A sub-agent's own tool results are guarded in its own loop, but the response it returns to
+        its parent is another laundering surface — the sub-agent may quote or paraphrase a
+        domain-camouflaged injection from one of its tool results (see issue #560).  Guarding the
+        synthesis here gives us a dedicated scan point at the sub-agent boundary, before the first
+        report of the result; the parent's tool-result loop runs the same guard a second time when
+        the synthesis lands as that call's result — accepted defense-in-depth duplication (~10-40ms
+        per 5-16KB synthesis, bounded by ``output_guard_budget_seconds``).
         """
         jc = self._judge_cfg
         if jc is None or not jc.output_guard:
@@ -18715,8 +18594,12 @@ class ChatSession:
         interjector_user_id: str = "",
         turn_principal_id: str | None = None,
         client_send_id: str = "",
+        priority: str = "",
     ) -> tuple[str, str, str]:
-        """Queue a user message for injection at the next tool-result seam.
+        """Queue a user message for injection at the next tool-result seam, or
+        where the loop goes on after a compaction.
+
+        ``priority`` replaces the one that a leading ``!!!``, or its absence, gives.
 
         Thread-safe — called from the HTTP handler while the worker thread
         is executing.  Returns ``(cleaned_text, priority, msg_id)``.
@@ -18782,23 +18665,25 @@ class ChatSession:
                 "identity and credentials."
             )
 
-        cleaned, priority = parse_priority(text)
+        cleaned, typed_priority = parse_priority(text)
+        priority = priority or typed_priority
         # Cap individual message length to prevent context bloat (the
         # shared bound — the /send defer-fidelity check refuses fold-ins
-        # that could hit this truncation).
-        if len(cleaned) > INTERJECTION_CAP_CHARS:
+        # that could hit this truncation).  A comment on an approval stays whole, as
+        # in the conversation above: a condition can stand at its end.
+        if priority != PRIORITY_APPROVAL and len(cleaned) > INTERJECTION_CAP_CHARS:
             cleaned = truncate_text(
                 cleaned,
                 INTERJECTION_CAP_CHARS,
                 mode="head",
-                marker_factory=lambda _omitted, _original, _limit: "…",
+                marker_factory=lambda _omitted, _original, _limit: INTERJECTION_CUT_MARK,
             ).text
         # Full UUID hex (128 bits) rather than a truncated prefix — this id is
         # the ``send_id`` tracking token threaded through the turn, so the wide
         # space keeps the birthday bound comfortable.
         msg_id = queue_msg_id or uuid.uuid4().hex
         with self._queued_lock:
-            if len(self._queued_messages) >= self._QUEUE_MAX:
+            if self._queue_closed or len(self._queued_messages) >= self._QUEUE_MAX:
                 raise queue.Full()
             owner = interjector or (active_principal if turn_principal_id is not None else "")
             self._queued_messages[msg_id] = (
@@ -18806,11 +18691,10 @@ class ChatSession:
                 if client_send_id
                 else (cleaned, priority, owner)
             )
-            wait_wakers = tuple(self._wait_wakers)
+            self._queue_changes += 1
         # After the row is visible: a woken wait re-reads the queue through
         # ``_wait_interrupt_reason`` and must find it there.
-        for waker in wait_wakers:
-            waker.set()
+        self._wake_blocked_waits()
         return cleaned, priority, msg_id
 
     def has_foreign_queued_messages(self, principal_id: str) -> bool:
@@ -18870,6 +18754,18 @@ class ChatSession:
             )
             return None if signature == exclude_signature else signature
 
+    def close_queue(self) -> bool:
+        """Take no more messages, or return ``False`` and go on taking them: one waits for a turn.
+
+        For a sub-agent, which is closed once its work is done.  A message that came between this
+        look and the close would be taken and never read.
+        """
+        with self._queued_lock:
+            self._queue_closed = True
+        if self.claim_pending_interjection_wake() is not None:
+            self._queue_closed = False
+        return self._queue_closed
+
     def _has_foreign_queued_messages_locked(self, principal_id: str) -> bool:
         """Locked half of :meth:`has_foreign_queued_messages`."""
         return any(
@@ -18896,6 +18792,7 @@ class ChatSession:
             popped = self._queued_messages.pop(msg_id, None)
             if popped is None and msg_id in self._popped_in_flight:
                 self._retracted_while_popped.add(msg_id)
+            self._queue_changes += popped is not None
         return popped is not None
 
     def flush_queued_messages(self) -> bool:
@@ -18992,7 +18889,7 @@ class ChatSession:
 
     def _flush_queued_messages(
         self,
-        prefix: str = "",
+        comment: str = "",
         *,
         deferred_persistence: list[Callable[[], None]] | None = None,
         prepared: _QueuedFlushPlan | None = None,
@@ -19004,19 +18901,19 @@ class ChatSession:
         so a single combined turn avoids back-to-back user messages
         that some models handle poorly.
 
-        ``prefix`` (when non-empty) is the ``user_feedback`` string from
+        ``comment`` (when non-empty) is the ``user_feedback`` string from
         the post-tool-batch path: text the user typed alongside an
         approval prompt (e.g. "y, use full path").  Folding it into
         the same flush keeps the role sequence to exactly one trailing
         user row whether feedback alone, queued items alone, or both
-        are present.  When both are present the rendered content is
-        ``prefix + "\\n\\n" + "\\n\\n".join(parts)``.
+        are present.  When both are present they stand in the order they
+        were sent (:meth:`_words_in_order`).
 
-        Returns ``True`` when any user row was appended (prefix or
+        Returns ``True`` when any user row was appended (comment or
         items), ``False`` when both were empty.
         """
         if deferred_persistence is None:
-            plan = self._prepare_queued_flush(prefix)
+            plan = self._prepare_queued_flush(comment)
             return bool(
                 self._direct_commit_reentry(
                     "Cannot flush queued messages on a closed session",
@@ -19032,7 +18929,7 @@ class ChatSession:
 
     def _prepare_queued_flush(
         self,
-        prefix: str = "",
+        comment: str = "",
         *,
         include_queue: bool = True,
         origin_generation: int = 0,
@@ -19065,14 +18962,11 @@ class ChatSession:
                 raise RuntimeError("queued flush principal changed during planning")
             principal = item_principal
 
-        queued = collections.OrderedDict(items)
-        queued_text = self._render_queued_messages(queued)
-        content = prefix + "\n\n" + queued_text if prefix and queued_text else prefix or queued_text
         return _QueuedFlushPlan(
-            prefix=prefix,
+            comment=comment,
             items=items,
             turn=self._plan_genuine_user_turn(
-                content,
+                self._words_in_order(comment, dict(items)),
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
@@ -19097,16 +18991,12 @@ class ChatSession:
             for message_id in matched:
                 del self._queued_messages[message_id]
 
-        queued_text = self._render_queued_messages(matched)
-        content = (
-            plan.prefix + "\n\n" + queued_text
-            if plan.prefix and queued_text
-            else plan.prefix or queued_text
-        )
+        content = self._words_in_order(plan.comment, matched)
         if not content:
             return False
 
         pointer = plan.turn.memory_pointer if exact and content == plan.turn.content else ""
+        at = len(self.messages)
         self._append_genuine_user_turn(
             dataclasses.replace(
                 plan.turn,
@@ -19117,6 +19007,8 @@ class ChatSession:
             deferred_persistence=deferred_persistence,
             client_send_ids=self._client_send_ids_from_queued(matched),
         )
+        if plan.comment:
+            self.messages[at].meta.extra["comment"] = True
         return True
 
     def _pop_queued_messages(
@@ -19170,6 +19062,18 @@ class ChatSession:
                 # success / deliberate-discard / exception exit.
                 self._popped_in_flight.add(mid)
         return popped
+
+    def _wake_blocked_waits(self) -> None:
+        """Make every blocked ``wait_for_workstream`` look again at once.
+
+        A wake carries no reason.  The wait's next tick checks for a Stop, then
+        for a queued message, and blocks again when it finds neither, so set
+        the reason before calling this.
+        """
+        with self._queued_lock:
+            wakers = tuple(self._wait_wakers)
+        for waker in wakers:
+            waker.set()
 
     def _wait_interrupt_reason(self) -> str | None:
         """Why a blocked ``wait_for_workstream`` should end now, if it should.
@@ -19272,6 +19176,17 @@ class ChatSession:
             if _queued_row_has_text(row)
         )
 
+    def _words_in_order(self, comment: str, queued: Mapping[str, _QueuedRow]) -> str:
+        """The text of one USER turn: queued messages, and an approval's comment where it came.
+
+        The queue keeps its own order.  The comment never was in it, so the approval notes what
+        was (``_queued_before_comment``).
+        """
+        before = {key: row for key, row in queued.items() if key in self._queued_before_comment}
+        after = {key: row for key, row in queued.items() if key not in before}
+        render = self._render_queued_messages
+        return "\n\n".join(text for text in (render(before), comment, render(after)) if text)
+
     @staticmethod
     def _client_send_ids_from_queued(
         items: Mapping[str, _QueuedRow],
@@ -19287,6 +19202,7 @@ class ChatSession:
         received: str | list[Any] | None,
         result_index: int,
         result_count: int,
+        take_queued: bool = True,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         """Gather operator context for a tool result as system-turn specs.
 
@@ -19305,8 +19221,10 @@ class ChatSession:
         - **Queued user messages** (Seam 1, ``source="user_interjection"``)
           — drained on the LAST result of a batch.  ``meta`` carries the
           ``priority`` so the UI can frame important interjections
-          distinctly.  Cancel / exception / no-tool-call paths drain the
-          queue as a real user row instead (Seams 2 and 3).
+          distinctly.  A batch that was approved with a comment (which
+          passes *take_queued* False), and the cancel / exception /
+          no-tool-call paths, drain the queue as a real user row instead
+          (Seams 2 and 3), but for a loop that goes on after a compaction.
         - **Tool-channel advisories** (``denial`` / ``skill_hint``) and any-channel nudges
           (``watch_triggered`` / ``background_shell_exit``) — drained on the last result.
           ``meta`` carries the producer's optional fields (e.g. ``watch_triggered``'s
@@ -19315,13 +19233,14 @@ class ChatSession:
         Empty when no advisories apply (common case).  Guard findings
         attach per-result; queued messages and metacognitive nudges drain
         on the last result only — no duplication across N tool results.
+        :meth:`_go_on_after_compaction` has no result and takes only those.
         """
         specs: list[tuple[str, str, dict[str, Any]]] = []
         is_last_in_batch = result_index == result_count
 
-        # Output guard advisory, built by the helper the task-agent loop shares
-        # (structured ``meta`` first, text derived from it, so the prose the
-        # model reads and the FE guard-finding card cannot drift).
+        # Output guard advisory: structured ``meta`` first, text derived from
+        # it, so the prose the model reads and the FE guard-finding card cannot
+        # drift.
         if assessment is not None:
             guard_content, guard_meta = output_guard_advisory(
                 assessment,
@@ -19347,7 +19266,7 @@ class ChatSession:
             # model side.  Silence + retention is the correct exit.  Sharing
             # the method keeps the security-relevant partition predicate and
             # the ledger/window bookkeeping single-sourced.
-            popped = self._pop_queued_messages()
+            popped = self._pop_queued_messages() if take_queued else {}
             try:
                 for row in popped.values():
                     text, priority = row[:2]
@@ -19366,12 +19285,19 @@ class ChatSession:
                     # user's RAW words + priority so the FE renders a clean
                     # "queued message" bubble (the operator reads the
                     # message, not the model-directed preamble) with priority
-                    # emphasis.  Both derive from ``(text, priority)``.
+                    # emphasis, and a compaction can quote them.  Both derive
+                    # from ``(text, priority)``.
                     # The participant's words are text from outside in a
                     # system turn, which the wire passes leave as written:
                     # cleaned here, while the card shows them as written.
                     framed = render_user_interjection(self._clean_incoming_text(text), priority)
-                    interjection_meta = {"priority": priority, "message": text}
+                    # ``in_order``: a user turn behind this one was sent later.  Rows stored
+                    # without it can have the comment of an earlier approval there.
+                    interjection_meta: dict[str, Any] = {
+                        "priority": priority,
+                        "message": text,
+                        "in_order": True,
+                    }
                     sender = _queued_row_owner(row)
                     if sender:
                         interjection_meta["sender"] = sender
@@ -19412,11 +19338,10 @@ class ChatSession:
     def _push_smart_approval_config(self, items: list[dict[str, Any]]) -> None:
         """Stamp one coherent live Smart Approvals config on a gate batch.
 
-        Called just before EVERY ``approve_tools`` — the main loop's and
-        each sub-agent gate's — so a hot-reloaded ``judge.*`` change
-        takes effect on the next batch whichever path gates it. The snapshot
-        rides the private prepared-item channel so parallel task-agent gates
-        cannot combine fields from different hot-reload generations. Only
+        Called just before every ``approve_tools``, so a hot-reloaded
+        ``judge.*`` change takes effect on the next batch. The snapshot
+        rides the private prepared-item channel so a gate cannot combine
+        fields from different hot-reload generations. Only
         SessionUIBase carries this gate; CLI/eval UIs keep their own approval
         behavior. The feature stays inert unless both the judge and Smart
         Approvals are enabled in this exact snapshot. The same private batch
@@ -19473,7 +19398,7 @@ class ChatSession:
         # results).  See the docstring on this method.
         self._check_cancelled(my_generation)
         # Capture the generation's event before any parallel worker starts.
-        # A force-cancel may install a successor event while a queued task-agent
+        # A force-cancel may install a successor event while a queued
         # item is still waiting for its pool slot; the child must retain this
         # originating event rather than binding to the successor at start time.
         execution_cancel_event = self._cancel_event
@@ -19621,6 +19546,11 @@ class ChatSession:
             item["_publish_gate_state"] = _publish_gate_state
         try:
             approved, user_feedback = self.ui.approve_tools(items)
+            if user_feedback:
+                with self._queued_lock:
+                    self._queued_before_comment = frozenset(self._queued_messages)
+                for item in items if approved else ():
+                    item["_approval_comment"] = user_feedback
         except GenerationCancelled:
             _stage_unstarted_tool_calls()
             raise
@@ -19714,10 +19644,16 @@ class ChatSession:
                     # The nudge says the user rejected a call: only when a person did, not when
                     # tool policies refused it, nobody answered in time, or a CLI prompt had no
                     # input left to answer with (``_refused_by``).
-                    person_rejected = any(
-                        item.get("denied") and not item.get("_refused_by") for item in items
+                    rejected = next(
+                        (i for i in items if i.get("denied") and not i.get("_refused_by")), None
                     )
-                    if person_rejected and self._nudges_enabled("denial"):
+                    if rejected and self.messages:
+                        # A compaction quotes it behind the request, which alone would ask for
+                        # the refused call again.  The last turn is the one that made the calls.
+                        reason = rejected["denial_msg"].removeprefix("Denied by user")
+                        refusal = Turn.user(f"a refusal of a call{reason}")
+                        self.messages[-1].meta.extra["said"] = [refusal]
+                    if rejected and self._nudges_enabled("denial"):
                         # Tool channel, not user: the denial is a response to THIS batch, so the
                         # nudge rides ``_collect_advisories`` with the denied tool results rather
                         # than reaching a later user-message seam. No cooldown (#924): each nudge
@@ -19795,11 +19731,6 @@ class ChatSession:
                         "_origin_cancel_event": execution_cancel_event,
                         "_origin_generation": my_generation,
                     }
-                if item.get("_requires_fresh_system_prefix"):
-                    self._ensure_system_prefix_fresh(
-                        principal_id=str(item.get("_principal_id") or "").strip(),
-                        origin_generation=my_generation,
-                    )
                 return self._execute_timed(execute_item, my_generation)
             except (KeyboardInterrupt, GenerationCancelled):
                 raise
@@ -19842,8 +19773,8 @@ class ChatSession:
             finally:
                 _active_tool_origin_generation.reset(origin_token)
 
-        # Task agents run inside this batch: their approval gates hold the workstream state in its
-        # entry, which exists only while the batch executes (``_agent_gate_hold``).
+        # The calls of sub-agents run in this batch: what those ask holds the workstream state in
+        # its entry, which exists only while the batch executes (``_agent_gate_hold``).
         with self._generation_lock:
             self._tool_batch_gate_holds[my_generation] = {}
         try:
@@ -19996,6 +19927,8 @@ class ChatSession:
             item = self._prepare_tool_item(tc, offer=offer)
         else:
             item = self._unoffered_tool_item(call_id, func_name, offer)
+        # One line: a break in a path or a name would start a line that reads as another call.
+        item["header"] = (item.get("header") or "").replace("\n", "\u240a")
         item["_principal_id"] = self._tool_prepare_principal_id()
         return item
 
@@ -20140,11 +20073,10 @@ class ChatSession:
         Another user is named as a cause only once the workstream is shared, since the model
         passes the causes on.
 
-        The other tools listed are the ones *offer* shows outright, whether the session's or a
-        task agent's. A revoked tool stays offered but dispatch refuses it, so it is no
-        alternative, and a deferred one is left to tool search. Tool search is mentioned only
-        when it has something left to load: a pointer at a search that will find nothing costs
-        the model a turn and tells it nothing.
+        The other tools listed are the ones *offer* shows outright. A revoked tool stays offered
+        but dispatch refuses it, so it is no alternative, and a deferred one is left to tool
+        search. Tool search is mentioned only when it has something left to load: a pointer at a
+        search that will find nothing costs the model a turn and tells it nothing.
         """
         causes = ["It may have been removed since it was offered"]
         if self._shared_workstream:
@@ -20272,7 +20204,7 @@ class ChatSession:
                     "call_id": call_id,
                     "func_name": func_name,
                     "header": f"\u2717 {func_name}: {exc}",
-                    "preview": f"    {preview}",
+                    "preview": _card_line(preview),
                     "needs_approval": False,
                     "error": (
                         f"JSON parse error for tool '{func_name}': {exc}\n"
@@ -20441,15 +20373,6 @@ class ChatSession:
             "shell_id": shell_id,
         }
 
-    @property
-    def _current_read_files(self) -> set[str]:
-        """The read-tracking set for the current execution context: a task
-        agent's own per-run set while one is active (so the 4-wide pool can't
-        cross-contaminate the blind-overwrite guard), else the main session's
-        ``_read_files``.  See :data:`_active_read_files`."""
-        active = _active_read_files.get()
-        return active if active is not None else self._read_files
-
     def _prepare_read_file(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         path = args.get("path", "")
         if not path:
@@ -20503,7 +20426,7 @@ class ChatSession:
                 "error": f"Error: limit must be >= 1 (got {limit})",
             }
         # Register early so a same-batch edit_file can pass the read guard.
-        self._current_read_files.add(resolved)
+        self._read_files.add(resolved)
         # Build header showing range if specified
         header = f"\u2699 read_file: {path}"
         if offset is not None or limit is not None:
@@ -20536,7 +20459,7 @@ class ChatSession:
                 "error": "Error: missing query",
             }
         path = os.path.expanduser(args.get("path", "") or ".")
-        preview = f"    /{pattern}/ in {path}"
+        preview = _card_line(f"/{pattern}/ in {path}")
         return {
             "call_id": call_id,
             "func_name": "search",
@@ -20625,12 +20548,12 @@ class ChatSession:
         if mode not in ("overwrite", "append"):
             mode = "overwrite"
         is_append = mode == "append"
-        is_overwrite = exists and resolved not in self._current_read_files and not is_append
+        is_overwrite = exists and resolved not in self._read_files and not is_append
 
         # Build preview
         preview_parts = []
         if is_symlink:
-            preview_parts.append(f"    Warning: symlink — actual target: {resolved}")
+            preview_parts.append(_card_line(f"Warning: symlink — actual target: {resolved}"))
         if is_overwrite:
             preview_parts.append("    Warning: overwriting existing file not previously read")
         if is_append:
@@ -20773,7 +20696,7 @@ class ChatSession:
         resolved = os.path.realpath(path)
         is_symlink = os.path.abspath(path) != resolved
 
-        if resolved not in self._current_read_files:
+        if resolved not in self._read_files:
             return {
                 "call_id": call_id,
                 "func_name": "edit_file",
@@ -20784,6 +20707,7 @@ class ChatSession:
             }
 
         # Pre-read to validate all edits and build diff preview
+        places: dict[int, str] = {}
         try:
             with open(resolved) as f:
                 content = f.read()
@@ -20818,6 +20742,9 @@ class ChatSession:
                             f"at lines {line_list} — use near_line or replace_all"
                         ),
                     }
+                if len(occurrences) > 1 and nl is not None:
+                    line = content.count("\n", 0, pick_nearest(content, old, nl)) + 1
+                    places[i] = f"    (at line {line}, the nearest to line {nl})"
         except FileNotFoundError:
             return {
                 "call_id": call_id,
@@ -20840,18 +20767,26 @@ class ChatSession:
         # Build diff preview
         preview_parts = []
         if is_symlink:
-            preview_parts.append(f"    Warning: symlink — actual target: {resolved}")
+            preview_parts.append(_card_line(f"Warning: symlink — actual target: {resolved}"))
         if replace_all:
             occ = content.count(edits[0]["old_string"])
             preview_parts.append(f"    (replace_all: {occ} occurrences)")
         for i, edit in enumerate(edits):
             if len(edits) > 1:
                 preview_parts.append(f"    --- edit {i + 1}/{len(edits)} ---")
-            for line in edit["old_string"].splitlines():
+            if i in places:
+                preview_parts.append(places[i])
+            # Not splitlines(), which also breaks a line at a character that a program reads on after.
+            for line in edit["old_string"].removesuffix("\n").split("\n"):
                 preview_parts.append(f"    - {line}")
             if edit["new_string"]:
-                for line in edit["new_string"].splitlines():
+                for line in edit["new_string"].removesuffix("\n").split("\n"):
                     preview_parts.append(f"    + {line}")
+                # The lines above look alike when only the last line break differs.
+                ends = edit["new_string"].endswith("\n")
+                if ends != edit["old_string"].endswith("\n"):
+                    verb = "adds" if ends else "removes"
+                    preview_parts.append(f"    ({verb} a line break at the end)")
             else:
                 n = len(edit["old_string"])
                 preview_parts.append(f"    (deletion — {n} chars removed)")
@@ -21002,7 +20937,7 @@ class ChatSession:
                 "call_id": call_id,
                 "func_name": "web_fetch",
                 "header": "\u2717 web_fetch: invalid url",
-                "preview": f"    {url}",
+                "preview": _card_line(url),
                 "needs_approval": False,
                 "error": f"Error: URL must start with http:// or https:// (got {url!r})",
             }
@@ -21018,20 +20953,19 @@ class ChatSession:
                 "header": "\u2717 web_fetch: blocked (private network)"
                 if private_block
                 else "\u2717 web_fetch: blocked",
-                "preview": f"    {url}",
+                "preview": _card_line(url),
                 "needs_approval": False,
                 "error": screen_err,
             }
         unavailable = self._unusable_web_fetch_model_error(call_id)
         if unavailable is not None:
             return unavailable
-        q_preview = question[:200] + ("..." if len(question) > 200 else "")
-        preview = f"    {url}\n    Q: {q_preview}"
+        preview = f"    {url}\n{_card_line(f'Q: {question}')}"
         private_tag = " (private network)" if private_origin else ""
         return {
             "call_id": call_id,
             "func_name": "web_fetch",
-            "header": f"\u2699 web_fetch: {url[:80]}{private_tag}",
+            "header": f"\u2699 web_fetch: {_shortened(url)}{private_tag}",
             "preview": preview,
             "needs_approval": True,
             "approval_label": "web_fetch",
@@ -21077,7 +21011,7 @@ class ChatSession:
         item: dict[str, Any] = {
             "call_id": call_id,
             "func_name": "open_preview",
-            "header": f"⚙ open_preview: {target[:80]}",
+            "header": f"⚙ open_preview: {_shortened(target)}",
             "preview": "",
             "execute": self._exec_open_preview,
             "kind": kind,
@@ -21095,12 +21029,12 @@ class ChatSession:
                     "header": "✗ open_preview: blocked (private network)"
                     if private_block
                     else "✗ open_preview: blocked",
-                    "preview": f"    {target}",
+                    "preview": _card_line(target),
                     "needs_approval": False,
                     "error": screen_err,
                 }
             if private_origin:
-                item["header"] = f"⚙ open_preview: {target[:80]} (private network)"
+                item["header"] += " (private network)"
             item.update(
                 {
                     "preview": f"    {target}",
@@ -21172,13 +21106,11 @@ class ChatSession:
         category = args.get("category", "general") or "general"
         if category not in ("general", "news", "it", "science"):
             category = "general"
-        q_preview = query[:200] + ("..." if len(query) > 200 else "")
-        preview = f"    {q_preview}"
         return {
             "call_id": call_id,
             "func_name": "web_search",
-            "header": f"\u2699 web_search: {query[:80]}",
-            "preview": preview,
+            "header": f"\u2699 web_search: {_shortened(query)}",
+            "preview": _card_line(query),
             "needs_approval": True,
             "approval_label": "web_search",
             "execute": self._exec_web_search,
@@ -21212,7 +21144,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "tool_search",
             "header": f"\u2699 tool_search: {query[:80]}",
-            "preview": f"    {query}",
+            "preview": _card_line(query),
             "needs_approval": False,
             "execute": self._exec_tool_search,
             "query": query,
@@ -21424,28 +21356,28 @@ class ChatSession:
             # ``get_skill_by_name`` returns the full prompt_templates row
             # (~30 columns including ``scan_report``, ``installed_by``,
             # ``source_url``, etc.).  Project to the minimal field set
-            # that ``_exec_task`` and ``_evaluate_intent`` actually read,
+            # that the sub-agent and ``_evaluate_intent`` actually read,
             # so the approval item doesn't drag governance metadata
-            # through any future audit serializer.
+            # through any future audit serializer.  The sub-agent runs under
+            # the text that is approved here, whatever becomes of the skill.
+            skill_id = str(skill_data["template_id"])
             skill_data = {
+                "id": skill_id,
+                # Counted as the create route does.
+                "version": get_storage().count_skill_versions(skill_id) + 1,
                 "name": skill_data["name"],
                 "content": skill_data["content"],
                 "risk_level": skill_data.get("risk_level", ""),
             }
-        # Persona = the sub-agent's identity AND its authority envelope.
+        # Persona = the sub-agent's identity AND its authority envelope: it
+        # gets that persona's own tools, more or fewer than this session has.
         # Validated at prep against the interactive kind (the general-purpose
         # personas a worker can adopt) so an invalid name becomes a clean tool
-        # error the model can react to, not a mid-exec surprise.  All four
-        # levers — prompt (identity), tools + mcp + memory (authority) — are
-        # frozen into the item; ``_exec_task`` never re-reads storage.  A
-        # restrictive persona must actually restrict the sub-agent (Principle 7
-        # attenuation), not merely relabel its identity.  Omitted → default
-        # identity, full tools.
+        # error the model can react to, not a mid-exec surprise.  The snapshot
+        # is frozen into the item, so what was approved is what runs.  None
+        # named: the sub-agent gets this session's own (``_sub_agent_task``).
         persona_arg = (args.get("persona") or "").strip()
-        persona_prompt = ""
-        persona_tools: frozenset[str] | None = None
-        persona_mcp = True
-        persona_memory = True
+        persona_snapshot: PersonaSnapshot | None = None
         if persona_arg:
             try:
                 row, perr = resolve_persona_for_kind(
@@ -21461,11 +21393,9 @@ class ChatSession:
                         "header": f"✗ task_agent: {detail}",
                         "preview": "",
                         "needs_approval": False,
-                        "error": (
-                            f"Error: {detail}. Omit `persona` for the default task-agent identity."
-                        ),
+                        "error": f"Error: {detail}. Omit `persona` to give the sub-agent yours.",
                     }
-                snap = snapshot_from_persona(row)
+                persona_snapshot = snapshot_from_persona(row)
             except Exception:
                 # Match the spawn path's defensive posture
                 # (_validate_child_persona): a storage blip or a drifted
@@ -21480,18 +21410,18 @@ class ChatSession:
                     "needs_approval": False,
                     "error": (
                         f"Error: could not resolve persona '{persona_arg}' (storage "
-                        "unavailable). Retry, or omit `persona` for the default identity."
+                        "unavailable). Retry, or omit `persona` to give the sub-agent yours."
                     ),
                 }
             # Canonical slug from the resolved row — forgiving resolution may
             # have matched a case variant or a display name, and the approval
             # header + item stamp must carry the persona's real name.
-            persona_arg = snap.name
-            persona_prompt = snap.prompt
-            persona_tools = snap.tools
-            persona_mcp = snap.mcp
-            persona_memory = snap.memory
-        preview_text = prompt[:300] + ("..." if len(prompt) > 300 else "")
+            persona_arg = persona_snapshot.name
+        added_tools = self._tools_added_by(
+            persona_snapshot or self._current_persona_snapshot(),
+            self._task_model_alias(model_override),
+        )
+        preview = textwrap.indent(prompt, "    ")
         header = "\u2699 task_agent (autonomous agent"
         if skill_data:
             # Principal-load-only skills were denied above, so a skill that
@@ -21499,26 +21429,77 @@ class ChatSession:
             header += f", skill: {skill_data['name']}"
         if persona_arg:
             header += f", persona: {persona_arg}"
+        if added_tools:
+            # In both: some cards show a call's header alone, others its preview alone.
+            header += f", adds: {added_tools}"
+            said = "Adds tools that the agent making this call doesn't have"
+            preview = f"    {said}: {added_tools}\n{preview}"
         header += ")"
         return {
             "call_id": call_id,
             "func_name": "task_agent",
             "header": header,
-            "preview": f"    {preview_text}",
+            "preview": preview,
             "needs_approval": True,
             "approval_label": "task_agent",
-            "execute": self._exec_task,
+            "execute": self._exec_sub_agent,
             "prompt": prompt,
             "model_override": model_override,
             "skill": skill_data,
             "persona": persona_arg,
-            "persona_prompt": persona_prompt,
-            "persona_tools": persona_tools,
-            "persona_mcp": persona_mcp,
-            "persona_memory": persona_memory,
+            "persona_snapshot": persona_snapshot,
+            "added_tools": added_tools,
             "_needs_origin_context": True,
-            "_requires_fresh_system_prefix": True,
         }
+
+    def _task_model_alias(self, named: str | None) -> str | None:
+        """The model of a sub-agent: the one its call *named*, else the one configured for this,
+        else this session's, never the node's default."""
+        registry = self._registry
+        configured = registry.resolve_agent_alias("task", self._config_store) if registry else None
+        return named or configured or self._model_alias
+
+    def _sub_agent_task(self, item: dict[str, Any]) -> SubAgentTask:
+        """What the sub-agent of the approved ``task_agent`` call *item* is given.
+
+        This session's own effort and temperature go along on the same model only, where another
+        one has its own.
+        """
+        registry, store = self._registry, self._config_store
+        model = self._task_model_alias(item["model_override"])
+        settings = {"instructions": self.instructions or ""}
+        if model == self._model_alias:
+            settings["temperature"] = "" if self.temperature is None else str(self.temperature)
+            settings["reasoning_effort"] = self.reasoning_effort or ""
+        if registry and (effort := registry.resolve_agent_effort("task", store)):
+            settings["reasoning_effort"] = effort
+        if skill := item["skill"]:
+            settings |= {
+                "skill": skill["name"],
+                "applied_skill_id": skill["id"],
+                "applied_skill_version": str(skill["version"]),
+                "applied_skill_content": skill["content"],
+            }
+        judge = self._judge_fallback or self._model_alias or ""
+        return SubAgentTask(
+            parent_ws_id=self._ws_id,
+            call_id=item["call_id"],
+            generation=item["_origin_generation"],
+            prompt=item["prompt"],
+            principal_id=item["_principal_id"],
+            comment=item.get("_approval_comment", ""),
+            client_type=self._client_type.value,
+            model_alias=model,
+            persona=item["persona_snapshot"] or self._current_persona_snapshot(),
+            settings=settings,
+            judge_model=self._workstream_judge_model,
+            judge_fallback=judge if judge != model else "",
+            above=self,
+            reply_ws_id=self._reply_ws_id,
+            notify_budget=self._notify_budget,
+            guard_budget=self._output_guard_judge_rl,
+            watch_runner=self._watch_runner,
+        )
 
     def _memory_principal_id(self, principal_id: str | None = None) -> str:
         """Resolve the actor for memory authorization."""
@@ -21936,6 +21917,8 @@ class ChatSession:
         ``deliver_wake_nudge_from_queue``).
         """
         from_wake = self._wake_drained_reminders is not None
+        # A summary keeps nothing of the wake itself, so its notices are stored with its time.
+        came = self.messages[-1].time if from_wake and self.messages else None
         if from_wake:
             entries = self._wake_drained_reminders or []
             self._wake_drained_reminders = None  # consume — only delivered once
@@ -21957,6 +21940,7 @@ class ChatSession:
                     source,
                     str(entry.get("text") or ""),
                     deferred_persistence=deferred_persistence,
+                    turn_time=came,
                     **meta,
                 )
             except BaseException:
@@ -22435,9 +22419,7 @@ class ChatSession:
             if skill_err:
                 return self._coord_tool_error(call_id, "spawn_workstream", skill_err)
         if initial_message:
-            first_line = initial_message.splitlines()[0]
-            preview_line = first_line[:120] + ("..." if len(first_line) > 120 else "")
-            header_bits = [f"\u2699 spawn_workstream: {preview_line}"]
+            header_bits = [f"\u2699 spawn_workstream: {_shortened(initial_message)}"]
             preview_body = textwrap.indent(initial_message, "    ")
         else:
             header_bits = ["\u2699 spawn idle workstream"]
@@ -22737,8 +22719,6 @@ class ChatSession:
             if spec.get("_error"):
                 preview_rows.append(f"  {idx}. [invalid — {spec['_error']}]")
             elif initial_message:
-                first_line = initial_message.splitlines()[0]
-                preview_line = first_line[:80] + ("..." if len(first_line) > 80 else "")
                 tag_bits = []
                 if skill:
                     tag_bits.append(f"skill={skill}")
@@ -22747,7 +22727,8 @@ class ChatSession:
                 if target_node:
                     tag_bits.append(f"node={target_node}")
                 tags = (" [" + ", ".join(tag_bits) + "]") if tag_bits else ""
-                preview_rows.append(f"  {idx}. {preview_line}{tags}")
+                first = _shortened(initial_message).replace("\n", "\n        ")
+                preview_rows.append(f"  {idx}. {first}{tags}")
             else:
                 preview_rows.append(f"  {idx}. (idle)")
 
@@ -23033,9 +23014,7 @@ class ChatSession:
             return self._coord_tool_error(call_id, "send_to_workstream", "ws_id is required")
         if not message.strip():
             return self._coord_tool_error(call_id, "send_to_workstream", "message is required")
-        first_line = message.splitlines()[0]
-        preview_line = first_line[:120] + ("..." if len(first_line) > 120 else "")
-        header = f"\u2699 send_to_workstream {ws_id}: {preview_line}"
+        header = f"\u2699 send_to_workstream {ws_id}: {_shortened(message.strip())}"
         preview_body = textwrap.indent(message, "    ")
         # Trust only relaxes own-subtree sends; foreign ws_ids always
         # prompt for approval even under trust.
@@ -23103,7 +23082,7 @@ class ChatSession:
         reason = (args.get("reason") or "").strip()
         header = f"\u2699 close_workstream: {ws_id}"
         if reason:
-            header += f" ({reason[:80]})"
+            header += f" ({_shortened(reason)})"
         return {
             "call_id": call_id,
             "func_name": "close_workstream",
@@ -23155,7 +23134,7 @@ class ChatSession:
         reason = self._coord_str_arg(args, "reason").strip()
         header = "\u2699 close_all_children"
         if reason:
-            header += f": {reason[:80]}"
+            header += f": {_shortened(reason)}"
         return {
             "call_id": call_id,
             "func_name": "close_all_children",
@@ -24026,7 +24005,7 @@ class ChatSession:
         approval_args_digest = (
             hashlib.sha256(arguments.encode("utf-8")).hexdigest()[:8] if arguments else "no-args"
         )
-        preview = f"arguments: {arguments}" if arguments else "(no arguments)"
+        preview = _card_line(f"arguments: {arguments}" if arguments else "(no arguments)")
         return {
             "call_id": call_id,
             "func_name": "skills",
@@ -24131,10 +24110,10 @@ class ChatSession:
             return self._coord_tool_error(call_id, "skills", f"create: {err_msg}")
         projected_risk = self._scan_proposed_skill(content, session_fields.get("allowed_tools"))
         preview_lines = [
-            f"    name: {name}",
+            _card_line(f"name: {name}"),
             f"    kind: {kind}",
-            f"    category: {category}",
-            f"    description: {description[:120]}",
+            _card_line(f"category: {category}"),
+            _card_line(f"description: {description}"),
             f"    content length: {len(content)} chars",
             f"    projected risk: {projected_risk or 'unknown'}",
         ]
@@ -24393,7 +24372,7 @@ class ChatSession:
             projected_risk = self._scan_proposed_skill(final_content, final_at)
         else:
             projected_risk = current_risk
-        preview_lines = [f"    name: {name}"]
+        preview_lines = [_card_line(f"name: {name}")]
         for k, v in updates.items():
             if k == "content":
                 preview_lines.append(f"    content: <{len(v)} chars>")
@@ -24403,8 +24382,7 @@ class ChatSession:
                 # Whole: a cut list could hide a tool or a target.
                 preview_lines.append(f"    {k}: {v}")
             else:
-                vstr = str(v)
-                preview_lines.append(f"    {k}: {vstr[:120]}")
+                preview_lines.append(_card_line(f"{k}: {v}"))
         # If the *final* state grants tool approvals, say what it grants on the approval card.
         # Compute against the resolved final state — not just the existing row — so an update
         # that explicitly turns auto_approve OFF doesn't false-positive the warning, and an
@@ -24599,7 +24577,7 @@ class ChatSession:
             if normalized != "[]":
                 existing_notify = normalized
         preview_lines = [
-            f"    name: {name}",
+            _card_line(f"name: {name}"),
             f"    enabled: {bool(existing.get('enabled'))} -> {enable}",
         ]
         if existing_risk:
@@ -25273,17 +25251,16 @@ class ChatSession:
 
         def _progress(snap: dict[str, Any], elapsed: float) -> None:
             # Cooperative cancel seam.  ``wait_for_workstream`` holds no
-            # cancel handle and its wait loop blocks on the ChildEventBus
-            # (woken by child state changes and queued user messages, never
-            # by a cancel), so without this a cancelled coordinator parked
+            # cancel handle, so without this a cancelled coordinator parked
             # in a wait stays pinned for up to WAIT_MAX_TIMEOUT (600s).  The
-            # loop calls this callback every ~2s heartbeat and wraps it in
-            # ``except Exception`` — but ``GenerationCancelled`` is a
-            # ``BaseException``, so raising here propagates cleanly out of
-            # the wait into the send() cancel handler.  ~2s abort instead of
-            # up to 600s.  Scoped to the wait's generation: a force-cancel
-            # installs a fresh ``_cancel_event`` for the next turn, so the
-            # event alone reads an abandoned wait as still running.
+            # loop calls this callback on every tick, and a Stop or close
+            # sets ``waker`` to bring the next tick at once.  The loop wraps
+            # the call in ``except Exception`` — but ``GenerationCancelled``
+            # is a ``BaseException``, so raising here propagates cleanly out
+            # of the wait into the send() cancel handler.  Scoped to the
+            # wait's generation: a force-cancel installs a fresh
+            # ``_cancel_event`` for the next turn, so the event alone reads
+            # an abandoned wait as still running.
             self._check_cancelled(origin_generation)
             now = time.monotonic()
             # A starting or stalled child's ``dispatch_age_s`` grows every
@@ -25315,8 +25292,9 @@ class ChatSession:
         # (#1339): ``queue_message`` sets ``waker``, the client's loop wakes,
         # finds ``_wait_interrupt_reason`` non-empty and returns the current
         # snapshot marked ``interrupted``; the message then drains at the
-        # tool-result seam like any interjection.  Registered for this call
-        # only and removed on every exit, a cancel's raise included.
+        # tool-result seam like any interjection.  A Stop or close sets it
+        # too, and ``_progress`` raises on that tick.  Registered for this
+        # call only and removed on every exit, a cancel's raise included.
         waker = threading.Event()
         with self._queued_lock:
             self._wait_wakers.add(waker)
@@ -25767,12 +25745,7 @@ class ChatSession:
         parts = func_name.split("__", 2)
         display = f"{parts[1]}/{parts[2]}" if len(parts) == 3 else func_name
 
-        preview_lines = []
-        for key, val in args.items():
-            val_str = str(val)
-            if len(val_str) > 200:
-                val_str = val_str[:200] + "..."
-            preview_lines.append(f"    {key}: {val_str}")
+        preview_lines = [_card_line(f"{key}: {val}") for key, val in args.items()]
         preview = "\n".join(preview_lines) if preview_lines else "    (no arguments)"
 
         return {
@@ -25895,7 +25868,7 @@ class ChatSession:
             "call_id": call_id,
             "func_name": "read_resource",
             "header": "\u2699 read_resource",
-            "preview": f"    uri: {uri}",
+            "preview": _card_line(f"uri: {uri}"),
             "needs_approval": True,
             "approval_label": f"mcp_resource__{self._normalize_resource_uri(uri)}",
             "execute": self._exec_read_resource,
@@ -25983,7 +25956,7 @@ class ChatSession:
                 "error": "arguments must be a JSON object with string values",
             }
         arguments = {str(k): str(v) for k, v in raw_arguments.items()}
-        preview_parts = [f"    name: {name}"]
+        preview_parts = [_card_line(f"name: {name}")]
         if arguments:
             preview_parts.append(f"    arguments: {arguments}")
         return {
@@ -26053,9 +26026,11 @@ class ChatSession:
         # stderr record could land inside an unfinished stdout line.  Each
         # capture retains bounded edges, and the two are joined as edges too,
         # so the fold still cuts once against the command's true output size.
+        # The margin at each edge holds the rest of a credential at that cut.
         retention = self._executor_capture_chars()
-        stdout_capture = BoundedTextBuffer(retention)
-        stderr_capture = BoundedTextBuffer(retention)
+        edge = retention + CUT_MARGIN_CHARS
+        stdout_capture = BoundedTextBuffer(edge)
+        stderr_capture = BoundedTextBuffer(edge)
         # One gate closes the capture.  Set in the ``finally`` below, it turns
         # late drain callbacks into discard-only drains (neither buffered nor
         # forwarded to the UI) once this execution closure ends, so an escaped
@@ -26072,9 +26047,7 @@ class ChatSession:
             elif out.original_chars == 0:
                 source = err
             else:
-                source = join_projection_sources(
-                    out, err, separator="\n", retention_chars=retention
-                )
+                source = join_projection_sources(out, err, separator="\n", retention_chars=edge)
             # Below the retention this is the complete output.  Above it, a
             # lossy rendering keeps its source edges attached so the fold
             # renders once against the true size; stripping would hand back a
@@ -26327,7 +26300,6 @@ class ChatSession:
             shell = self._background_shells.spawn(
                 command,
                 env=scrubbed_env(extra=self._skill_resource_env()),
-                owner=_active_shell_owner.get(),
                 stop_on_error=item.get("stop_on_error") is True,
             )
         except (RuntimeError, OSError) as e:
@@ -26339,19 +26311,9 @@ class ChatSession:
         msg = (
             f"Started background shell {shell.shell_id} (pid {shell.pid}). "
             f'Read new output with bash_output(id="{shell.shell_id}"); stop it with '
-            f'kill_shell(id="{shell.shell_id}").'
+            f'kill_shell(id="{shell.shell_id}"). '
+            "It runs until it exits or is killed; a system notice will announce its exit."
         )
-        if shell.owner is None:
-            msg += " It runs until it exits or is killed; a system notice will announce its exit."
-        else:
-            # Sub-agent scope: the shell dies with this agent.  Said here so
-            # the agent doesn't promise its parent a server that will be
-            # reaped the moment it returns.
-            msg += (
-                " It is scoped to this agent and will be terminated when the "
-                "agent finishes — do not report it to your caller as still "
-                "running; read/verify what you need before returning."
-            )
         self._report_tool_result(call_id, "bash", msg)
         return call_id, msg
 
@@ -26359,10 +26321,9 @@ class ChatSession:
         """Delta read of a background shell: only output since the last read."""
         call_id, shell_id = item["call_id"], item["shell_id"]
         filter_arg = item.get("filter")
-        # Read whole lines up to what the consumer will admit, the fold's cap
-        # or a task agent's own clip, leaving the rest unread for the next
-        # call: a delta the consumer has to cut has already been consumed past
-        # the cut.  The cap is an estimate that siblings in the batch or a
+        # Read whole lines up to what the fold will admit, leaving the rest
+        # unread for the next call: a delta the fold has to cut has already
+        # been consumed past the cut.  The cap is an estimate that siblings in the batch or a
         # mid-turn compaction can move, so the fold's marker with its consumed
         # notice and, at an exhausted allowance, the guaranteed floor remain
         # the backstops; an exhausted estimate reads at most one line.
@@ -26370,7 +26331,6 @@ class ChatSession:
         try:
             read = self._background_shells.read(
                 shell_id,
-                owner=_active_shell_owner.get(),
                 filter_pattern=filter_arg,
                 max_chars=max(0, read_cap - _BASH_OUTPUT_READ_RESERVE_CHARS),
             )
@@ -26436,7 +26396,7 @@ class ChatSession:
         """Kill a background shell's whole process group."""
         call_id, shell_id = item["call_id"], item["shell_id"]
         try:
-            shell = self._background_shells.kill(shell_id, owner=_active_shell_owner.get())
+            shell = self._background_shells.kill(shell_id)
         except UnknownShellError as e:
             msg = f"Error: {e}"
             self._report_tool_result(call_id, "kill_shell", msg, is_error=True)
@@ -26474,11 +26434,8 @@ class ChatSession:
         a ``valid_until`` predicate so a notice whose shell is gone
         (registry closed with the workstream) is dropped, not delivered.
         Push the notice, let the model pull the detail via ``bash_output``
-        — bounds context.  Sub-agent shells get no notice: the sub-loop is
-        synchronous and polls; its shells die with it.
+        — bounds context.
         """
-        if shell.owner is not None:
-            return
         cmd_excerpt = shell.command.split("\n")[0][:80]
         unread = shell.unread_lines
         registry = self._background_shells
@@ -26569,13 +26526,13 @@ class ChatSession:
 
         all_lines, _, err = self._read_text_lines(path)
         if err:
-            self._current_read_files.discard(resolved)
+            self._read_files.discard(resolved)
             if not os.path.exists(resolved):
                 err += self._attached_file_note(path)
             self._report_tool_result(call_id, "read_file", err, is_error=True)
             return call_id, err
 
-        self._current_read_files.add(resolved)
+        self._read_files.add(resolved)
         total_lines = len(all_lines)
 
         # Slice if offset/limit specified
@@ -26607,13 +26564,13 @@ class ChatSession:
             try:
                 size = os.path.getsize(resolved)
             except OSError as e:
-                self._current_read_files.discard(resolved)
+                self._read_files.discard(resolved)
                 msg = f"Error: {path}: {e}"
                 if not os.path.exists(resolved):
                     msg += self._attached_file_note(path)
                 self._report_tool_result(call_id, "read_file", msg, is_error=True)
                 return call_id, msg
-            self._current_read_files.add(resolved)
+            self._read_files.add(resolved)
             desc = f"image (no vision, {size:,} bytes)"
             self._report_tool_result(call_id, "read_file", desc)
             return call_id, (
@@ -26630,25 +26587,25 @@ class ChatSession:
                 with open(resolved, "rb") as f:
                     raw = f.read(_IMAGE_SIZE_CAP + 1)
         except FileNotFoundError:
-            self._current_read_files.discard(resolved)
+            self._read_files.discard(resolved)
             msg = f"Error: {path} not found" + self._attached_file_note(path)
             self._report_tool_result(call_id, "read_file", msg, is_error=True)
             return call_id, msg
         except Exception as e:
-            self._current_read_files.discard(resolved)
+            self._read_files.discard(resolved)
             msg = f"Error reading {path}: {e}"
             self._report_tool_result(call_id, "read_file", msg, is_error=True)
             return call_id, msg
 
         if not stat.S_ISREG(st.st_mode):
-            self._current_read_files.discard(resolved)
+            self._read_files.discard(resolved)
             msg = f"Error: {path} is not a regular file."
             self._report_tool_result(call_id, "read_file", msg, is_error=True)
             return call_id, msg
 
         size = max(st.st_size, len(raw))  # the file may have grown since the stat
         if size > _IMAGE_SIZE_CAP:
-            self._current_read_files.discard(resolved)
+            self._read_files.discard(resolved)
             size_mb = size / (1024 * 1024)
             cap_mb = _IMAGE_SIZE_CAP / (1024 * 1024)
             msg = (
@@ -26663,7 +26620,7 @@ class ChatSession:
         # request, and every later request once the result is stored.
         mime = sniff_image_mime(raw)
         if mime not in MODEL_IMAGE_MIMES:
-            self._current_read_files.discard(resolved)
+            self._read_files.discard(resolved)
             msg = (
                 f"Error: {path} is not a PNG, JPEG or WebP image, the image formats "
                 "read_file can send."
@@ -26671,9 +26628,9 @@ class ChatSession:
             self._report_tool_result(call_id, "read_file", msg, is_error=True)
             return call_id, msg
 
-        self._current_read_files.add(resolved)
+        self._read_files.add(resolved)
         # Flattened as it enters the conversation, like an upload: a session stores this image
-        # as sent, and a task agent sends these parts as they are.
+        # as sent.
         image = flatten_image(raw, max_bytes=_IMAGE_SIZE_CAP)
         content_parts: list[dict[str, Any]] = [
             {"type": "text", "text": ControllerText(f"Image file: {path} ({len(raw):,} bytes)")},
@@ -26865,7 +26822,7 @@ class ChatSession:
         if err:
             self._report_tool_result(call_id, "diff_file", err, is_error=True)
             return call_id, err
-        self._current_read_files.add(resolved_a)
+        self._read_files.add(resolved_a)
 
         if path_b:
             label_b = path_b
@@ -26873,7 +26830,7 @@ class ChatSession:
             if err:
                 self._report_tool_result(call_id, "diff_file", err, is_error=True)
                 return call_id, err
-            self._current_read_files.add(resolved_b)
+            self._read_files.add(resolved_b)
         else:
             label_b = "(provided content)"
             lines_b = (content_b or "").splitlines(keepends=True)
@@ -26888,108 +26845,17 @@ class ChatSession:
         # a huge diff is never materialized whole.  The two retained edges
         # together cover any cap the result fold can apply, so the fold stays
         # the single truncation point and its marker reports the diff's real
-        # size.
-        diff_buffer = BoundedTextBuffer(self._executor_capture_chars())
+        # size.  The margin holds the rest of a credential at that cut.
+        retention = self._executor_capture_chars()
+        diff_buffer = BoundedTextBuffer(retention + CUT_MARGIN_CHARS)
         line_count = 0
         for line in difflib.unified_diff(lines_a, lines_b, fromfile=path_a, tofile=label_b, n=ctx):
             line_count += 1
             diff_buffer.append(line)
-        output = diff_buffer.projected() if line_count else "(no differences)"
+        output = diff_buffer.projected(retention) if line_count else "(no differences)"
         desc = f"{line_count} diff lines" if line_count else "identical"
         self._report_tool_result(call_id, "diff_file", desc)
         return call_id, output
-
-    def _note_agent_child(self, child_call_id: str, parent_call_id: str | None) -> None:
-        """Register a sub-agent tool call under its parent task_agent call so the
-        UI can nest the step (see ``SessionUIBase.note_agent_child``).  No-op when
-        there's no parent (a top-level ``_run_agent``) or the UI doesn't support
-        it (CLI / eval / fixtures)."""
-        if not parent_call_id:
-            return
-        fn = getattr(self.ui, "note_agent_child", None)
-        if fn is not None:
-            fn(child_call_id, parent_call_id)
-
-    def _clear_agent_children(
-        self,
-        parent_call_id: str | None,
-        *,
-        child_ids: set[str] | None = None,
-    ) -> None:
-        """Drop a finished task agent's child registrations.
-
-        ``child_ids`` narrows cleanup to one invocation.  Parent call ids may
-        be reused by a force successor, so an abandoned run must never clear
-        every child currently nested under that public id.
-        """
-        if not parent_call_id:
-            return
-        fn = getattr(self.ui, "clear_agent_children", None)
-        if fn is not None:
-            fn(parent_call_id, child_ids=child_ids)
-
-    def _paint_agent_step(self, parent_call_id: str | None, item: dict[str, Any]) -> None:
-        """Paint a sub-agent's auto-tool step (web pending row / CLI leg) — the
-        typed successor to the old per-turn ``on_info`` leg.  No-op without a
-        parent or on a UI that doesn't render agent steps (eval / fixtures)."""
-        if not parent_call_id:
-            return
-        fn = getattr(self.ui, "on_agent_step", None)
-        if fn is not None:
-            fn(parent_call_id, item)
-
-    def _paint_agent_context(
-        self,
-        parent_call_id: str | None,
-        prompt_tokens: int,
-        context_window: int,
-        *,
-        generation: int,
-    ) -> None:
-        """Publish one normalized task-agent context reading when supported."""
-        if not parent_call_id:
-            return
-        fn = getattr(self.ui, "on_agent_context", None)
-        if fn is not None:
-            try:
-                fn(
-                    parent_call_id,
-                    prompt_tokens,
-                    context_window,
-                    generation=generation,
-                )
-            except Exception:
-                # Context telemetry is advisory. A custom UI hook must not
-                # reclassify a completed model call or a committed compaction
-                # as failed after the provider/context state already changed.
-                log.debug(
-                    "session.agent_context.publish_failed ws=%s call_id=%s generation=%d",
-                    self._ws_id[:8],
-                    parent_call_id,
-                    generation,
-                    exc_info=True,
-                )
-
-    def _clear_agent_transients(self, parent_call_id: str | None, *, generation: int) -> None:
-        """Best-effort clear of generation-scoped task-agent reconnect state."""
-        if not parent_call_id:
-            return
-        fn = getattr(self.ui, "clear_agent_transients", None)
-        if fn is not None:
-            try:
-                fn(parent_call_id, generation=generation)
-            except Exception:
-                # A custom UI hook must not suppress the task's authoritative
-                # terminal result. SessionUIBase's implementation is
-                # in-memory/infallible; this guard preserves the fault-isolation
-                # posture of every other optional task-agent UI hook.
-                log.debug(
-                    "session.agent_context.cleanup_failed ws=%s call_id=%s generation=%d",
-                    self._ws_id[:8],
-                    parent_call_id,
-                    generation,
-                    exc_info=True,
-                )
 
     def _clear_agent_transients_before_generation(self, generation: int) -> None:
         """Best-effort purge of reconnect state owned by retired workers."""
@@ -27008,1333 +26874,92 @@ class ChatSession:
                 exc_info=True,
             )
 
-    def _begin_agent_scope(self) -> None:
-        """Mark a task agent as in flight so the web pane drops its ``on_info``
-        progress chatter (it can't nest under the card — no call_id).  Bracketed
-        with :meth:`_end_agent_scope`; getattr-guarded → no-op on the CLI (keeps
-        its info lines) and on eval / fixtures."""
-        fn = getattr(self.ui, "begin_agent_scope", None)
-        if fn is not None:
-            fn()
+    def _exec_sub_agent(self, item: dict[str, Any]) -> tuple[str, str]:
+        """Run an approved ``task_agent`` call as a workstream of its own and return what it did.
 
-    def _end_agent_scope(self) -> None:
-        """Leave a task agent's scope — getattr-guarded twin of
-        :meth:`_begin_agent_scope`."""
-        fn = getattr(self.ui, "end_agent_scope", None)
-        if fn is not None:
-            fn()
-
-    def _stash_agent_steps(self, call_id: str | None, steps: list[dict[str, Any]]) -> None:
-        """Retain one already-bounded task recall projection when supported."""
-
-        if not call_id:
-            return
-        fn = getattr(self.ui, "stash_agent_trajectory", None)
-        if fn is not None:
-            fn(call_id, steps)
-
-    def _run_agent(
-        self,
-        agent_turns: list[Turn],
-        label: str = "agent",
-        tools: list[dict[str, Any]] | None = None,
-        auto_tools: set[str] | None = None,
-        reasoning_effort: str | None = None,
-        agent_alias: str | None = None,
-        parent_call_id: str | None = None,
-        principal_id: str | None = None,
-        origin_cancel_event: threading.Event | None = None,
-        origin_generation: int = 0,
-        execution_journal: _TaskExecutionJournal | None = None,
-        origin_witness: _ApprovalCancelWitness | None = None,
-    ) -> str:
-        """Run one autonomous child under an independently abortable scope.
-
-        The wrapper owns registration, ContextVar propagation to child tools,
-        and exact cleanup.  The loop below never observes a task-agent run
-        without a registered provider-stream handle.  *origin_witness* is the
-        launching batch's approval witness (see
-        ``_registered_parallel_model_cancel_scope``).
+        The call waits for its sub-agent.  A Stop or a close of this session and a Ctrl-C end the
+        wait and stop the sub-agent, which does the same one level down.  The row that this call
+        ends with then says what was done, and what may have been.
         """
-        parent_event = self._cancel_event if origin_cancel_event is None else origin_cancel_event
-        journal = execution_journal or _TaskExecutionJournal(agent_turns)
-        with self._registered_parallel_model_cancel_scope(
-            parent_event,
-            origin_generation,
-            origin_witness,
-        ) as cancel_scope:
-            context_token = _active_task_agent_cancel_scope.set(cancel_scope)
-            try:
-                cancel_scope.check()
-                try:
-                    return self._run_agent_loop(
-                        agent_turns,
-                        label=label,
-                        tools=tools,
-                        auto_tools=auto_tools,
-                        reasoning_effort=reasoning_effort,
-                        agent_alias=agent_alias,
-                        parent_call_id=parent_call_id,
-                        principal_id=principal_id,
-                        cancel_scope=cancel_scope,
-                        origin_generation=origin_generation,
-                        execution_journal=journal,
-                    )
-                except GenerationCancelled:
-                    # Model-issued calls that never crossed their execute
-                    # boundary are deterministically NONE, not an in-flight
-                    # UNKNOWN. Fill those ledger rows before the parent builds
-                    # its cancellation disposition; calls that did start and
-                    # never returned deliberately remain gaps.
-                    journal.materialize_unstarted(agent_turns)
-                    raise
-            finally:
-                _active_task_agent_cancel_scope.reset(context_token)
-
-    def _run_agent_loop(
-        self,
-        agent_turns: list[Turn],
-        label: str = "agent",
-        tools: list[dict[str, Any]] | None = None,
-        auto_tools: set[str] | None = None,
-        reasoning_effort: str | None = None,
-        agent_alias: str | None = None,
-        parent_call_id: str | None = None,
-        principal_id: str | None = None,
-        *,
-        cancel_scope: _ParallelModelCancelScope,
-        origin_generation: int,
-        execution_journal: _TaskExecutionJournal,
-    ) -> str:
-        """Run an autonomous agent loop.
-
-        Args:
-            agent_turns: Pre-built sub-harness trajectory (system + user) as
-                neutral ``Turn`` objects, lowered to wire dicts at the API
-                boundary.  Mutated in place — every assistant turn and tool
-                result is appended as the loop runs.
-            label: Display prefix for progress lines (e.g. "task").
-            tools: Tool definitions to send to the API. Defaults to the
-                session's task tool set.
-            auto_tools: Set of tool names the agent may execute. Defaults to
-                TASK_AUTO_TOOLS.
-            reasoning_effort: Override reasoning effort for this agent.
-            agent_alias: Per-call model alias override (the LLM passed
-                ``model="<alias>"`` to task_agent).  Wins over
-                the registry's per-kind resolution when set.  Caller is
-                expected to have validated the alias against the registry;
-                an unknown alias here raises ``ValueError``.
-            parent_call_id: The task_agent call_id this sub-agent runs under,
-                threaded so each sub-tool's events get tagged for UI nesting.
-                ``None`` for a top-level run (no nesting).
-            principal_id: Identity captured when the parent turn prepared the
-                task. ``None`` captures the current session actor for direct
-                callers.
-            cancel_scope: Registered per-run cancellation and provider-stream
-                owner.  Never shared with the foreground session stream.
-            origin_generation: Parent send generation that owns every child
-                UI and audit publication. Zero for direct unscoped callers.
-
-        Returns:
-            Final content string from the agent.
-        """
-        agent_principal = (
-            (self._mcp_effective_user_id or "") if principal_id is None else principal_id
-        ).strip()
-        if tools is None:
-            tools = self._task_tools
-        if auto_tools is None:
-            auto_tools = TASK_AUTO_TOOLS
-        max_tool_turns = self.agent_max_turns
-        # ``execution_journal`` is bounded cancellation/recall truth.
-        # ``context_turns`` is the bounded trajectory sent back to the model and
-        # may be replaced by compaction; ``agent_turns`` retains only raw turns
-        # since the latest replacement for direct-call diagnostics. The initial
-        # system/skill/delegation prefix is immutable controller context.
-        context_turns = list(agent_turns)
-        agent_prefix = tuple(agent_turns)
-
-        # Resolve agent model: explicit per-call override wins, then the
-        # model.task_alias setting, then the per-kind registry override
-        # (task_model), then the session-wide agent_model fallback, then the
-        # session's primary model. A configured alias that isn't loaded raises
-        # from resolve_model_binding rather than running another model (#1359).
-        if agent_alias is not None:
-            if self._registry is None or not self._registry.has_alias(agent_alias):
-                raise ValueError(f"Unknown agent_alias '{agent_alias}'")
-        else:
-            agent_alias = (
-                self._registry.resolve_agent_alias(label, self._config_store)
-                if self._registry
-                else None
-            )
-        primary_lane = self._primary_lane()
-        if self._registry and agent_alias and agent_alias != self._model_alias:
-            agent_binding = resolve_model_binding(
-                self._registry,
-                agent_alias,
-                config_store=self._config_store,
-                backend_auth_resolver=self._model_backend_auth_token,
-            )
-            lane = agent_binding.lane
-        else:
-            # The whole sub-agent invocation inherits one semantic snapshot of
-            # the primary lane.  A reload never splices a different
-            # provider/model/config into its native trajectory.  Retirement of
-            # the old registry client may instead abort this invocation; the
-            # next invocation resolves the replacement lane.
-            lane = primary_lane
-            agent_alias = lane.alias or None
-
-        # Per-kind reasoning effort.  Explicit caller arg wins; otherwise
-        # delegate to the registry which knows the per-kind default (task
-        # returns None to inherit the session).
-        if reasoning_effort is None and self._registry:
-            reasoning_effort = self._registry.resolve_agent_effort(label, self._config_store)
-
-        # Gate web_search: remove when neither the agent model's provider nor a backend runs it
-        agent_caps = require_lane_capabilities(lane)
-        if not self._web_search_available(agent_caps):
-            tools = _without_tool(tools, "web_search")
-        # The list is final: a description stops naming a tool this agent is not sent
-        # (``only_with_tool``).  Here, after the last gate, so every caller's list is covered.
-        tools = drop_text_for_absent_tools(tools)
-
-        # The agent's resolved lane.  Caps and extra_params are computed once
-        # per run (above, against the agent's own alias); the live per-call
-        # operator flags (replay-reasoning, Phase 5 vLLM attach) re-resolve
-        # inside ``model_turn`` through the carried registry, so mid-session
-        # admin toggles keep applying exactly as they did pre-extraction.
-        # Session-knob relay is SAME-LANE ONLY: on the fall-through (agent
-        # runs the session's own model) the workstream/user-resolved session
-        # temperature and effort apply to sub-agent calls exactly as they do
-        # to the main loop; on a distinct task alias neither relays — a
-        # relay there would make the task alias's own configured knobs
-        # unreachable (the model's configuration is the source of truth).
-        # Agent trajectories stay excluded from the persistence/replay
-        # contract — history is in-memory, rebuilt per ``_run_agent``
-        # invocation; the native lane carried here serves the WITHIN-RUN
-        # reasoning continuity of the agent's own tool loop.
-        same_lane = (lane.alias or "") == (primary_lane.alias or "")
-        agent_reasoning_effort = reasoning_effort or (self.reasoning_effort if same_lane else None)
-        # Keep the initiating principal pinned for the whole sub-agent run,
-        # but defer each credential mint until model_turn has acquired this
-        # alias's admission slot.  A long queue can outlive a bearer token;
-        # the principal-bound resolver refreshes at the dispatch boundary
-        # without consulting a later shared-workstream actor.
-        cancel_scope.check()
-        lane = self._lane_for_backend_auth_principal(lane, agent_principal)
-        # With tools.web_fetch_alias empty, web_fetch reads with the model that
-        # called it: this agent's lane, at the effort its own turns use.
-        web_fetch_caller_lane = dataclasses.replace(
-            lane, reasoning_effort=agent_reasoning_effort or lane.reasoning_effort
-        )
-        agent_context_window = self._context_window_for_lane(lane)
-        bound_measure = self._message_measure(lane_producer(lane))
-        context_estimator = PromptTokenEstimator(
-            measure=bound_measure.measure,
-            lane_measure=bound_measure.lane,
-            tool_def_chars=serialized_tool_chars(tools),
-        )
-        compaction_policy = self._compaction_policy(agent_context_window)
-
-        def _api_call(
-            turns: list[Turn],
-            _tools: list[dict[str, Any]] | None = tools,
-        ) -> ModelTurnResult:
-            cancel_scope.check()
-            try:
-                agent_result = model_turn(
-                    lane,
-                    turns,
-                    tools=_tools,
-                    product_recovery=True,
-                    on_completed=lambda usage: self._record_aux_usage(usage, model=lane.model),
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature if same_lane else None,
-                    reasoning_effort=agent_reasoning_effort,
-                    mint=mint,
-                    wire_id_map=wire_id_map,
-                    cancel_ref=cancel_scope.cancel_ref,
-                    acting_principal_id=agent_principal,
-                    prepare_wire=self._prepare_task_agent_wire,
-                    clean_trailing_info=self._clean_incoming_text,
-                )
-            except Exception:
-                cancel_scope.check()
-                raise
-            try:
-                # Stop wins over a result arriving in the same scheduling
-                # window: never append or accept a stale child response
-                # after its originating run was cancelled.
-                cancel_scope.check()
-                agent_usage = agent_result.usage
-                agent_context_tokens: int | None = None
-                if agent_usage is not None:
-                    # The badge paints the context the next request carries
-                    # before the turn's text: the anchor the estimator installs
-                    # plus the accepted turn's replay charge, the figure
-                    # append_accepted charges when the turn lands.
-                    agent_context_tokens = context_estimator.observe(
-                        usage=agent_usage,
-                        messages=turns,
-                        wire_messages=agent_result.wire_msgs,
-                        tool_def_chars=agent_result.tool_def_chars,
-                    ) + bound_measure.lane(agent_result.turn)
-                if agent_context_tokens is not None and parent_call_id:
-                    published = self._publish_for_generation(
-                        origin_generation,
-                        functools.partial(
-                            self._paint_agent_context,
-                            parent_call_id,
-                            agent_context_tokens,
-                            agent_context_window,
-                            generation=origin_generation,
-                        ),
-                        allow_cancelled=False,
-                    )
-                    if not published:
-                        raise GenerationCancelled()
-                return agent_result
-            except Exception as error:
-                cancel_scope.check()
-                if isinstance(error, (ModelTurnLocalError, DeadlineCancelledError)):
-                    raise
-                raise ModelTurnLocalError(error, stage="task result publication") from error
-
-        def _execute_agent_tool(
-            prepared: dict[str, Any],
-            tool_name: str,
-        ) -> tuple[str, Any]:
-            execute_item = prepared
-            if tool_name == "web_fetch":
-                # Keep provider handles out of judge/approval/UI payloads; the
-                # ref and the lane exist only on the execution copy that
-                # consumes them.
-                execute_item = {
-                    **prepared,
-                    "_model_cancel_ref": cancel_scope.cancel_ref,
-                    "_origin_generation": origin_generation,
-                    "_caller_lane": web_fetch_caller_lane,
-                }
-            # This is the final admission read before crossing the executor
-            # boundary.  A cancellation that wins before it is a confirmed
-            # NONE; one that lands after this read races real execution and is
-            # therefore conservatively tracked as started/UNKNOWN until a
-            # result establishes a tighter disposition.
-            cancel_scope.check()
-            execution_journal.mark_started(str(prepared.get("call_id") or ""))
-            return self._execute_timed(execute_item, origin_generation)
-
-        def _finish_synthesis(content: str) -> str:
-            cancel_scope.check()
-            guarded = self._guard_subagent_synthesis(
-                content,
-                label,
-                principal_id=agent_principal,
-                cancel_ref=cancel_scope.cancel_ref,
-                my_generation=origin_generation,
-            )
-            cancel_scope.check()
-            return guarded
-
-        compaction_advised = False
-        # Cooperative soft compaction is admitted once per effect epoch.  A
-        # successful summary is not itself progress: if its irreducible prefix
-        # remains over soft, re-arming before another tool result creates an
-        # unbounded model -> summary -> model loop that never advances ``turn``.
-        tool_progress_epoch = 0
-        compacted_epoch: int | None = None
-        failed_compaction_signature: tuple[int, int, int, int] | None = None
-
-        def _context_signature(
-            prospective_turns: tuple[Turn, ...] = (),
-            *,
-            tool_def_chars: int | None = None,
-        ) -> tuple[int, int, int, int]:
-            request_turns = [*context_turns, *prospective_turns]
-            next_tool_chars = (
-                context_estimator.tool_def_chars if tool_def_chars is None else tool_def_chars
-            )
-            used = context_estimator.estimate_with_tool_defs(
-                request_turns,
-                tool_def_chars=next_tool_chars,
-            )
-            return len(context_turns), len(prospective_turns), next_tool_chars, used
-
-        def _task_compaction_event(
-            compaction_id: int,
-            payload: dict[str, Any],
-        ) -> None:
-            if not parent_call_id:
-                return
-            self._compaction_event(
-                origin_generation,
-                {
-                    **payload,
-                    "compaction_id": compaction_id,
-                    "target": "task_agent",
-                    "parent_call_id": parent_call_id,
-                },
-            )
-
-        def _agent_summary_runtime(
-            compaction_id: int,
-            *,
-            continuation_tool_def_chars: int | None = None,
-        ) -> SummaryRuntime:
-            prefix_tokens = context_estimator.tokens_for(agent_prefix)
-            tool_chars = (
-                context_estimator.tool_def_chars
-                if continuation_tool_def_chars is None
-                else continuation_tool_def_chars
-            )
-            tool_tokens = int(tool_chars / context_estimator.chars_per_token)
-            return self._build_summary_runtime(
-                lane,
-                my_generation=origin_generation,
-                context_window=agent_context_window,
-                chars_per_token=context_estimator.chars_per_token,
-                continuation_overhead_tokens=prefix_tokens + tool_tokens,
-                principal_id=agent_principal,
-                reasoning_effort=agent_reasoning_effort,
-                cancel_ref_factory=lambda: cancel_scope.cancel_ref,
-                check_cancelled=cancel_scope.check,
-                on_progress=functools.partial(_task_compaction_event, compaction_id),
-                use_session_temperature=same_lane,
-            )
-
-        def _compact_agent_context(
-            where: str,
-            *,
-            carry_spill: bool = False,
-            prospective_turns: tuple[Turn, ...] = (),
-            next_tool_def_chars: int | None = None,
-        ) -> bool:
-            """Summarize and atomically replace only this agent's model context."""
-
-            nonlocal compaction_advised, compacted_epoch, failed_compaction_signature
-            cancel_scope.check()
-            signature = _context_signature(
-                prospective_turns,
-                tool_def_chars=next_tool_def_chars,
-            )
-            if signature == failed_compaction_signature:
-                return False
-            # There must be work beyond the immutable harness prefix to reclaim.
-            if len(context_turns) <= len(agent_prefix):
-                failed_compaction_signature = signature
-                return False
-            compaction_advised = False
-            # The immutable controller prefix is reattached verbatim below, so
-            # summarize only the replaceable suffix. Including the task prompt
-            # in both places wastes the reclaimed budget and lets a paraphrase
-            # compete with the authoritative delegation contract.
-            blocks = self._summary_blocks(dicts_from_turns(context_turns[len(agent_prefix) :]))
-            if not blocks:
-                failed_compaction_signature = signature
-                return False
-            compaction_id = self._next_compaction_id()
-            runtime = _agent_summary_runtime(
-                compaction_id,
-                continuation_tool_def_chars=next_tool_def_chars,
-            )
-            start_payload: dict[str, Any] = {
-                "phase": "start",
-                "trigger": "auto",
-                "where": where,
-            }
-            if where != "context overflow":
-                start_payload["pct"] = round(self.auto_compact_pct * 100)
-            if not self._publish_for_generation(
-                origin_generation,
-                functools.partial(_task_compaction_event, compaction_id, start_payload),
-                allow_cancelled=False,
-            ):
-                raise GenerationCancelled()
-
-            settled = False
-
-            def _settle(payload: dict[str, Any]) -> None:
-                nonlocal settled
-                if settled:
-                    return
-                # Mark first: the common emitter is raise-proof, but custom test
-                # doubles should not turn one attempted terminal edge into two.
-                settled = True
-                _task_compaction_event(compaction_id, payload)
-
-            try:
-                summary_result = self._compaction_engine.summarize_blocks(blocks, runtime)
-                if not summary_result.text.strip():
-                    failed_compaction_signature = signature
-                    _settle(
-                        {
-                            "phase": "end",
-                            "ok": False,
-                            "reason": "empty_summary",
-                            "message": "Task-agent context compaction returned an empty summary.",
-                            "trigger": "auto",
-                        }
-                    )
-                    self.ui.on_info(f"[{label}] context compaction returned an empty summary")
-                    return False
-
-                summary = summary_result.text
-                if carry_spill and context_turns:
-                    spill = context_turns[-1]
-                    spill_text = spill.text.strip() if spill.role is Role.ASSISTANT else ""
-                    if spill_text:
-                        carry_budget = self._compaction_engine.carry_budget_chars(runtime)
-                        summary += "\n\n## Wind-down (verbatim)\n" + (
-                            self._compaction_engine.truncate_block(spill_text, carry_budget)
-                        )
-
-                compacted = turns_from_dicts(
-                    [
-                        {
-                            "role": "user",
-                            "content": COMPACTION_SUMMARY_LABEL,
-                            "_source": COMPACTION_SOURCE,
-                        },
-                        {
-                            "role": "assistant",
-                            "content": summary,
-                            "_source": COMPACTION_SOURCE,
-                            "_provenance": summary_result.provenance.to_meta(),
-                        },
-                        {
-                            "role": "user",
-                            "content": NUDGE_TASK_COMPACTION_RESUME,
-                            "_source": "compaction_resume",
-                            "_time": read_clock().to_meta(),
-                        },
-                    ]
-                )
-                cancel_scope.check()
-                replacement = [*agent_prefix, *compacted]
-                # Stage every fallible derivation before replacing either live
-                # trajectory. An unexpected estimator/provenance error therefore
-                # yields a failed END while leaving the old context intact.
-                context_estimator.invalidate()
-                next_tool_chars = (
-                    context_estimator.tool_def_chars
-                    if next_tool_def_chars is None
-                    else next_tool_def_chars
-                )
-                after_tokens = context_estimator.estimate_with_tool_defs(
-                    [*replacement, *prospective_turns],
-                    tool_def_chars=next_tool_chars,
-                )
-
-                context_turns[:] = replacement
-                # The bounded journal now owns cancellation/recall truth for
-                # every resolved pre-compaction call. Drop their raw
-                # assistant/native blocks, tool payloads, and provider-id restore
-                # entries referenced only by the discarded model context.
-                agent_turns[:] = list(agent_prefix)
-                wire_id_map.clear()
-                # Exact file contents have left the model context. Clear only
-                # this ContextVar-owned task set; siblings/parent are untouched.
-                self._current_read_files.clear()
-                failed_compaction_signature = None
-                compacted_epoch = tool_progress_epoch
-                if parent_call_id:
-                    published = self._publish_for_generation(
-                        origin_generation,
-                        functools.partial(
-                            self._paint_agent_context,
-                            parent_call_id,
-                            after_tokens,
-                            agent_context_window,
-                            generation=origin_generation,
-                        ),
-                        allow_cancelled=False,
-                    )
-                    if not published:
-                        raise GenerationCancelled()
-                _settle(
-                    {
-                        "phase": "end",
-                        "ok": True,
-                        "trigger": "auto",
-                        "before_tokens": signature[3],
-                        "after_tokens": after_tokens,
-                    }
-                )
-                return True
-            except CompactionIrreducibleError:
-                failed_compaction_signature = signature
-                _settle(
-                    {
-                        "phase": "end",
-                        "ok": False,
-                        "reason": "irreducible",
-                        "message": "Task-agent context could not be reduced.",
-                        "trigger": "auto",
-                    }
-                )
-                self.ui.on_info(f"[{label}] context compaction could not reduce the trajectory")
-                return False
-            except Exception as error:
-                failed_compaction_signature = signature
-                _settle(
-                    {
-                        "phase": "end",
-                        "ok": False,
-                        "reason": "error",
-                        "message": "Task-agent context compaction failed.",
-                        "trigger": "auto",
-                    }
-                )
-                log.warning(
-                    "task_agent.compaction_failed",
-                    label=label,
-                    where=where,
-                    error_type=type(error).__name__,
-                )
-                if isinstance(error, ModelTurnLocalError):
-                    raise
-                return False
-            except BaseException:
-                _settle(
-                    {
-                        "phase": "end",
-                        "ok": False,
-                        "reason": "cancelled",
-                        "message": "Task-agent context compaction cancelled.",
-                        "trigger": "auto",
-                    }
-                )
-                raise
-
-        def _maybe_compact_agent_context() -> None:
-            nonlocal compaction_advised
-            if len(context_turns) <= len(agent_prefix):
-                return
-            used = context_estimator.estimate(context_turns)
-            if compacted_epoch == tool_progress_epoch:
-                return
-            if compaction_policy.owed(used, advised=compaction_advised):
-                _compact_agent_context("mid-turn")
-            elif compaction_policy.over_soft(used):
-                context_turns.append(
-                    turn_from_dict(
-                        make_system_turn(
-                            "compaction_pending",
-                            format_nudge("compaction_pending"),
-                        )
-                    )
-                )
-                compaction_advised = True
-
-        def _api_call_with_compaction(
-            _tools: list[dict[str, Any]] | None = tools,
-        ) -> ModelTurnResult:
-            try:
-                try:
-                    return _api_call(context_turns, _tools=_tools)
-                except ModelTurnLocalError:
-                    raise
-                except Exception as error:
-                    cancel_scope.check()
-                    if is_context_overflow(error) and _compact_agent_context(
-                        "context overflow",
-                        next_tool_def_chars=serialized_tool_chars(_tools or []),
-                    ):
-                        return _api_call(context_turns, _tools=_tools)
-                    raise
-            except ModelTurnLocalError:
-                raise
-            except Exception as error:
-                cancel_scope.check()
-                salvage = execution_journal.latest_assistant_text
-                if not salvage:
-                    raise
-                cause = completion_cause(error)
-                message = (
-                    str(error)
-                    if isinstance(error, EmptyCompletionError)
-                    else f"Task could not complete ({type(cause).__name__})."
-                )
-                guarded = _finish_synthesis(salvage)
-                message += f"\n\nIncomplete task; earlier partial work:\n{guarded}"
-                raise RuntimeError(message) from error
-
-        turn = 0
-        # Mint tags for sub-tool ids.  ``run_seq`` is session-unique per
-        # _run_agent invocation — the parent call id alone can repeat across
-        # runs when a local provider reuses per-response ids for the PARENT
-        # task_agent call too.  ``sub_step_seq`` is monotonic across the
-        # WHOLE run, so ids stay distinct across turns even when the provider
-        # reuses per-response ids ("call_0") for sub-tools.
-        # ``wire_id_map`` records minted → provider-original for every mint
-        # (written inside ``model_turn`` at re-ingest, read back by its
-        # restore pass on the next call).  The map is the recovery path —
-        # never string-split the mint suffix: the mint is not injective
-        # (parent and original are provider-controlled strings that may
-        # themselves contain ``::``-shaped substrings).
-        # LIFETIME INVARIANT: minted ids never outlive this invocation —
-        # the map is per-run, and with the native lane carried an unmapped
-        # minted id on the wire hard-orphans its tool_result (pinned by
-        # test_agent_native_lane_without_restore_map_orphans_the_result).
-        # If sub-turns ever become durable, persist the Turn-IR verbatim and
-        # RE-MINT at load (``run_seq`` is session-scoped, so stored tags
-        # can't be trusted across restarts), rebuilding this map from the
-        # native lane — its client tool blocks hold the provider originals,
-        # ordered 1:1 with the ``tool_calls`` mirror by construction (both
-        # are built from the same response in the same iteration on every
-        # lane).  Turns without native client tool blocks need no entries at
-        # all: wire ids only need intra-request consistency there.  Do NOT
-        # persist the map itself — it is derivable, and a second durable
-        # source of truth would have to be kept in lockstep with the turns.
-        with self._agent_run_seq_lock:
-            self._agent_run_seq += 1
-            run_seq = self._agent_run_seq
-        sub_step_seq = 0
-        wire_id_map: dict[str, str] = {}
-
-        def _mint_sub_id(original_id: str) -> str:
-            # ``{parent}::r{run}s{step}::{provider_id}``: the run tag
-            # de-collides RUNS (a reused parent id can't alias two agents'
-            # children); the step tag de-collides turns WITHIN one agent
-            # whose (local) provider reuses per-response sequential ids
-            # ("call_0") — pre-mint, that reuse collapsed the live card's
-            # DOM rows while FIFO recall kept them apart, so the two
-            # disagreed on identical input.  The parent segment keeps the
-            # id traceable and is what the frontend's "::" child checks
-            # key off.  Every downstream consumer (nesting registry,
-            # error-flags, DOM data-call-id, recall, cancel ledger) keys
-            # on this ONE id; the wire alone sees the provider's original
-            # ids restored from ``wire_id_map``.
-            nonlocal sub_step_seq
-            sub_step_seq += 1
-            return f"{parent_call_id}::r{run_seq}s{sub_step_seq}::{original_id}"
-
-        # Minting only nests sub-tools under a parent task_agent call — a
-        # top-level run (no parent → no nesting) keeps provider ids as-is.
-        mint: Callable[[str], str] | None = _mint_sub_id if parent_call_id else None
-        while max_tool_turns < 0 or turn < max_tool_turns:
-            cancel_scope.check()
-            _maybe_compact_agent_context()
-            result = _api_call_with_compaction()
-
-            # Handle truncation or content filter — stop agent early.  The turn
-            # still joins the trajectory, as every assistant turn does.
-            if result.finish_reason == "length":
-                agent_turns.append(result.turn)
-                self.ui.on_info(f"[{label}] response truncated, stopping early")
-                return _finish_synthesis(_non_blank_or(result.content, "(truncated)"))
-            if result.finish_reason == "content_filter":
-                agent_turns.append(result.turn)
-                self.ui.on_info(f"[{label}] blocked by content filter")
-                cancel_scope.check()
-                return "(content filter)"
-
-            # Append the assistant turn to the sub-harness trajectory.
-            # ``model_turn`` already ran the whole re-ingest: blank-id
-            # back-fill, the sub-tool mint (recorded in ``wire_id_map``),
-            # and the native-lane finalize via the shared builder
-            # (:func:`turnstone.core.model_turn.finalize_provider_blocks`).
-            cancel_scope.check()
-            agent_turns.append(result.turn)
-            context_turns.append(result.turn)
-            execution_journal.record_assistant(result.turn)
-            if result.usage is not None:
-                # The turn's cost toward the next request, by the shared rule: the
-                # exact completion count plus the lane's recorded count for a turn
-                # that replays one.
-                context_estimator.append_accepted(result.turn, result.usage.completion_tokens)
-
-            if not result.tool_calls:
-                if compaction_advised and _compact_agent_context(
-                    "cooperative wind-down",
-                    carry_spill=True,
-                ):
-                    # The committed summary replaced this no-tool turn. Do not
-                    # keep its provider-native payload alive through the resume
-                    # request merely because the loop local still points at it.
-                    del result
-                    continue
-                content = _non_blank_or(result.content, "(no output)")
-                self.ui.on_info(f"[{label} done] {len(content)} chars")
-                return _finish_synthesis(content)
-
-            # Execute tools sequentially (not parallel) to avoid
-            # concurrent _read_files mutation from worker threads.
-            # Output-guard advisories wait for the step's complete tool block:
-            # the results of one assistant turn's calls must stay contiguous on
-            # every wire, as in the main loop's fold.
-            guard_turns: list[Turn] = []
-            call_count = len(result.tool_calls)
-            for call_number, tc_dict in enumerate(result.tool_calls, start=1):
-                cancel_scope.check()
-                tool_name = tc_dict["function"]["name"].strip()
-                # Register every issued sub-tool under its parent task_agent —
-                # not only the execute path — so a refused call's
-                # output_warning still nests under the task card.
-                self._note_agent_child(tc_dict["id"], parent_call_id)
-                execution_journal.register_child(tc_dict["id"])
-
-                # is_error for the recalled step: the prepare and unknown branches produce
-                # explicit error text (a refused call included); the execute paths record
-                # the authoritative flag via ``_report_tool_result`` (consumed
-                # below).  Without this every recalled sub-step reads as success
-                # and a failed sub-tool recalls as a green "done" card.
-                is_tool_error = False
-                child_effect_status: EffectStatus | None = None
-                cancelled_before_execution = False
-                output: Any
-                # Held to the offer of the request this step's reply answers, through the
-                # path the main loop uses: a call to a tool outside it comes back refused,
-                # a call for another task agent among them.
-                prepared = self._prepare_tool_for_principal(
-                    tc_dict,
-                    agent_principal,
-                    offer=result.offer,
-                )
-                prepared["_approval_cancel_witness"] = _ApprovalCancelWitness(
-                    self,
-                    cancel_scope.cancel_ref,
-                )
-
-                if prepared.get("error"):
-                    output = prepared["error"]
-                    is_tool_error = True
-                    child_effect_status = EffectStatus.NONE
-                # Auto-execute tools in the auto_tools set.
-                elif tool_name in auto_tools and not prepared.get("allow_private_origin"):
-                    # Paint the step pending under the task card before it
-                    # runs (web) / print the leg (CLI) — the typed successor
-                    # to the old on_info turn-leg.  Approval-gated tools
-                    # paint via approve_tools instead.
-                    self._paint_agent_step(parent_call_id, prepared)
-                    _, output = _execute_agent_tool(prepared, tool_name)
-                    is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
-                # Other tools and private-network grants use the approval gate.
-                elif "execute" in prepared:
-                    # Run the SAME intent-validation pipeline the main
-                    # loop runs (issue: sub-agent calls previously hit
-                    # the gate judge-blind — no heuristic verdict on
-                    # the card, no LLM verdict, no audit row, and
-                    # Smart Approvals could never clear them).  The
-                    # judge grounds intent in the sub-agent's OWN
-                    # trajectory: its task prompt is the delegation
-                    # contract the operator approved, so "does this
-                    # call serve the task" is the local alignment
-                    # question.  ``agent_gate=True`` keeps this
-                    # generation off the main-loop supersede slot —
-                    # parallel siblings each own theirs — and the
-                    # config push honours a hot judge.* reload per
-                    # gate, exactly like the main loop.
-                    agent_judge_cancel = self._evaluate_intent(
-                        [prepared],
-                        conversation=context_turns,
-                        agent_gate=True,
-                        principal_id=agent_principal,
-                        cancel_ref=cancel_scope.cancel_ref,
-                    )
-                    cancel_scope.check()
-                    self._push_smart_approval_config([prepared])
-                    cancel_scope.check()
-                    try:
-                        # The gate's wait shows as the workstream state,
-                        # counted with parallel siblings' gates.
-                        with self._agent_gate_hold(prepared, origin_generation):
-                            approved, denial_feedback = self.ui.approve_tools([prepared])
-                    finally:
-                        # Mirror the main gate's post-decision policy:
-                        # fire the abort only when the operator opted
-                        # into ``judge.cancel_on_approval``; default
-                        # leaves the daemon to finish for the audit
-                        # trail (bounded to this one call).
-                        jc_live = self._judge_cfg
-                        if agent_judge_cancel and jc_live and jc_live.cancel_on_approval:
-                            agent_judge_cancel.set()
-                    # The approval witness may have self-denied because
-                    # Stop/close won before or during cycle registration.
-                    # Record that issued call as a confirmed NONE before
-                    # propagating cancellation; raising here would leave an
-                    # unanswered gap and fabricate an in-flight UNKNOWN.
-                    cancelled_before_execution = cancel_scope.aborted
-                    if not approved and not prepared.get("denied"):
-                        # ``approve_tools`` already stamps a SPECIFIC
-                        # denial_msg on a denied item (the matched policy
-                        # pattern, or the operator's feedback) and returns
-                        # the reason as its second value.  Only fill a
-                        # default when some other not-approved path left it
-                        # unset — never clobber the specific reason with a
-                        # flat "Denied by user", and fold the returned
-                        # feedback in so the sub-agent can adapt (mirrors the
-                        # main tool loop's denial handling).
-                        prepared["denied"] = True
-                        prepared["denial_msg"] = (
-                            f"Denied by user: {denial_feedback}"
-                            if denial_feedback
-                            else "Denied by user"
-                        )
-                    if cancelled_before_execution:
-                        output = "(cancelled before execution; no side effects)"
-                        child_effect_status = EffectStatus.NONE
-                    elif prepared.get("denied"):
-                        # A denial is not an execution error — keep is_error
-                        # False so recall shows the denial text, not red.
-                        # The web gate records the reason in ``denial_msg``;
-                        # the CLI gate records a policy block in ``error``
-                        # (and returns approved=True) — honour whichever the
-                        # gate set before the flat default.
-                        output = ControllerText(
-                            prepared.get("denial_msg") or prepared.get("error") or "Denied by user"
-                        )
-                        child_effect_status = EffectStatus.NONE
-                    else:
-                        _, output = _execute_agent_tool(prepared, tool_name)
-                        is_tool_error = self._tool_error_flags.pop(tc_dict["id"], False)
-                else:
-                    output = ControllerText(f"Unknown tool: {tool_name}")
-                    is_tool_error = True
-                    child_effect_status = EffectStatus.NONE
-
-                # Every real child executor reports its typed effect disposition
-                # through the shared side map.  Consume it into the child Turn
-                # before any later cancellation point: the task-agent trajectory
-                # is the recursive ledger, and leaving UNKNOWN behind as a
-                # call-id-keyed side channel both loses that fact on cancellation
-                # and lets a future reused id inherit it.
-                reported_effect_status = self._tool_status.pop(tc_dict["id"], None)
-                if reported_effect_status is not None:
-                    child_effect_status = reported_effect_status
-                child_time = read_clock(self._tool_run_s.pop(tc_dict["id"], None))
-                result_turn_index = len(agent_turns)
-                agent_turns.append(
-                    Turn.tool(
-                        tc_dict["id"],
-                        "(tool result observed; output processing was interrupted)",
-                        is_error=is_tool_error,
-                        effect_status=child_effect_status,
-                        turn_time=child_time,
-                    )
-                )
-                journal_step = execution_journal.record_result(
-                    tc_dict["id"],
-                    "(tool result observed; output processing was interrupted)",
-                    is_error=is_tool_error,
-                    effect_status=child_effect_status,
-                )
-                if cancelled_before_execution:
-                    raise GenerationCancelled()
-
-                # Executors hand back their complete result.  The guard scans
-                # a bounded window of it that reaches past the clip below, so
-                # a credential straddling the clip boundary is seen whole and
-                # redacted, while a tool server never controls how much text
-                # the guard scans.  The true size is kept for the clip marker.
-                # Agents operate autonomously; they can refine their queries
-                # if the clip loses important detail.
-                original_chars: int | None = None
-                text = _tool_result_text(output)
-                if text is not None:
-                    original_chars = source_chars(text)
-                    if isinstance(text, ProjectedText) or len(text) > _AGENT_GUARD_WINDOW_CHARS:
-                        # A capture arrives as a rendering with its source
-                        # attached: render the window from that source here,
-                        # in the head mode the clip below uses, so the agent
-                        # receives the start of what the guard scanned and
-                        # nothing the guard did not.  The window carries the
-                        # marker from the start: should redaction shrink it
-                        # below the clip, the result still reads as cut, with
-                        # its true size.
-                        output = _replace_tool_result_text(
-                            output,
-                            _clip_agent_text(
-                                text,
-                                _AGENT_GUARD_WINDOW_CHARS,
-                                original_chars=original_chars,
-                                tool_name=tool_name,
-                            ),
-                        )
-                del text
-
-                # Output guard on the window.  A tool's own text inside a list
-                # result is guarded part by part, as in the main loop.
-                cancel_scope.check()
-                assessment: OutputAssessment | None = None
-                if (
-                    self._judge_cfg
-                    and self._judge_cfg.output_guard
-                    and not isinstance(output, ControllerText)
-                ):
-                    guard_args = tc_dict.get("function", {}).get("arguments", "")
-                    if isinstance(output, str):
-                        output, assessment = self._evaluate_output(
-                            tc_dict["id"],
-                            output,
-                            tool_name,
-                            tool_args=guard_args,
-                            my_generation=origin_generation,
-                            principal_id=agent_principal,
-                            cancel_ref=cancel_scope.cancel_ref,
-                        )
-                    elif isinstance(output, list):
-                        assessment = self._guard_list_result(
-                            tc_dict["id"],
-                            output,
-                            tool_name,
-                            tool_args=guard_args,
-                            my_generation=origin_generation,
-                            principal_id=agent_principal,
-                            cancel_ref=cancel_scope.cancel_ref,
-                        )
-                text = _tool_result_text(output)
-                if text is not None and len(text) > _AGENT_TOOL_OUTPUT_CAP:
-                    output = _replace_tool_result_text(
-                        output,
-                        _clip_agent_text(
-                            text,
-                            _AGENT_TOOL_OUTPUT_CAP,
-                            original_chars=original_chars,
-                            tool_name=tool_name,
-                        ),
-                    )
-                del text
-                if assessment is not None:
-                    # The guard read past the clip, so a finding on a cut
-                    # result may concern text the agent never receives; the
-                    # advisory, checked against what the agent receives, says
-                    # so and keeps only the citations the clip left in place.
-                    guard_content, _guard_meta = output_guard_advisory(
-                        assessment,
-                        received=output,
-                        index=call_number,
-                        count=call_count,
-                        tool=tool_name,
-                    )
-                    guard_turns.append(Turn.system(guard_content, source="output_guard"))
-
-                # NOTE: for a vision tool result ``output`` is a list[dict] of
-                # inline content parts (read_file on an image).  It lowers back
-                # to the same inline list on the wire (behaviour preserved), but
-                # it is NOT a valid ``TextBlock`` — ``Turn.text`` would raise on
-                # it.  No consumer evaluates ``.text`` on a sub-agent tool turn
-                # today.  The proper by-reference representation needs the
-                # attachment resolver wired into this sub-agent's
-                # ``model_turn`` call (it currently isn't) plus content-
-                # addressed byte storage — deferred to the recall/persist work
-                # where that attachment path is already in scope.
-                # Replace the neutral ledger marker only after output guarding
-                # and truncation complete.  If Stop wins in that interval, the
-                # cancellation ledger retains the observed effect disposition
-                # without stashing unguarded tool output (which may contain the
-                # credential the guard was about to redact).
-                agent_turns[result_turn_index] = Turn.tool(
-                    tc_dict["id"],
-                    output,
-                    is_error=is_tool_error,
-                    effect_status=child_effect_status,
-                    turn_time=child_time,
-                )
-                execution_journal.update_step(
-                    journal_step, output, is_error=is_tool_error, original_chars=original_chars
-                )
-                context_turns.append(agent_turns[result_turn_index])
-                self._clear_agent_children(
-                    parent_call_id,
-                    child_ids={tc_dict["id"]},
-                )
-                execution_journal.release_child(tc_dict["id"])
-            agent_turns.extend(guard_turns)
-            context_turns.extend(guard_turns)
-            # Successful compaction runs at the top of the next iteration.
-            # Drop the just-completed provider response and last tool locals
-            # before that summary/model call so the context swap is also a real
-            # reachability boundary for multimodal/native payloads.
-            del result, tc_dict, prepared, output, assessment
-            turn += 1
-            tool_progress_epoch += 1
-
-        # Exhausted tool turns — force a final synthesis response.
-        cancel_scope.check()
-        self.ui.on_info(f"[{label}] turn limit reached, requesting synthesis...")
-        synthesis_turn = Turn.user(
-            "You have reached the tool call limit. "
-            "Provide your complete response now using "
-            "the information you have gathered so far."
-        )
-        if len(context_turns) > len(agent_prefix) and compaction_policy.over_soft(
-            context_estimator.estimate_with_tool_defs(
-                [*context_turns, synthesis_turn],
-                tool_def_chars=0,
-            )
+        call_id, generation = item["call_id"], item["_origin_generation"]
+        runner = self._sub_agents
+        assert runner is not None, "task_agent isn't offered without one"
+        run: SubAgentRun | None = None
+        with (
+            self._registered_parallel_model_cancel_scope(
+                item["_origin_cancel_event"], generation, item.get("_approval_cancel_witness")
+            ) as scope,
+            self._agent_gate_hold(generation) as hold,
         ):
-            _compact_agent_context(
-                "turn-limit synthesis",
-                prospective_turns=(synthesis_turn,),
-                next_tool_def_chars=0,
-            )
-        agent_turns.append(synthesis_turn)
-        context_turns.append(synthesis_turn)
-        result = _api_call_with_compaction(_tools=[])
-        agent_turns.append(result.turn)
-        cancel_scope.check()
-        fallback = {
-            "length": "(truncated)",
-            "content_filter": "(content filter)",
-        }.get(result.finish_reason, "(no output)")
-        content = _non_blank_or(result.content, fallback)
-        self.ui.on_info(f"[{label} done] {len(content)} chars")
-        return _finish_synthesis(content)
-
-    # Neither text names a tool.  What a task agent is sent depends on its persona and on
-    # what can run, so its tool list and the tool patterns say what it holds and when to use
-    # it; a name written here would reach an agent that is not sent that tool.
-    _TASK_DEFAULT_IDENTITY = "# Task Agent\n\nYou are an autonomous task agent."
-    # Operating guidance always applies — these are sub-agent semantics
-    # (one-shot, tool-use over narration, no follow-up questions) that a
-    # persona skill should layer on top of, not replace.
-    _TASK_OPERATING_GUIDANCE = (
-        "1. **Follow through on actions:** Do not describe changes — "
-        "use the tools to make them.\n\n"
-        "2. **Complete the task fully.** Do not ask follow-up "
-        "questions — execute the work as described in the prompt."
-    )
-    # Framing for a skill delivered to a sub-agent as capability context
-    # (a distinct turn), keeping it clearly separate from the agent's
-    # persona identity.
-    _TASK_SKILL_CAPABILITY_PREAMBLE = (
-        "The following skill provides capability and procedure for the task "
-        "below. Apply it as reference for how to do the work — it is not your "
-        "identity.\n\n"
-    )
-
-    def _exec_task(self, item: dict[str, Any]) -> tuple[str, str]:
-        """Delegate to a general-purpose autonomous sub-agent."""
-        call_id, prompt = item["call_id"], item["prompt"]
-        origin_generation = int(item.get("_origin_generation") or 0)
-        skill_data = item.get("skill")
-        # Identity comes from the persona (resolved at prep) or the default
-        # autonomous task-agent identity — NEVER the skill.  The one-shot,
-        # tool-over-narration operating guidance always layers on top: these
-        # are sub-agent semantics a persona builds on, not replaces.
-        identity = item.get("persona_prompt") or self._TASK_DEFAULT_IDENTITY
-        identity = identity + "\n\n" + self._TASK_OPERATING_GUIDANCE
-        # Task agent gets the base system prompt (tool patterns) merged with
-        # its identity in a single system message. No conversation history —
-        # it's an autonomous sub-agent. Merged to avoid multi-system-message
-        # errors on models like Qwen.
-        # Finalize the child tool envelope before rendering any capability-
-        # gated prompt component. The exact wire tools are the sole source of
-        # prompt capabilities: an allowlist can remove a capability but can
-        # never add a tool absent from the production task-agent lane.
-        task_tools = self._apply_persona_visibility(self._task_tools)
-        persona_tools = item.get("persona_tools")
-        if persona_tools is not None:
-            task_tools = [
-                t for t in task_tools if t.get("function", {}).get("name") in persona_tools
-            ]
-        if not item.get("persona_mcp", True):
-            # Child persona mcp-off: shed MCP server tools + MCP-access tools,
-            # mirroring how an mcp-off main session sheds them (nulled client).
-            task_tools = [
-                t
-                for t in task_tools
-                if not _is_mcp_surface_tool(t.get("function", {}).get("name", ""))
-            ]
-        task_capabilities = frozenset(
-            name for tool in task_tools if (name := tool.get("function", {}).get("name", ""))
+            try:
+                # A Ctrl-C waits until there is a sub-agent to stop.
+                with _ctrl_c_held():
+                    scope.check()
+                    run = runner.start(self._sub_agent_task(item), scope, hold)
+                    # The row that the call ends with, whatever it is, names its sub-agent.
+                    started = {call_id: run.ws_id}
+                    self._publish_for_generation(
+                        generation, lambda: self._agent_ws_ids.update(started)
+                    )
+                    if skill := item["skill"]:
+                        # For a search after an incident: which conversations ran this skill?
+                        log.info(
+                            "task_agent.skill_invoked",
+                            skill=skill["name"],
+                            risk_level=skill["risk_level"],
+                            ws_id=self._ws_id,
+                            agent_ws_id=run.ws_id,
+                        )
+                result = run.wait()
+                # Before anybody sees it.  A client shows this first report, and the guard on the
+                # results of a batch comes after it.
+                guarded = self._guard_subagent_synthesis(
+                    result.text,
+                    "task",
+                    principal_id=item["_principal_id"],
+                    cancel_ref=scope.cancel_ref,
+                    my_generation=generation,
+                )
+                result = dataclasses.replace(result, text=guarded)
+            except SubAgentNotStartedError as exc:
+                result = SubAgentResult(str(exc))
+            except BaseException:
+                # Whatever ends the wait, the sub-agent doesn't outlive the call.
+                with _ctrl_c_held():
+                    self._stop_sub_agent(item, run)
+                raise
+        self._report_tool_result(
+            call_id,
+            "task_agent",
+            result.text,
+            is_error=not result.finished,
+            status=result.effect_status,
         )
-        prompt_messages = self._agent_system_messages_for_capabilities(task_capabilities)
-        base = prompt_messages[0]["content"] if prompt_messages else ""
-        agent_turns: list[Turn] = [Turn.system(base + "\n\n" + identity)]
-        if skill_data:
-            # Structured forensic record naming the skill the LLM ran under.
-            # The approval row captures the choice at consent time; this log
-            # captures it at exec time so post-incident search ("which
-            # sessions ran skill X?") doesn't have to cross-walk approval and
-            # exec tables.
-            log.info(
-                "task_agent.skill_invoked",
-                skill=skill_data["name"],
-                risk_level=skill_data.get("risk_level", ""),
-                ws_id=self._ws_id,
-            )
-            # A skill applied to a task_agent is CAPABILITY, not identity: delivered as a distinct
-            # context turn ahead of the task, never fused into the system identity.  Substituted
-            # through the shared pipeline with ``substitute_args=False``: a sub-agent gets no
-            # invocation args, so ``$ARGUMENTS`` and positional ``$N`` forms stay literal (a
-            # spawned child's named skill blanks them instead), while ``${TURNSTONE_*}`` env vars
-            # resolve; ``skill_dir`` is unset (sub-agent bundles aren't materialized yet), leaving
-            # ``${TURNSTONE_SKILL_DIR}`` literal.
-            skill_body = self._render_skill_body(skill_data["content"], substitute_args=False)
-            if len(skill_body) > _MAX_SKILL_CONTENT:
-                log.warning(
-                    "skill_content.truncated",
-                    length=len(skill_body),
-                    agent="task",
-                    skill=skill_data.get("name", ""),
-                )
-                skill_body = _clip_skill_content(skill_body)
-            agent_turns.append(Turn.user(self._TASK_SKILL_CAPABILITY_PREAMBLE + skill_body))
-        agent_turns.append(Turn.user(prompt, turn_time=read_clock()))
-        execution_journal = _TaskExecutionJournal(agent_turns)
-        self._begin_agent_scope()
-        # Per-sub-agent file-read tracking.  COPY the parent's current set in (so
-        # the agent can edit a file the parent already read for it — no spurious
-        # "must read before editing"), but as an INDEPENDENT set, so a pool
-        # sibling's reads can't suppress THIS agent's blind-overwrite guard.  The
-        # agent's own reads merge back to the parent in ``finally``.
-        read_token = _active_read_files.set(set(self._current_read_files))
-        # Provider call ids can repeat across force-successor generations.
-        # Give this invocation a private shell owner so its teardown can never
-        # reap a successor's detached processes that happen to share call_id.
-        shell_owner = f"task_agent:{call_id}:{uuid.uuid4().hex}"
-        shell_token = _active_shell_owner.set(shell_owner)
-        try:
-            result = self._run_agent(
-                agent_turns,
-                label="task",
-                tools=task_tools,
-                auto_tools=TASK_AUTO_TOOLS,
-                agent_alias=item.get("model_override"),
-                parent_call_id=call_id,
-                principal_id=item.get("_principal_id"),
-                origin_cancel_event=item.get("_origin_cancel_event"),
-                origin_generation=origin_generation,
-                execution_journal=execution_journal,
-                origin_witness=item.get("_approval_cancel_witness"),
-            )
+        return call_id, result.text
 
-            # Self-report the task_agent's OWN result.  The parent run-loop only
-            # reports error/denied/exception results centrally; success results
-            # rely on each tool self-reporting (bash, search, … all do), and the
-            # task_agent never did — so without this the live card has no
-            # completion signal (it stays "running" and the synthesis never
-            # renders live, only on reload).
-            def _publish_success() -> None:
-                # Clear-before-terminal closes the fresh-subscriber race: a
-                # listener must observe either the active snapshot followed by
-                # this result, or no snapshot plus this result — never a
-                # synthetic active reading after the terminal replay.
-                self._clear_agent_transients(call_id, generation=origin_generation)
-                self._report_tool_result(call_id, "task_agent", result)
+    def _stop_sub_agent(self, item: dict[str, Any], run: SubAgentRun | None) -> None:
+        """End *run* with the call *item*, and stage what it did for the row of the call.
 
-            if not self._publish_for_generation(
-                origin_generation,
-                _publish_success,
-                allow_cancelled=False,
-            ):
-                raise GenerationCancelled()
-            return call_id, result
-        except GenerationCancelled:
-            # Fold back an honest disposition from the bounded execution
-            # journal. It retains exact current-batch gaps and aggregate typed
-            # outcomes even after raw pre-compaction payloads were released,
-            # including a partial result from a tool SIGKILL'd mid-flight. The old
-            # bare "(task interrupted by user)" string discarded all of
-            # that and fabricated an *outcome*: downstream it read as
-            # "nothing happened" and invited a re-dispatch / double-send.
-            # See the cancellation appendix in HYPOTHESIS.md ("ρ may
-            # fabricate the acknowledgment but must not fabricate the
-            # outcome … unknown, never none").
-            disposition = execution_journal.cancelled_disposition("task")
-
-            def _publish_cancelled() -> None:
-                self._clear_agent_transients(call_id, generation=origin_generation)
-                status = execution_journal.cancelled_status()
-                receipt = _CancelledToolResult(
-                    detail=disposition,
-                    effect_status=status,
-                    is_error=True,
-                    preview=None,
-                    live_emitted=False,
-                )
-                self._cancelled_tool_results[call_id] = receipt
-                live_emitted = False
-                try:
-                    self._report_tool_result(
-                        call_id,
-                        "task_agent",
-                        disposition,
-                        allow_cancelled=True,
-                    )
-                    live_emitted = True
-                except Exception:
-                    # Cancellation repair is best-effort live UI.  Let the
-                    # exact shell-authored receipt survive for synthesis even
-                    # when a custom callback fails; escaping here would make
-                    # the generic executor wrapper overwrite it with an
-                    # unclassified error receipt.
-                    log.debug(
-                        "session.task_cancelled.ui_emit_failed",
-                        call_id=call_id,
-                        exc_info=True,
-                    )
-                finally:
-                    # ``_report_tool_result`` journals before invoking the UI
-                    # callback.  Restore the task agent's more precise
-                    # shell-authored disposition even when that callback
-                    # raises; only a successful callback makes the live event
-                    # durable-exactly-once for cancellation synthesis.
-                    self._cancelled_tool_results[call_id] = dataclasses.replace(
-                        receipt,
-                        live_emitted=live_emitted,
-                    )
-
-            self._publish_for_generation(origin_generation, _publish_cancelled)
-            return call_id, disposition
-        except KeyboardInterrupt:
-            # CLI Ctrl-C: keep the terse string and let the outer loop own
-            # propagation (unchanged behavior).
-            return call_id, "(task interrupted by user)"
-        except Exception as e:
-            # Report as the task_agent's errored result so the card flips to
-            # "failed" and the message renders (replaces the old on_info, which
-            # was suppressed during the agent scope anyway).
-            msg = f"Task error: {e}"
-
-            def _publish_error() -> None:
-                self._clear_agent_transients(call_id, generation=origin_generation)
-                self._report_tool_result(call_id, "task_agent", msg, is_error=True)
-
-            self._publish_for_generation(
-                origin_generation,
-                _publish_error,
-            )
-            return call_id, msg
-        finally:
-            # Teardown first (cheap + critical): merge the agent's reads back to
-            # the parent, restore the contextvar, drop the scope + child tags —
-            # all BEFORE the best-effort stash, so a stash raise can't leak the
-            # scope depth (phantom card nesting) or the child registry.
-            sub_reads = _active_read_files.get()
-            _active_read_files.reset(read_token)
-            if sub_reads:
-                self._publish_for_generation(
-                    origin_generation,
-                    lambda: self._current_read_files.update(sub_reads),
-                )
-            _active_shell_owner.reset(shell_token)
-            self._background_shells.reap(owner=shell_owner)
-            self._end_agent_scope()
-            self._clear_agent_children(
-                call_id,
-                child_ids=execution_journal.active_child_ids,
-            )
-            # This is pure exact-owner cleanup, not publication. A retiring
-            # predecessor must still drop its own reading after a force claim;
-            # the generation stored beside the entry protects a successor that
-            # reused the same public call id.
-            self._clear_agent_transients(call_id, generation=origin_generation)
-
-            def _stash() -> None:
-                try:
-                    self._stash_agent_steps(call_id, execution_journal.project_steps())
-                except Exception:
-                    log.debug("task_agent.stash_failed call_id=%s", call_id, exc_info=True)
-
-            self._publish_for_generation(origin_generation, _stash)
-            # A judge refusal met inside the agent couldn't be told from there; out of its scope
-            # now, tell it rather than wait for the main loop's next tool batch.
-            self._tell_judge_unavailable(agent_gate=False)
+        *run* is ``None`` for a call that was stopped before it had a sub-agent.
+        """
+        call_id = item["call_id"]
+        result = run.stop() if run is not None else SubAgentResult()
+        if result.finished:
+            # Like any tool that was done when the Stop came: its row says so, and that the result
+            # was left out, because nothing has reviewed it.
+            self._report_tool_result(call_id, "task_agent", "")
+            return
+        receipt = _CancelledToolResult(
+            detail=result.receipt,
+            effect_status=result.effect_status,
+            is_error=True,
+            preview=None,
+            live_emitted=False,
+        )
+        self._publish_for_generation(
+            item["_origin_generation"],
+            lambda: self._cancelled_tool_results.update({call_id: receipt}),
+        )
 
     def _audit_memory_event(
         self,
@@ -28747,6 +27372,7 @@ class ChatSession:
         target_desc = f"@{username}" if has_username else f"{channel_type}:{channel_id}"
 
         preview = message[:120] + ("..." if len(message) > 120 else "")
+        preview = preview.replace("\n", "\n    ")
         return {
             "call_id": call_id,
             "func_name": "notify",
@@ -28761,19 +27387,32 @@ class ChatSession:
             "title": title,
         }
 
+    _NOTIFICATIONS_PER_TURN = 5
     _NOTIFY_MAX_RETRIES = 2
     _NOTIFY_RETRY_DELAYS = (1.0, 3.0)
 
     def _exec_notify(self, item: dict[str, Any]) -> tuple[str, str]:
-        """Send a notification directly to the channel gateway via HTTP."""
+        """Send a notification if the turn has one left.  Only a delivered one counts."""
         self._check_cancelled()
+        call_id, budget, sent = item["call_id"], self._notify_budget, False
+        if not budget.acquire(blocking=False):
+            msg = (
+                f"Error: notification rate limit exceeded (max {self._NOTIFICATIONS_PER_TURN} per "
+                "turn, those of sub-agents included)"
+            )
+        else:
+            try:
+                msg, sent = self._send_notification(item)
+            finally:
+                if not sent:
+                    budget.release()
+        self._report_tool_result(call_id, "notify", msg, is_error=not sent)
+        return call_id, msg
+
+    def _send_notification(self, item: dict[str, Any]) -> tuple[str, bool]:
+        """Hand a notification to a channel gateway via HTTP.  Returns what to say of it, and
+        whether it was delivered."""
         call_id = item["call_id"]
-
-        if self._notify_count >= 5:
-            msg = "Error: notification rate limit exceeded (max 5 per turn)"
-            self._report_tool_result(call_id, "notify", msg, is_error=True)
-            return call_id, msg
-
         target: dict[str, str] = {}
         if item.get("username"):
             target["username"] = item["username"]
@@ -28785,7 +27424,8 @@ class ChatSession:
             "target": target,
             "message": item["message"],
             "title": item.get("title", ""),
-            "ws_id": self._ws_id,
+            # Where a reply goes.
+            "ws_id": self._reply_ws_id,
         }
 
         # Build auth headers for service-to-service call
@@ -28817,9 +27457,7 @@ class ChatSession:
                     self._backoff_or_cancelled(delay)
                     continue
                 log.warning("notify.no_services_exhausted", **log_fields)
-                msg = "Error: no channel gateway services available"
-                self._report_tool_result(call_id, "notify", msg, is_error=True)
-                return call_id, msg
+                return "Error: no channel gateway services available", False
 
             # Try first healthy gateway, fall back to next
             last_error: str = ""
@@ -28855,11 +27493,8 @@ class ChatSession:
                         if isinstance(results, list) and any(
                             isinstance(r, dict) and r.get("status") == "sent" for r in results
                         ):
-                            self._notify_count += 1
                             log.info("notify.delivered", **gateway_fields)
-                            msg = "Notification sent successfully"
-                            self._report_tool_result(call_id, "notify", msg)
-                            return call_id, msg
+                            return "Notification sent successfully", True
                         last_error = "no successful deliveries"
                         log.warning(
                             "notify.gateway_failed",
@@ -28908,9 +27543,7 @@ class ChatSession:
                     **log_fields,
                 )
 
-        msg = "Error: notification delivery failed"
-        self._report_tool_result(call_id, "notify", msg, is_error=True)
-        return call_id, msg
+        return "Error: notification delivery failed", False
 
     # -- Watch tool ----------------------------------------------------------
 
@@ -29065,13 +27698,15 @@ class ChatSession:
         except (ValueError, TypeError):
             max_polls = 100
 
-        display_cmd = command.split("\n")[0]
-        condition_display = f", stop_on={stop_on}" if stop_on else ", on change"
+        condition = f"stop_on={stop_on}" if stop_on else "on change"
+        preview = _card_line(f"{command}, {condition}")
+        if "\n" in command:
+            preview = f"{textwrap.indent(command, '    ')}\n{_card_line(f'({condition})')}"
         return {
             "call_id": call_id,
             "func_name": "watch",
             "header": f'\u23f1 watch: "{name}" every {poll_every_str}',
-            "preview": f"    {display_cmd}{condition_display}",
+            "preview": preview,
             "needs_approval": True,
             "approval_label": "watch",
             "execute": self._exec_watch,
@@ -29253,7 +27888,7 @@ class ChatSession:
             os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
             with open(resolved, "a" if is_append else "w") as f:
                 f.write(content)
-            self._current_read_files.add(resolved)
+            self._read_files.add(resolved)
             verb = "Appended" if is_append else "Wrote"
             msg = f"{verb} {len(content)} chars to {path}"
             self._report_tool_result(call_id, "write_file", msg)
@@ -29424,19 +28059,13 @@ class ChatSession:
         max_tokens = resolve_max_tokens_setting(binding.config, self._config_store)
         return binding.lane, self.max_tokens if max_tokens is None else max_tokens
 
-    def _web_fetch_lane(self, item: dict[str, Any]) -> tuple[ModelLane, int]:
+    def _web_fetch_lane(self) -> tuple[ModelLane, int]:
         """The lane web_fetch reads a page with, and the output allowance it starts from.
 
-        The alias ``tools.web_fetch_alias`` names (:meth:`_web_fetch_binding`), else the model
-        that called web_fetch, as that caller runs it: a task agent hands its lane over on the
-        execution copy (``_caller_lane``), and otherwise it is the session's primary lane.
+        The alias ``tools.web_fetch_alias`` names (:meth:`_web_fetch_binding`), else the
+        session's primary lane, the model that called web_fetch.
         """
-        bound = self._web_fetch_binding()
-        if bound is not None:
-            return bound
-        caller_lane = item.get("_caller_lane")
-        lane = caller_lane if caller_lane is not None else self._primary_lane()
-        return lane, self.max_tokens
+        return self._web_fetch_binding() or (self._primary_lane(), self.max_tokens)
 
     def _exec_web_fetch(self, item: dict[str, Any]) -> tuple[str, str]:
         """Fetch a URL, then summarize/extract using an API call."""
@@ -29445,7 +28074,7 @@ class ChatSession:
         if model_cancel_ref is None:
             # Foreground extraction starts after the primary stream released
             # ``_cancel_stream``.  Give it an independent registered handle,
-            # just like a task agent, so Stop closes an in-flight extraction
+            # just like the wait for a sub-agent, so Stop closes an in-flight extraction
             # without letting parallel tool calls overwrite one another.
             origin_event = item.get("_origin_cancel_event")
             if origin_event is None:
@@ -29597,7 +28226,7 @@ class ChatSession:
             (self._mcp_effective_user_id or "") if item_principal is None else str(item_principal)
         ).strip()
         try:
-            lane, allowance = self._web_fetch_lane(item)
+            lane, allowance = self._web_fetch_lane()
         except _WebFetchModelUnavailableError as exc:
             msg = self._web_fetch_model_error(exc.alias, cause=exc.cause)
             _report_fetch_result(msg, is_error=True)

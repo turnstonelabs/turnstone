@@ -34,6 +34,11 @@ def _make_session() -> ChatSession:
     return session
 
 
+def _left(session: ChatSession) -> int:
+    """How many notifications the turn may still send."""
+    return session._notify_budget._value
+
+
 class TestNotifyAuthHeaders:
     @pytest.fixture(autouse=True)
     def auth_config(self, tmp_path, monkeypatch):
@@ -141,7 +146,7 @@ class TestNotifyDiagnostics:
                     }
                 )
                 assert result == "Error: notification delivery failed"
-                assert session._notify_count == 0
+                assert _left(session) == 5
             else:
                 server_module._deliver_notification(
                     storage,
@@ -506,11 +511,11 @@ class TestExecNotify:
             # All fail — counter should stay at 0
             for _i in range(3):
                 session._exec_notify(item)
-            assert session._notify_count == 0
+            assert _left(session) == 5
 
     def test_counter_on_init(self):
         session = _make_session()
-        assert session._notify_count == 0
+        assert _left(session) == 5
 
     def test_http_failure_reported(self, tmp_path, sqlite_backend_factory):
 
@@ -817,4 +822,4 @@ class TestExecNotify:
             call_id, msg = session._exec_notify(item)
 
         assert "delivery failed" in msg.lower()
-        assert session._notify_count == 0
+        assert _left(session) == 5

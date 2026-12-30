@@ -15,7 +15,6 @@ from turnstone.core.tools import (
     _META,
     COORDINATOR_TOOLS,
     INTERACTIVE_TOOLS,
-    TASK_AGENT_TOOLS,
     TOOLS,
     apply_cwd_context,
 )
@@ -54,12 +53,11 @@ class TestApplyCwdContext:
         assert by_name["bash"] is not base_by_name["bash"]
 
     def test_module_constants_never_mutated(self):
-        # The fs tool dicts are SHARED across TOOLS/INTERACTIVE_TOOLS/
-        # TASK_AGENT_TOOLS and aliased through merge_mcp_tools output — an
-        # in-place append would corrupt every list at once.
+        # The fs tool dicts are SHARED across TOOLS/INTERACTIVE_TOOLS and
+        # aliased through merge_mcp_tools output — an in-place append would
+        # corrupt every list at once.
         before = {name: _desc(TOOLS, name) for name in _FS_TOOLS}
         apply_cwd_context(INTERACTIVE_TOOLS, "/data", "/workspace")
-        apply_cwd_context(TASK_AGENT_TOOLS, "/data", "/workspace")
         for name in _FS_TOOLS:
             assert _desc(TOOLS, name) == before[name]
             assert "/data" not in _desc(INTERACTIVE_TOOLS, name)
@@ -160,13 +158,6 @@ class TestSessionCwdNotes:
             session._tools, "read_file"
         )
 
-    def test_task_lane_carries_cwd_note(self, tmp_db):
-        # Sub-agents use self._task_tools, a separate list from self._tools —
-        # they run in this same process, so the same cwd applies.
-        with patch("turnstone.core.session.get_workspace_dir", return_value=None):
-            session = _make_session()
-        assert f"Commands run in {os.getcwd()}" in _desc(session._task_tools, "bash")
-
     def test_getcwd_failure_degrades_to_noteless(self, tmp_db):
         # A deleted cwd (eval workdir teardown) must not break session
         # construction or an MCP background-thread rebuild.
@@ -215,4 +206,3 @@ class TestSessionCwdNotes:
             session._on_mcp_tools_changed()
             session._on_mcp_tools_changed()
         assert _desc(session._tools, "bash").count(f"Commands run in {os.getcwd()}") == 1
-        assert _desc(session._task_tools, "bash").count(f"Commands run in {os.getcwd()}") == 1

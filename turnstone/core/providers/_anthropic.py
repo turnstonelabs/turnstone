@@ -404,6 +404,12 @@ def _stubs_for_unoffered_references(
     ]
 
 
+class _OwnWords(str):
+    """What the user sent while tools ran: a system message, unless a user turn comes next."""
+
+    __slots__ = ()
+
+
 def _place_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Move inline ``system`` messages to positions the Messages API accepts.
 
@@ -415,12 +421,14 @@ def _place_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
     idle wake, whose empty user turn is dropped, leaves one right after the
     assistant's turn.  A system message followed by user turns moves after
     them (``_merge_consecutive`` then joins the user turns, tool results
-    first); one that would follow an ordinary assistant turn gets
+    first), except for :class:`_OwnWords`: behind a later message they would
+    read as the user's last word, so they become a user turn ahead of it.  One
+    that would follow an ordinary assistant turn gets
     :data:`_ANCHOR_USER_TEXT` as a user turn ahead of it.  Held system
     messages are released no later than the next assistant turn, so the wire
     before each assistant turn depends only on the messages before it and
     stays fixed as later turns are appended, which preserved thinking relies
-    on.  Only a trailing system message can still move, when a user turn
+    on.  Only a trailing system message can still change, when a user turn
     follows it (as after a failed wake).
     """
     placed: list[dict[str, Any]] = []
@@ -443,6 +451,9 @@ def _place_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
         if msg["role"] == "system":
             held.append(msg)
         elif msg["role"] == "user":
+            words = [note for note in held if isinstance(note["content"], _OwnWords)]
+            held[:] = [note for note in held if not isinstance(note["content"], _OwnWords)]
+            placed.extend({**note, "role": "user"} for note in words)
             placed.append(msg)
         else:
             release()
@@ -1305,9 +1316,11 @@ class AnthropicProvider:
         ``lowering.fold_system_turns``) and is emitted inline as a
         ``{"role": "system"}`` message at or just after its trajectory
         position (``_place_system_messages`` moves it to a slot the API
-        accepts).  When False (every other row) all system messages
-        hoist, as before — the fold pass has already removed any
-        mid-conversation operator turns for those models.
+        accepts, and makes a user turn of what the user sent while tools
+        ran if their next message follows it).  When False (every other
+        row) all system messages hoist, as before — the fold pass has
+        already removed any mid-conversation operator turns for those
+        models.
 
         Foreign-shaped blocks (OpenAI ``reasoning``, Gemini thought
         parts, the synthetic ``reasoning_text`` from path-3 capture) are
@@ -1359,6 +1372,10 @@ class AnthropicProvider:
                     # ``converted`` guarantees ``converted[0]`` is non-system;
                     # otherwise the turn hoists into ``system`` below.
                     if content:
+                        # Stored without ``in_order``, the user turn behind it can be the
+                        # comment of an earlier approval: sent as it always was.
+                        if (msg.get("_source_meta") or {}).get("in_order"):
+                            content = _OwnWords(content)
                         converted.append({"role": "system", "content": content})
                 elif content:
                     system_parts.append(content)
@@ -2211,12 +2228,10 @@ def _normalize_finish_reason(reason: str) -> str:
         # SUCCESSFUL HTTP 200 with content empty (declined before any
         # output) or partial (declined mid-stream), so nothing upstream
         # raises — the drain gate only errors on an ABSENT finish reason.
-        # "content_filter" is the OpenAI-vocabulary equivalent this
-        # function normalizes onto, and both consumers already handle it:
-        # the interactive wrapper's _finalize_stream_result warns the
-        # user, and the sub-agent loop stops early instead of flailing on
-        # an empty turn.  Falling through to the raw "refusal" string
-        # instead would land a truncated answer as a complete result.
+        # "content_filter" is the OpenAI-vocabulary equivalent this function normalizes onto, and
+        # its consumer already handles it: the session's _finalize_stream_result warns the user.
+        # Falling through to the raw "refusal" string instead would land a truncated answer as a
+        # complete result.
         return "content_filter"
     return reason
 

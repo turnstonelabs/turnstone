@@ -4762,7 +4762,7 @@ function _renderMcpServers(items) {
     const skippedBadge = skippedList.length
       ? ' <span class="scope-badge scope-scan-medium" title="' +
         escapeHtml(
-          "Left out because the input schema is not valid JSON Schema: " +
+          "Left out because of the input schema or the name: " +
             skippedList.slice(0, 10).join(", ") +
             (skippedList.length > 10
               ? " and " + (skippedList.length - 10) + " more"
@@ -5503,9 +5503,7 @@ function testMcpConnection() {
         if (skipped.length) {
           resultDiv.appendChild(
             _detectResultLine(
-              "⚠ " +
-                _mcpCount(skipped.length, "tool") +
-                " left out: input schema not valid JSON Schema",
+              "⚠ " + _mcpCount(skipped.length, "tool") + " left out:",
               "yellow",
             ),
           );
@@ -5734,10 +5732,7 @@ function _openMcpDetail(s) {
       if (skipped.length) {
         nodeInfo +=
           '<br><span style="color:var(--yellow);font-size:11px">' +
-          escapeHtml(
-            _mcpCount(skipped.length, "tool") +
-              " left out: input schema not valid JSON Schema",
-          ) +
+          escapeHtml(_mcpCount(skipped.length, "tool") + " left out:") +
           "</span>";
         for (let k = 0; k < skipped.length; k++) {
           nodeInfo +=

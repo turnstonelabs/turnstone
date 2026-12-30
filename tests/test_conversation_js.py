@@ -133,7 +133,7 @@ def test_agent_card_exposes_hidden_context_badge() -> None:
     assert 'context.setAttribute("aria-hidden", "true");' in body
     assert 'issue.className = "conv-agent-step-issue";' in body
     assert "issue.hidden = true;" in body
-    assert "return { wrap, body, label, context, issue, toggle };" in body
+    assert "return { wrap, body, label, context, issue, toggle, open };" in body
 
 
 @node_skip

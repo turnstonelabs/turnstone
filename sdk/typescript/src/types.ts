@@ -521,6 +521,11 @@ export interface WorkstreamCounts {
   error?: number;
 }
 
+export interface SubAgentLoad {
+  running: number;
+  max: number;
+}
+
 export interface McpStatus {
   servers: number;
   resources: number;
@@ -533,6 +538,8 @@ export interface HealthResponse {
   uptime_seconds?: number;
   model?: string;
   workstreams?: WorkstreamCounts;
+  /** The load of sub-agents, which `workstreams` doesn't count. */
+  sub_agents?: SubAgentLoad | null;
   backend?: BackendStatus | null;
   mcp?: McpStatus | null;
 }
@@ -1044,10 +1051,10 @@ export interface MemoryIndexHealthResponse {
 
 // -- Console API: MCP Servers -----------------------------------------------
 
-/** A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema. */
+/** A tool a server lists that its catalog leaves out. */
 export interface McpSkippedTool {
   name: string;
-  /** The field of the input schema that is wrong, and what is wrong with it. */
+  /** What is wrong with the input schema, and in which field, or with the name. */
   reason: string;
 }
 

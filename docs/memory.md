@@ -302,7 +302,8 @@ Without `scope`, the response is restricted to `global` plus the authenticated
 caller's `user` namespace. The public API accepts only `global`, `user`, and
 `workstream`; internal `project` and `coordinator` namespaces remain available
 through the session tool and admin API. Explicit `workstream` access requires
-its persisted owner (or a service token).
+its persisted owner (or a service token). What a sub-agent saved belongs to the
+owner of its conversation.
 
 **Query parameters:**
 

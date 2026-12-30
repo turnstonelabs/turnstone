@@ -846,7 +846,10 @@ class ClusterCollector:
             elif etype == "ws_closed":
                 ws_id = data.get("ws_id", "")
                 node.workstreams.pop(ws_id, None)
-                pending_events.append({"type": "ws_closed", "ws_id": ws_id})
+                closed = {"type": "ws_closed", "ws_id": ws_id}
+                if data.get("reason") == "deleted":
+                    closed["reason"] = "deleted"
+                pending_events.append(closed)
 
             elif etype == "ws_unloaded":
                 # This node let go of the workstream (another process took it

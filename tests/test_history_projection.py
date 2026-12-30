@@ -294,6 +294,23 @@ class TestProjectHistoryMessages:
         assert out[6].get("pending") is not True  # mid-conversation orphan c_mid renders
         assert out[1].get("pending") is not True  # resolved c1
 
+    def test_a_call_that_waits_is_pending_under_an_id_that_was_used_before(self) -> None:
+        """Some servers number the calls of each reply from ``call_0``.  Without the mark the page
+        paints the call as approved, above the question that asks about it."""
+
+        def step(*results: str) -> list[dict[str, Any]]:
+            call = {"id": "call_0", "function": {"name": "bash", "arguments": "{}"}}
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                *({"role": "tool", "tool_call_id": "call_0", "content": it} for it in results),
+            ]
+
+        out = project_history_messages([*step("one"), *step()], awaiting_approval=True)
+        assert [entry.get("pending") for entry in out] == [None, None, True]
+        # With a result of its own it no longer waits: the question is about something else.
+        out = project_history_messages([*step("one"), *step("two")], awaiting_approval=True)
+        assert [entry.get("pending") for entry in out] == [None] * 4
+
     def test_pending_gated_on_awaiting_approval(self) -> None:
         """``pending`` marks the LAST orphan tool-call turn only when the
         caller passes ``awaiting_approval=True`` (the live ``_pending_approval``

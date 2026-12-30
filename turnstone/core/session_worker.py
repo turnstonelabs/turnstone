@@ -116,12 +116,18 @@ def release_slot_locked(ws: Workstream, *, keep_thread: bool = False) -> None:
     the finished thread (late owner-identity checks in that thread's own
     closures compare against it; the next spawn overwrites it under this
     same lock).
+
+    The claim's ``on_release`` is told here, once, so every way a slot is
+    given up reaches it.
     """
     if not keep_thread:
         ws.worker_thread = None
     ws._worker_running = False
     ws._worker_principal_id = ""
     ws._worker_force_abandonable = True
+    on_release, ws._worker_on_release = ws._worker_on_release, None
+    if on_release is not None:
+        on_release()
 
 
 def reclassify_slot_locked(
@@ -238,6 +244,7 @@ def send(
     force_abandonable: bool = True,
     interjection_wake_signature: object | None = None,
     attended: bool = True,
+    on_release: Callable[[], None] | None = None,
 ) -> bool:
     """Dispatch work onto a workstream's worker thread.
 
@@ -314,6 +321,13 @@ def send(
     gate passes ``False``; client work first ends any blanket approval a watch
     restore granted the workstream (:meth:`Workstream.note_client`), so a new
     dispatch caller is safe by default.
+
+    ``on_release`` is for a caller that waits for this work: it is told once
+    when the slot that the work claimed is given up, by the runner's exit, a
+    forced Stop, or a spawn that failed.  It runs under ``ws._lock``, so it may
+    only wake somebody.  Only a fresh slot takes it; a caller that waits must
+    refuse in ``enqueue``, or it would wait for a release that never tells it.
+    After a forced Stop the last rows are still being saved when it is told.
 
     Returns:
         ``True`` on successful enqueue (existing worker accepted) or
@@ -481,6 +495,7 @@ def send(
         ws.worker_kind = worker_kind
         ws._worker_principal_id = principal_id.strip()
         ws._worker_force_abandonable = force_abandonable
+        ws._worker_on_release = on_release
         t = threading.Thread(target=_runner, name=name, daemon=True)
         ws.worker_thread = t
     # ``t.start()`` may run user code (worker body) before returning;

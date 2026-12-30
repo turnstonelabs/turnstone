@@ -257,12 +257,13 @@ def _build_registry() -> dict[str, SettingDef]:
             "tools.agent_max_turns",
             "int",
             -1,
-            "Max turns for the task agent (-1 = unlimited)",
+            "Max tool turns of a sub-agent (-1 = unlimited)",
             "tools",
             min_value=-1,
             max_value=200,
-            help="Limits how many back-and-forth steps the task sub-agent can take when executing "
-            "a task. Prevents runaway agents from consuming excessive tokens.",
+            help="How many rounds of tool calls a sub-agent may take for the task it was given. One "
+            "that wants more ends there, and the model that started it reads what it did up to then "
+            "and that it did not finish. Prevents runaway agents from consuming excessive tokens.",
         ),
         SettingDef(
             "tools.skip_permissions",
@@ -286,7 +287,8 @@ def _build_registry() -> dict[str, SettingDef]:
             "marks it as a private-network request. A host name is looked up only "
             "after its request is approved, so the first request to a private host "
             "name is refused and the model is asked to repeat it; the repeat is the "
-            "one marked. Task agents use the same approval gate for marked requests. "
+            "one marked. A sub-agent's requests go through the same approval gate. If the tool "
+            "is approved beforehand, marked requests run without a prompt too. "
             "Each fetch hop connects only to its screened addresses, keeping the "
             "hostname for HTTP routing and TLS verification. Proxy-routed requests "
             "are refused; hosts excluded by NO_PROXY can connect directly. "
@@ -460,7 +462,9 @@ def _build_registry() -> dict[str, SettingDef]:
             restart_required=True,
             help="Maximum number of active conversation threads on this server node. "
             "When the limit is reached, the oldest idle workstream is evicted to make room. "
-            "Each workstream uses memory proportional to its conversation history.",
+            "Each workstream uses memory proportional to its conversation history. Sub-agents "
+            "count apart: as many again can run, and with no room left for one, the call that "
+            "asks for it fails.",
         ),
         SettingDef(
             "server.require_project",
@@ -748,8 +752,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "judge",
             min_value=0.1,
             max_value=1.0,
-            help="How much of the conversation history to show the judge. Lower values are cheaper "
-            "and faster but give the judge less context to evaluate intent.",
+            help="How much of its context window the judge gets for what the user said and the "
+            "current turn. Lower values are cheaper and faster, but when the user's messages no "
+            "longer fit, the judge can't approve a call.",
         ),
         SettingDef(
             "judge.timeout",

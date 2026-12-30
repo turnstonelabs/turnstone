@@ -670,11 +670,10 @@ fetcher; the User-Agent still identifies Turnstone. As in browsers, each hop is
 judged by its own URL, so an https page redirecting to plain http sends none on
 the http hop. ``Sec-Fetch-User`` stays unset: ``?1`` asserts a user-activated
 navigation, and this fetcher cannot tell whether a person approved the call
-(task agents and auto-approval run it unattended). ``Sec-Fetch-Site: none``
-says no site initiated the request, which holds for a tool call, and
-resource-isolation policies, as usually written, admit a request without
-Fetch Metadata as well, so the header grants nothing that omitting it would
-not.
+(auto-approval runs it unattended). ``Sec-Fetch-Site: none`` says no site
+initiated the request, which holds for a tool call, and resource-isolation
+policies, as usually written, admit a request without Fetch Metadata as well,
+so the header grants nothing that omitting it would not.
 """
 
 

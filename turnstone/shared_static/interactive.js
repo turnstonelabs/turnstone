@@ -34,7 +34,8 @@ import {
   attachConvFullCall,
   captureConvFullCalls,
   restoreConvFullCalls,
-  convKeyBelongsToControl,
+  convQuestionsMoved,
+  pressConvAnswer,
   convFocusIsFree,
   buildConvResultExpand,
   buildConvVerdict,
@@ -42,6 +43,9 @@ import {
   buildConvActions,
   buildConvStatus,
   buildAgentCardBody,
+  convRowArguments,
+  focusTemporarily,
+  noteConvDetailOpened,
   formatAgentContextTokens,
   agentContextIsWarning,
   buildPreviewChip,
@@ -119,6 +123,10 @@ const _voiceRolesPromises = {};
 // well under this; the cap only bounds a pathological never-arriving parent.
 const _AGENT_ORPHAN_CAP = 256;
 
+// How much of a finished sub-agent its card and its tab ask for: the most that
+// /history gives.
+const _AGENT_HISTORY_LIMIT = 500;
+
 // Grace window before a child step whose task_agent row never paints (an id-
 // correlation mismatch, or an agent that aborted before its row painted) is
 // escaped to a top-level row so it stays VISIBLE rather than buffered forever.
@@ -193,9 +201,17 @@ const INTERACTIVE_DEFAULT_HOST = {
   onConsentDetected() {},
   // A tool result carried a preview-pane descriptor — the L-shell host opens
   // the preview pane beside this one; a bare pane keeps the transcript chip
-  // as the only affordance.
+  // as the only affordance.  Gets the workstream it belongs to as well: a
+  // sub-agent's, for a step in its card.
   onPreview() {},
   onFiles() {},
+  // The workstream's state changed, by its own stream.
+  onState() {},
+  // Somebody wants the tab of a sub-agent, by id and name.
+  onOpenAgent() {},
+  // A copy was made of the sub-agent that this pane shows: its id, its name and
+  // the text for its input line.
+  onOpenCopy() {},
 };
 
 class Pane {
@@ -213,6 +229,7 @@ class Pane {
     // split/close buttons) was retired with the step-6 fork collapse.
     this._base = opts.base || "";
     this._host = opts.host || INTERACTIVE_DEFAULT_HOST;
+    this.subAgent = !!opts.subAgent; // it works for another conversation
     this._onClose = typeof opts.onClose === "function" ? opts.onClose : null;
     this.el = null;
     this.messagesEl = null;
@@ -235,11 +252,11 @@ class Pane {
     // Live approval cycles, cycleId → {blockEls, callIds}.  Parallel task
     // agents gate concurrently, so several approve_request cards can be
     // outstanding at once; each resolves independently by its cycle_id.
-    // Insertion order = arrival order — keyboard shortcuts act on the
+    // Insertion order = arrival order — the status-bar chip leads to the
     // OLDEST (first) entry.  pendingApproval / approvalBlockEl are
     // DERIVED views maintained by _syncApprovalState(): the boolean for
     // the many "is anything pending" readers, the element pointing at
-    // the active (oldest) cycle's card for keyboard/feedback routing.
+    // the active (oldest) cycle's card.
     this.approvalCycles = new Map();
     this.pendingApproval = false;
     // Cross-user send gate (another participant's turn is in flight),
@@ -247,6 +264,9 @@ class Pane {
     // App — not the Composer — owns sendBtn.disabled (see
     // _reconcileSendDisabled + the composer's externalDisable option).
     this._crossUserBlocked = false;
+    // The pane of a sub-agent that is over: its history to read, and nothing
+    // that would need its session (showFinished).
+    this.readOnly = false;
     this.approvalBlockEl = null;
     // Early-paint shells from ``tool_pending`` events, keyed by their
     // sorted call_id set, awaiting the authoritative ``tool_info`` /
@@ -287,6 +307,8 @@ class Pane {
     // buffers that reading until _relinkAgentCards paints the row. Repeated
     // live/synthetic events replace one reading and update one badge.
     this._agentContexts = new Map();
+    // task_agent call id -> the id of the sub-agent that runs for it.
+    this._agentIds = new Map();
     // parent call id -> shared-reducer holder for a task agent's transient
     // compaction progress. Parallel task agents compact independently, so one
     // foreground holder cannot represent them.
@@ -356,11 +378,10 @@ class Pane {
     this.approvalBlockEl = null;
     this.announcedBlocks = new Map();
     this._pendingEditSend = null;
-    this.inputEl.disabled = false;
     // setBusy(false) above reconciled sendBtn.disabled while
     // pendingApproval was still stale-true; re-reconcile now that the
     // cycle state is cleared so a reset-from-pending re-enables send.
-    this._reconcileSendDisabled();
+    this._reconcileSendBlock();
     this.attachments.clearChips();
     this._stopRecording(true);
     this._stopTTS();
@@ -420,14 +441,22 @@ class Pane {
     const blocked =
       !!this.busy && !!this._actingUserId && !!me && this._actingUserId !== me;
     this._crossUserBlocked = blocked;
+    let hint = "";
+    if (blocked) {
+      hint =
+        "Another participant's turn is in progress - wait for it to finish.";
+    } else if (this._ownQuestions().length) {
+      const keys =
+        this.approvalCycles.size === 1 &&
+        this.composer.enterSends &&
+        this.attachments.isEmpty();
+      hint = keys
+        ? "Answer first: Enter approves, Esc denies"
+        : "Answer first, with the buttons";
+    }
     // Still drive the Composer's placeholder / title hint — externalDisable
     // suppresses only its disabled write, not the hint.
-    this.composer.setSendBlocked(
-      blocked,
-      blocked
-        ? "Another participant's turn is in progress - wait for it to finish."
-        : "",
-    );
+    this.composer.setSendBlocked(!!hint, hint);
     this._reconcileSendDisabled();
   }
 
@@ -445,14 +474,17 @@ class Pane {
   // approval disable back off when a ``state_change`` fired after the
   // approve_request card rendered.
   _reconcileSendDisabled() {
-    this.sendBtn.disabled = this.pendingApproval || this._crossUserBlocked;
+    this.sendBtn.disabled =
+      this._ownQuestions().length > 0 || this._crossUserBlocked;
   }
 
   showEmptyState() {
     if (!this.messagesEl.querySelector(".empty-state")) {
       const el = document.createElement("div");
       el.className = "empty-state";
-      el.textContent = "Type a message to start";
+      el.textContent = this.readOnly
+        ? "It did nothing."
+        : "Type a message to start";
       this.messagesEl.appendChild(el);
     }
   }
@@ -522,7 +554,9 @@ class Pane {
     const labelEl = document.createElement("span");
     labelEl.className = "msg-system-context-label";
     labelEl.textContent = isInterjection
-      ? "queued message" + (important ? " · important" : "")
+      ? meta.priority === "approval"
+        ? "comment on the approval"
+        : "queued message" + (important ? " · important" : "")
       : operatorSourceLabel(source);
     const textEl = document.createElement("span");
     textEl.className = "msg-system-context-text";
@@ -663,8 +697,8 @@ class Pane {
   // --- Approval-cycle bookkeeping -----------------------------------------
   // The backend registers one ApprovalCycle per human-gated batch; parallel
   // task agents make several live at once.  Cards register here on paint and
-  // deregister on resolution; the composer stays disabled while ANY cycle is
-  // live.
+  // deregister on resolution; Send stays disabled while the conversation itself
+  // asks.
 
   _syncApprovalState() {
     // Prune orphaned cycles whose block elements are no longer in the DOM.
@@ -684,8 +718,7 @@ class Pane {
     const active = first.done ? null : first.value;
     this.pendingApproval = this.approvalCycles.size > 0;
     this.approvalBlockEl = active ? active.blockEls[0] : null;
-    this.inputEl.disabled = this.pendingApproval;
-    this._reconcileSendDisabled();
+    this._reconcileSendBlock();
     StatusBar.paintApprovalChip(
       { approvalEl: this._sbApproval, focusFallbackEl: this.inputEl },
       this.approvalCycles.size,
@@ -697,10 +730,37 @@ class Pane {
     return first.done ? null : first.value;
   }
 
-  // Status-bar chip click: bring the card the keyboard shortcuts act on
-  // (the OLDEST live cycle — see the keydown handler) into view and hand
-  // focus to its feedback field, exactly as a freshly painted first cycle
-  // does.  The card may have scrolled far away or, for a task-agent
+  // The questions of the conversation itself.  They shut Send, and the input
+  // line can answer one.  A sub-agent asks at any moment, also while somebody
+  // writes: its question leaves the line to messages, so that a second Enter
+  // after one answers nothing.
+  _ownQuestions() {
+    return Array.from(this.approvalCycles.values()).filter(
+      (entry) => !entry.byAgent,
+    );
+  }
+
+  // The buttons that Enter and Escape press from the input line, or null: those
+  // of the only question there is, if the conversation itself asks it and they
+  // can be seen, and only while nothing is written or attached, so that neither
+  // key can be meant for a message.
+  _questionForInputLine() {
+    if (this.approvalCycles.size !== 1 || !this._ownQuestions().length)
+      return null;
+    if (this.inputEl.value.trim() || !this.attachments.isEmpty()) return null;
+    const [{ blockEls }] = this.approvalCycles.values();
+    const rows = blockEls.map((el) => el.querySelector(".conv-actions"));
+    const view = this.messagesEl.getBoundingClientRect();
+    const inView = (row) => {
+      const at = row.getBoundingClientRect();
+      return at.height && at.top >= view.top && at.bottom <= view.bottom;
+    };
+    return rows.every(inView) ? rows[0] : null;
+  }
+
+  // Status-bar chip click: bring the card of the OLDEST live cycle into view
+  // and hand focus to its feedback field, where Enter and Escape answer it.
+  // The card may have scrolled far away or, for a task-agent
   // sub-batch, sit inside an agent card the user re-collapsed after the
   // approve paint forced it open — unfold both layers first, otherwise
   // scrollIntoView on a display:none row is a no-op.
@@ -728,8 +788,15 @@ class Pane {
 
   _registerApprovalCycle(cycleId, blockEls, items) {
     const callIds = (items || []).map((it) => it && it.call_id).filter(Boolean);
-    this.approvalCycles.set(cycleId, { blockEls, callIds });
+    const byAgent = this._isByAgent(items || []);
+    this.approvalCycles.set(cycleId, { blockEls, callIds, byAgent });
     this._syncApprovalState();
+  }
+
+  // Whether a sub-agent makes these calls: this pane's own, or one of its
+  // conversation.
+  _isByAgent(items) {
+    return this.subAgent || items.some((it) => it && it.parent_call_id);
   }
 
   // Cycle id for pre-multi-cycle servers that omit it: synthesize a stable
@@ -755,7 +822,7 @@ class Pane {
     if (!el) {
       let target = this._toolRow(callId);
       if (!target) {
-        // A minted sub-agent child id ("<parent>::r{run}s{step}::<id>") whose row hasn't
+        // A sub-agent's call ("<its ws_id, cut>:{step}::<id>") whose row hasn't
         // nested yet must NOT graft its stream onto the last top-level batch —
         // that mislabels a sub-tool's output as a main-harness tool's.  Its row
         // arrives via the orphan flush; skip the chunk until then.
@@ -873,34 +940,27 @@ class Pane {
       }
       badge.replaceWith(buildConvVerdict(verdict, { judgePending: false }));
 
-      this.updateVerdictGlow(verdict.recommendation, verdictBatch);
+      this.updateVerdictGlow(verdict);
     });
   }
 
-  updateVerdictGlow(recommendation, batchEl) {
-    // Glow is a PER-BATCH aggregate: score the batch that owns the
-    // verdict, not whichever cycle happens to be oldest.  With
-    // concurrent approval cycles a sibling's verdict must neither
-    // recolor the oldest card (the old single-El read seeded `worst`
-    // with the sibling's recommendation) nor leave its own card
-    // stale.  Batch-less rows (legacy replay shapes) fall back to the
-    // oldest live cycle — the pre-multi-cycle behavior.
-    const scope = batchEl || this.approvalBlockEl;
-    if (!scope) return;
-    const actions = scope.querySelector(".conv-actions");
+  updateVerdictGlow(verdict) {
+    // Glow is a PER-QUESTION aggregate: score the calls that are answered
+    // together with this one, and colour their buttons only.  Several
+    // questions can wait at once, in one batch too when its sub-agents ask,
+    // so neither the oldest one nor the batch says whose verdict it is.
+    const entry = Array.from(this.approvalCycles.values()).find((cycle) =>
+      cycle.callIds.includes(verdict.call_id),
+    );
+    const host = entry && entry.blockEls[0];
+    const batch = host && host.closest(".conv-batch");
+    const actions = batch && _questionActions(host);
     if (!actions) return;
-    // Collect all verdict badges currently visible in this approval block.
-    const badges = scope.querySelectorAll(".conv-verdict");
-    let worst = recommendation;
-    for (let i = 0; i < badges.length; i++) {
-      const recEl = badges[i].querySelector(".conv-verdict-rec");
-      if (recEl) {
-        const r = recEl.textContent;
-        if (r === "deny") {
-          worst = "deny";
-          break;
-        }
-        if (r === "review" && worst !== "deny") worst = "review";
+    const recs = [verdict.recommendation || "review"];
+    for (const badge of batch.querySelectorAll(".conv-verdict")) {
+      const recEl = badge.querySelector(".conv-verdict-rec");
+      if (recEl && entry.callIds.includes(badge.getAttribute("data-call-id"))) {
+        recs.push(recEl.textContent);
       }
     }
     actions.classList.remove(
@@ -908,10 +968,7 @@ class Pane {
       "conv-verdict-glow--deny",
       "conv-verdict-glow--review",
     );
-    if (worst === "approve")
-      actions.classList.add("conv-verdict-glow--approve");
-    else if (worst === "deny") actions.classList.add("conv-verdict-glow--deny");
-    else actions.classList.add("conv-verdict-glow--review");
+    actions.classList.add("conv-verdict-glow--" + _strictestVerdict(recs));
   }
 
   addInfoMessage(text) {
@@ -929,6 +986,7 @@ class Pane {
     el.textContent = stripAnsi(text);
     this.messagesEl.appendChild(el);
     this.scrollToBottom();
+    return el;
   }
 
   updateStatus(evt) {
@@ -979,112 +1037,34 @@ class Pane {
   _createDOM() {
     this.el = document.createElement("div");
     this.el.className = "pane pane--embedded";
+    if (this.subAgent) this.el.classList.add("pane--sub-agent");
     this.el.dataset.paneId = this.id;
 
-    // Approval keyboard shortcuts.  The converged card advertises y/n/a (+Enter/
-    // Esc) kbd hints, so route those keys to resolveApproval when this pane has a
-    // pending approval.  Pane-owned (on this.el) so it works for every embedded
-    // L-shell pane without a global handler — the old standalone wired this via
-    // the app.js global keydown + getFocusedPane, which the fork collapse retired.
-    // The composer is disabled while pending, so the only typing surface is the
-    // feedback field: there Enter approves (with feedback) / Esc denies and other
-    // keys type; elsewhere y|Enter approve, n|Esc deny, a = approve-all.
+    // Keys that answer a question.  They count only where they can be meant for
+    // it: y, n, a and Escape on its buttons (Enter there is the button's own),
+    // Enter and Escape in its feedback field and in an input line where nothing
+    // is written.  Anywhere else, on a "full call" opened to read for example, a
+    // letter may be the first one of a message.  Pane-owned (on this.el) so it
+    // works for every embedded L-shell pane without a global handler.
     this.el.addEventListener("keydown", (e) => {
-      if (!this.pendingApproval || !this.approvalBlockEl) return;
-      // Status-bar and content buttons keep their own keyboard activation;
-      // approval shortcuts must not swallow a click or approve another card.
-      if (e.target === this._sbApproval) return;
-      if (e.target === this._sbFiles) return;
-      if (e.target.closest(".conv-content-chip")) return;
-      // Enter on a focused control runs that control (on Deny it denies), and
-      // Escape on a full call or "show all" does nothing: neither approves or
-      // denies from there.  Letters still reach the shortcuts below.
-      if (convKeyBelongsToControl(e.key, e.target)) return;
-      // A key in any other text field (the composer, disabled while a call is
-      // pending but perhaps still focused) belongs to that field.
-      const t = e.target;
-      if (
-        (t.tagName === "TEXTAREA" ||
-          t.tagName === "INPUT" ||
-          t.isContentEditable) &&
-        !t.classList.contains("conv-feedback")
-      )
-        return;
-      // Keyboard acts on the OLDEST live cycle (the one approvalBlockEl
-      // tracks); sibling cards from parallel task agents resolve by
-      // their own buttons or become oldest in turn.  When the feedback
-      // field getting the keystroke belongs to a DIFFERENT cycle's
-      // card, route to THAT cycle instead — the user is clearly acting
-      // on the card they're typing into.
-      let targetId = this._oldestCycleId();
-      let targetBlock = this.approvalBlockEl;
-      const ae = document.activeElement;
-      if (ae && ae.classList && ae.classList.contains("conv-feedback")) {
-        for (const [cid, entry] of this.approvalCycles) {
-          if (entry.blockEls.some((el) => el.contains(ae))) {
-            targetId = cid;
-            targetBlock = entry.blockEls[0];
-            break;
-          }
-        }
+      const line = e.target === this.inputEl;
+      const actions = line
+        ? this._questionForInputLine()
+        : e.target.closest(".conv-actions");
+      if (!actions) return;
+      let roles = { y: "approve", n: "deny", a: "always", escape: "deny" };
+      if (line || e.target.classList.contains("conv-feedback")) {
+        // Enter is a yes only from an empty field: feedback may say "not this".
+        // In an input line where it doesn't send (touch), it is a new line.
+        const yes =
+          !e.shiftKey &&
+          !e.target.value.trim() &&
+          (!line || this.composer.enterSends);
+        roles = { enter: yes && "approve", escape: "deny" };
+      } else if (e.ctrlKey || e.metaKey || e.altKey) {
+        return; // Ctrl+A, Cmd+A or Alt+N is the browser's or the system's
       }
-      const fb = targetBlock
-        ? targetBlock.querySelector(".conv-feedback")
-        : null;
-      if (ae && fb && ae === fb) {
-        if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          this.resolveApproval(
-            true,
-            false,
-            this.getFeedback(targetBlock),
-            false,
-            targetId,
-          );
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          this.resolveApproval(
-            false,
-            false,
-            this.getFeedback(targetBlock),
-            false,
-            targetId,
-          );
-        }
-        return;
-      }
-      // Browser and OS accelerators (Ctrl+A select-all, Cmd+A, Alt+N) are not
-      // shortcuts, as in the coordinator.
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const k = e.key.toLowerCase();
-      if (k === "y" || e.key === "Enter") {
-        e.preventDefault();
-        this.resolveApproval(
-          true,
-          false,
-          this.getFeedback(targetBlock),
-          false,
-          targetId,
-        );
-      } else if (k === "n" || e.key === "Escape") {
-        e.preventDefault();
-        this.resolveApproval(
-          false,
-          false,
-          this.getFeedback(targetBlock),
-          false,
-          targetId,
-        );
-      } else if (k === "a") {
-        e.preventDefault();
-        this.resolveApproval(
-          true,
-          true,
-          this.getFeedback(targetBlock),
-          false,
-          targetId,
-        );
-      }
+      pressConvAnswer(e, actions, roles[e.key.toLowerCase()]);
     });
 
     // Click-to-play for media embeds.  Pane-owned (on this.el) and root-scoped
@@ -1155,7 +1135,7 @@ class Pane {
     // Pending-approval chip: sticky count of the live human gates in this
     // transcript, painted by _syncApprovalState (the one approval-state
     // chokepoint) and hidden at zero.  A button, so it tabs and clicks:
-    // the click brings the card the keyboard shortcuts act on into view.
+    // the click brings the oldest card into view.
     this._sbApproval = document.createElement("button");
     this._sbApproval.type = "button";
     this._sbApproval.className = "warn-chip ws-sb-approval";
@@ -1194,8 +1174,11 @@ class Pane {
       modelChip: true,
       projectChip: true,
       attachments: {
+        // A sub-agent has one turn.  While that runs, the server takes no files
+        // and cuts a text over 2,000 characters, where a paste becomes a file.
         onAttach: (file) => {
-          this.attachments.upload(file);
+          if (!this.subAgent) this.attachments.upload(file);
+          else if (!this.readOnly) showToast(_ONLY_TEXT_TEXT);
         },
       },
       stopBtn: true,
@@ -1206,9 +1189,17 @@ class Pane {
       // disabled write (which re-enables in queueWhileBusy mode) would
       // otherwise race the approval disable back off on event ordering.
       externalDisable: true,
-      busyPlaceholder: "Queue a message\u2026 (!!! for urgent)",
+      placeholder: this.subAgent ? _TO_SUB_AGENT_TEXT : null,
+      busyPlaceholder: this.subAgent
+        ? _TO_SUB_AGENT_TEXT
+        : "Queue a message\u2026 (!!! for urgent)",
       onSend: () => {
         this.sendMessage();
+      },
+      onSendRefused: () => {
+        // The placeholder says it only while nothing is written.
+        if (this._ownQuestions().length && this.inputEl.value.trim())
+          showToast("Answer the question first, then send your message");
       },
       onStop: () => {
         this.cancelGeneration();
@@ -1218,6 +1209,7 @@ class Pane {
     this.inputEl = this.composer.inputEl;
     this.sendBtn = this.composer.sendBtn;
     this.stopBtn = this.composer.stopBtn;
+    if (this.subAgent) this.composer.setAttachVisible(false);
     // Lazy wsId read \u2014 a tab swap (Pane re-bound to a new workstream)
     // changes the closure target without re-instantiating the controllers.
     this.attachments = createAttachmentController({
@@ -1230,6 +1222,9 @@ class Pane {
       },
       onError: (msg) => {
         showToast(msg);
+      },
+      onChange: () => {
+        this._reconcileSendBlock();
       },
     });
     this.queue = createQueueController({
@@ -1402,6 +1397,7 @@ class Pane {
     // grace timer would escape buffered steps into the rebuilt pane.
     if (this._agentCards) this._agentCards.clear();
     if (this._agentContexts) this._agentContexts.clear();
+    if (this._agentIds) this._agentIds.clear();
     if (this._agentCompactions) {
       for (const holder of this._agentCompactions.values()) {
         resetCompactionHolder(holder);
@@ -1472,6 +1468,7 @@ class Pane {
   }
 
   handleEvent(evt) {
+    if (evt.agent_ws_id) this._noteAgent(evt);
     switch (evt.type) {
       case "thinking_start":
         this.setBusy(true);
@@ -1612,6 +1609,7 @@ class Pane {
         break;
 
       case "state_change":
+        this._host.onState(evt.state);
         // Track who holds the in-flight turn (acting user) so the send gate
         // can compare against this viewer. Present on busy transitions from a
         // shared workstream; absent on single-user / older backends (then the
@@ -1717,11 +1715,10 @@ class Pane {
       case "approval_resolved":
         // Route to the resolved cycle; an event without a cycle_id
         // (pre-multi-cycle server) falls back to the oldest.
-        this.resolveApproval(
+        this._paintAnswer(
           evt.approved,
-          false,
+          evt.always,
           evt.feedback,
-          true,
           evt.cycle_id || this._oldestCycleId(),
         );
         break;
@@ -1751,10 +1748,19 @@ class Pane {
               eventId: evt._event_id,
               effectStatus: evt.effect_status,
               attachments: evt.attachments,
+              stepOf: evt.parent_call_id ? evt.agent_ws_id : "",
             },
           )
         ) {
           recordAcceptedToolEvent(this._renderedToolEventIds, evt);
+          if (evt.agent_ws_id && !evt.parent_call_id) {
+            // A sub-agent of which nothing showed until now: its card is still
+            // the way to its tab.
+            const row = this._toolRow(evt.call_id);
+            if (row && !row.querySelector(".conv-agent")) {
+              this._addFinishedAgentCard(row, evt.agent_ws_id, evt.is_error);
+            }
+          }
         }
         break;
 
@@ -1893,13 +1899,13 @@ class Pane {
         this.projectName = evt.project_name || "";
         this._paintProjectChip();
         if (evt.skip_permissions) {
-          const existing = document.querySelector(".skip-permissions-warning");
-          if (!existing) {
+          const target = this._host.warningTarget(this);
+          if (!target.querySelector(".skip-permissions-warning")) {
             const warn = document.createElement("div");
             warn.className = "skip-permissions-warning";
             warn.textContent =
               "\u26a0 Running with --skip-permissions: all tool calls are auto-approved";
-            this._host.warningTarget(this).appendChild(warn);
+            target.appendChild(warn);
           }
         }
         break;
@@ -1907,6 +1913,7 @@ class Pane {
   }
 
   _addUserMsgActions(el, text) {
+    if (this.readOnly) return;
     const bar = document.createElement("div");
     bar.className = "msg-actions";
     bar.setAttribute("role", "toolbar");
@@ -2591,10 +2598,6 @@ class Pane {
     // each sequential TOOL row with the matching sequential call occurrence.
     const pendingToolRows = new Map();
     const pendingAssessments = new Map();
-    // Task-agent recall: call_id -> card .conv-agent wrap, so the tool-result
-    // branch can flip the card's done/error state from the task's own result
-    // (mirroring the live appendToolOutput), not from sub-step errors.
-    const agentCardWraps = {};
     let lastToolBlock = null;
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
@@ -2667,13 +2670,18 @@ class Pane {
             lastToolBlock = null;
           } else {
             const wasDenied = !!msg.denied;
+            const wasAnswered = wasDenied || this._batchRan(messages, i);
             const block = document.createElement("div");
             block.className =
               "conv-batch " +
               (msg.tool_calls.length >= 2
-                ? "conv-batch--parallel "
-                : "conv-batch--solo ") +
-              (wasDenied ? "conv-batch--denied" : "conv-batch--approved");
+                ? "conv-batch--parallel"
+                : "conv-batch--solo");
+            if (wasAnswered) {
+              block.classList.add(
+                wasDenied ? "conv-batch--denied" : "conv-batch--approved",
+              );
+            }
             block.appendChild(
               _convApprovalHead(
                 batchKicker("done", msg.tool_calls.length),
@@ -2703,13 +2711,6 @@ class Pane {
                   row,
                 );
               }
-              // Task-agent recall: rebuild the collapsible card under this row
-              // from its stashed sub-trajectory (the /history `agent_steps`
-              // overlay).  Absent ⇒ flat parent row (cold / not-retained).
-              if (tc.agent_steps && tc.agent_steps.length) {
-                const wrap = this._replayAgentCard(row, tc.agent_steps);
-                if (tc.id) agentCardWraps[tc.id] = wrap;
-              }
               // Output-guard finding — deferred until the tool result lands so
               // it anchors under the output (mirrors live showOutputWarning).
               if (
@@ -2724,22 +2725,16 @@ class Pane {
                 });
               }
             });
-            block.appendChild(
-              buildConvStatus(
-                wasDenied ? { approved: false } : { approved: true },
-              ),
-            );
+            if (wasAnswered) {
+              block.appendChild(buildConvStatus({ approved: !wasDenied }));
+            }
             this.messagesEl.appendChild(block);
             lastToolBlock = block;
           }
         }
       } else if (msg.role === "tool") {
         if (lastToolBlock) {
-          const stripped = stripAnsi(msg.content || "").trim();
-          const isDenied =
-            msg.denied ||
-            /^Denied by user/.test(stripped) ||
-            /^Blocked/.test(stripped);
+          const isDenied = _isDeniedResult(msg);
           const isToolError = !!msg.is_error;
           // Anchor the rendered output to the specific .conv-row
           // element matching this result's tool_call_id — mirrors the
@@ -2781,35 +2776,11 @@ class Pane {
             }
             if (resultOwned) resultNodes.push(node);
           };
-          if (stripped && !isDenied) {
-            const media = !isToolError ? tryParseMedia(stripped) : null;
-            if (media) {
-              insertChained(buildMediaEmbed(media, stripped));
-            } else {
-              insertChained(renderCollapsibleOutput(stripped, isToolError));
-            }
-          }
           if (!isDenied) {
-            const images = buildToolImages(msg.attachments, {
-              wsId: this.wsId,
-              base: this._base,
-            });
-            if (images) insertChained(images);
-          }
-          // Replayed preview descriptor: chip only — a reload must never
-          // auto-open panes for every historical preview (the live path's
-          // focused auto-open already happened when it was current).  Error
-          // turns keep their chip: a cancelled BATCH synthesizes an error
-          // result for an open_preview whose content committed fine.
-          if (msg.preview && !isDenied) {
-            insertChained(
-              buildPreviewChip(msg.preview, (d) => this._host.onPreview(d)),
+            this._replayedResult(msg, resultTarget, this.wsId).forEach((node) =>
+              insertChained(node),
             );
           }
-          const fileChip = this._fileResultChip(
-            resultTarget, isToolError, isDenied, msg.effect_status,
-          );
-          if (fileChip) insertChained(fileChip);
           // A row naming a call_id this batch does not own is an ORPHAN
           // (a result for an earlier batch, or a second writer's append)
           // — it must not stamp THIS batch as failed.  The shared outcome
@@ -2855,15 +2826,12 @@ class Pane {
               nodes: resultNodes,
             });
           }
-          // Task-agent recall: flip its card done/error from the task's OWN
-          // result (matching the live appendToolOutput) — NOT from sub-step
-          // errors, since a sub-tool can fail and the agent still synthesize.
-          const resultAgentWrap =
-            (resultTarget && resultTarget.querySelector(".conv-agent")) ||
-            (msg.tool_call_id && agentCardWraps[msg.tool_call_id]);
-          if (resultAgentWrap) {
-            resultAgentWrap.dataset.state = msg.is_error ? "error" : "done";
-            this._syncAgentToggleLabel(resultAgentWrap);
+          if (msg.agent_ws_id && resultTarget) {
+            this._addFinishedAgentCard(
+              resultTarget,
+              msg.agent_ws_id,
+              isToolError,
+            );
           }
           if (resultTarget) {
             // Replay is already historical: stage a fold even while Default is
@@ -2898,6 +2866,13 @@ class Pane {
         // vanish from this pane while the coordinator rendered it.
       }
     }
+    // A call without a result may still run.  A sub-agent's steps up to now
+    // aren't on this page then, only those that the stream still brings.
+    for (const rows of pendingToolRows.values()) {
+      rows.forEach((row) => {
+        row._missedSteps = true;
+      });
+    }
     // Flush any output_assessments left in the map — these correspond
     // to assistant tool_calls whose tool result row didn't carry a
     // tool_call_id (legacy / migrated rows pre-dating the wire-format
@@ -2923,6 +2898,7 @@ class Pane {
     if (
       this._host.isFocused(this) &&
       !this.pendingApproval &&
+      !this.readOnly &&
       this.inputEl &&
       !this.busy
     ) {
@@ -2987,12 +2963,167 @@ class Pane {
       lastAssistant = lastAssistant.previousElementSibling;
     }
     if (lastAssistant) {
-      this._addRetryAction(lastAssistant);
+      if (!this.readOnly) this._addRetryAction(lastAssistant);
       if (this._voiceRoles && this._voiceRoles.tts) {
         this._addTtsAction(lastAssistant);
       }
       this._retryHolderEl = lastAssistant;
     }
+  }
+
+  // This pane's sub-agent is over, and nothing opens it again: the pane becomes
+  // its history to read, without an input line, and a button that goes on in a
+  // copy.  `deleted`: it went with its conversation, and what the pane shows is
+  // all that is left of it.
+  showFinished(deleted) {
+    if (this.readOnly) return;
+    this.readOnly = true;
+    // Nobody waits for an answer any more.
+    for (const id of this.approvalCycles.keys()) {
+      this._paintAnswer(false, false, "", id);
+    }
+    this.sync.destroy();
+    this._stopTurnActivity();
+    this.setBusy(false);
+    // Its last event may have put the focus into the line, where nobody types.
+    const typing =
+      !!this.composer.value &&
+      this.composer.el.contains(document.activeElement);
+    this.composer.el.remove();
+    this.statusBarEl.remove();
+    const bar = document.createElement("div");
+    bar.className = "pane-finished";
+    this._finishedText = document.createElement("span");
+    this._finishedText.setAttribute("role", "status");
+    this._copyBtn = document.createElement("button");
+    this._copyBtn.type = "button";
+    this._copyBtn.className = "sh-btn";
+    this._copyBtn.textContent = "Go on in a copy";
+    this._copyBtn.hidden = !hasScope("write");
+    this._copyBtn.addEventListener("click", () => this._goOnInCopy());
+    this._draftEl = document.createElement("div");
+    this._draftEl.className = "pane-finished-draft";
+    bar.append(this._finishedText, this._copyBtn, this._draftEl);
+    this.el.appendChild(bar);
+    // Not the button: the next key of somebody who types would press it.
+    if (typing) focusTemporarily(bar);
+    if (deleted) {
+      this._sayDeleted();
+      return;
+    }
+    this._sayFinished();
+    this.loadFinished();
+  }
+
+  // `problem`: why there is no copy.  What was being typed stays there to read,
+  // and to take somewhere else.
+  _sayFinished(problem) {
+    const draft = this.composer.value.trim();
+    let text = problem || "This sub-agent has ended.";
+    if (draft && !problem && !this._copyBtn.hidden) {
+      text += " What you typed goes along into the copy.";
+    }
+    this._finishedText.textContent = text;
+    this._draftEl.textContent = draft;
+    this._draftEl.hidden = !draft;
+  }
+
+  _sayDeleted() {
+    if (document.activeElement === this._copyBtn) {
+      focusTemporarily(this._copyBtn.parentNode);
+    }
+    this._copyBtn.hidden = true;
+    this._sayFinished(AGENT_DELETED_TEXT);
+  }
+
+  // Once; again only after it failed, by the button or a new sign-in.
+  async loadFinished() {
+    if (this._finishedLoad) return;
+    this._finishedLoad = true;
+    if (this._loadNote || !this.messagesEl.firstElementChild) {
+      this._sayOfLoad(_buildAgentNote("Loading its history\u2026"));
+    }
+    const { messages, deleted } = await this._fetchAgentHistory(this.wsId);
+    if (!this.el.isConnected) return; // the tab was closed meanwhile
+    if (!messages && !deleted) {
+      this._finishedLoad = false;
+      this._sayOfLoad(
+        _buildAgentNote("The history couldn't be loaded.", () =>
+          this.loadFinished(),
+        ),
+      );
+      return;
+    }
+    if (this._loadNote) this._loadNote.remove();
+    if (deleted) {
+      this._sayDeleted();
+      return;
+    }
+    this.replayHistory(messages);
+    if (messages.length >= _AGENT_HISTORY_LIMIT) {
+      this.messagesEl.insertBefore(
+        _buildAgentNote("Earlier messages aren't shown."),
+        this.messagesEl.firstElementChild,
+      );
+    }
+    // The keyboard scrolls it from here on, unless somebody was typing.
+    if (
+      this._host.isFocused(this) &&
+      !this._finishedText.parentNode.contains(document.activeElement)
+    ) {
+      focusTemporarily(this.messagesEl);
+    }
+  }
+
+  // One line at the end of the transcript.
+  _sayOfLoad(note) {
+    if (this._loadNote) {
+      // The button goes with its line.
+      if (this._loadNote.contains(document.activeElement)) {
+        focusTemporarily(this.messagesEl);
+      }
+      this._loadNote.remove();
+    }
+    this._loadNote = note;
+    this.messagesEl.appendChild(note);
+    this.scrollToBottom();
+  }
+
+  async _goOnInCopy() {
+    // Not `disabled`, which would take the focus off the button.
+    if (this._copyBtn.getAttribute("aria-disabled")) return;
+    this._copyBtn.setAttribute("aria-disabled", "true");
+    let problem = "The copy couldn't be made. Try again.";
+    try {
+      const response = await authFetch(this._base + "/v1/api/workstreams/new", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resume_ws: this.wsId, resume_ws_exact: true }),
+      });
+      const data = await response.json();
+      if (response.ok && data.ws_id) {
+        problem = "";
+        this._host.onOpenCopy(data.ws_id, data.name, this.composer.value);
+      } else if (isAgentDeleted(response, data)) {
+        this._sayDeleted();
+        return;
+      } else if (response.status === 404) {
+        problem =
+          "The node of this tab isn't there any more. Reload the page, then " +
+          "try again.";
+      } else if (data.code === "require_project") {
+        // The server asks to choose one, which a copy can't.
+        problem =
+          "This deployment requires a project, and the conversation of this " +
+          "sub-agent isn't filed under a project. So it can't be copied.";
+      } else if (typeof data.error === "string" && data.error) {
+        problem = data.error;
+      }
+    } catch (_e) {
+      // The problem as it stands.
+    }
+    this._copyBtn.removeAttribute("aria-disabled");
+    this._sayFinished(problem);
   }
 
   announceToolBlock(items) {
@@ -3067,9 +3198,10 @@ class Pane {
   }
 
   showInlineToolBlock(items, autoApproved, judgePending, cycleId) {
-    // Who held focus before this card empties a shell or disables the
-    // composer: the feedback field below takes focus only if no one did.
+    // Who held focus before this card empties a shell or shuts Send.
     const focusBefore = document.activeElement;
+    // A sub-agent asks at any moment, also just when somebody begins to write.
+    const byAgent = this._isByAgent(items);
     // Reuse the early-paint announce shell if it's for this batch (upgrade in
     // place); else build fresh.
     const announced = this._takeAnnouncedBlock(items);
@@ -3098,64 +3230,23 @@ class Pane {
       ),
     );
 
-    let glowRec = null;
     items.forEach((item, idx) => {
-      block.appendChild(buildToolDiv(item, indexLabel(idx, items.length)));
-      const verdict =
-        item.judge_verdict || item.heuristic_verdict || item.verdict;
+      const row = buildToolDiv(item, indexLabel(idx, items.length));
+      if (byAgent && !autoApproved) _markAsked(row, item);
+      block.appendChild(row);
+      const verdict = _itemVerdict(item);
       if (verdict) {
         block.appendChild(buildConvVerdict(verdict, { judgePending }));
-        const rec = verdict.recommendation || "review";
-        if (
-          !glowRec ||
-          rec === "deny" ||
-          (rec === "review" && glowRec === "approve")
-        ) {
-          glowRec = rec;
-        }
       }
     });
 
     if (autoApproved) {
       block.appendChild(buildConvStatus({ auto: true }));
     } else {
-      const alwaysNames = items
-        .filter((it) => it.needs_approval && it.func_name && !it.error)
-        .map((it) => it.approval_label || it.func_name);
-      block.dataset.alwaysNames = JSON.stringify(alwaysNames);
-      const actions = buildConvActions({
-        kbd: { approve: "y", deny: "n", always: "a" },
-        alwaysLabel: alwaysNames.length
-          ? "Always approve " + alwaysNames.join(", ")
-          : "",
-        glowRec,
-        withFeedback: true,
-        onApprove: () =>
-          this.resolveApproval(
-            true,
-            false,
-            this.getFeedback(block),
-            false,
-            cycleId,
-          ),
-        onDeny: () =>
-          this.resolveApproval(
-            false,
-            false,
-            this.getFeedback(block),
-            false,
-            cycleId,
-          ),
-        onAlways: () =>
-          this.resolveApproval(
-            true,
-            true,
-            this.getFeedback(block),
-            false,
-            cycleId,
-          ),
-      });
-      block.appendChild(actions);
+      let intro = byAgent ? "" : null;
+      // Its card, which names it, isn't on the page.
+      if (items.some((it) => it.parent_call_id)) intro = "A sub-agent asks. ";
+      block.appendChild(this._buildQuestionActions(items, cycleId, intro));
     }
 
     // Append BEFORE registering the approval cycle — the orphan-prune in
@@ -3167,26 +3258,16 @@ class Pane {
     this._indexToolRows(block);
     if (!autoApproved) {
       this._registerApprovalCycle(cycleId, [block], items);
-      const fb = block.querySelector(".conv-feedback");
-      // Focus the feedback field only for the FIRST (oldest) live cycle, in
-      // the pane the user is on, and only from no one.  Focus anyone holds
-      // (another card's feedback field, a "full call" or "show all", the
-      // composer with text in it, a field in another pane) stays put, or
-      // their next keys would land in this card and Enter would approve it.
-      // Where sending a message leaves focus (the empty composer, or the Send
-      // button) is free too: this card is what comes next.  A pane scrolled
-      // back to read is not pulled down to it; the status-bar chip brings it
-      // up.
-      if (this._oldestCycleId() === cycleId) {
-        const free = (el) =>
-          convFocusIsFree(el, this.el, this.messagesEl) ||
-          ((el === this.inputEl || el === this.sendBtn) && !this.inputEl.value);
-        requestAnimationFrame(() => {
-          if (!fb || !this.isNearBottom() || !this._host.isFocused(this))
-            return;
-          if (!free(focusBefore) || !free(document.activeElement)) return;
-          fb.focus();
-        });
+      // A question takes the cursor from nobody, not even from an input line
+      // where nothing is written yet: the next words may be a message, and in
+      // the feedback field Enter would approve with them.  Where nobody has it
+      // (or Send, which has just been shut), the input line gets it, whose
+      // Enter and Escape answer too.  A pane scrolled back to read keeps it.
+      const free =
+        focusBefore === this.sendBtn ||
+        convFocusIsFree(focusBefore, this.el, this.messagesEl);
+      if (free && this.isNearBottom() && this._host.isFocused(this)) {
+        this.inputEl.focus({ preventScroll: true });
       }
     }
     this._relinkAgentCards(items);
@@ -3194,44 +3275,68 @@ class Pane {
     this.scrollToBottom();
   }
 
-  resolveApproval(approved, always, feedback, skipPost, cycleId) {
-    // Resolve exactly ONE cycle — parallel task agents can have several
-    // cards live; a decision must never bleed onto a sibling's.  No
-    // cycleId (legacy caller) → the oldest.
-    const id = cycleId || this._oldestCycleId();
-    if (!id) return;
-    const entry = this.approvalCycles.get(id);
-    if (!entry) return; // already resolved (peer tab / server race) — idempotent
-    this.approvalCycles.delete(id);
-
-    entry.blockEls.forEach((el) => {
-      const actions = el.querySelector(".conv-actions");
-      if (actions) actions.remove();
-    });
-    const statusHost = entry.blockEls[0];
-    if (statusHost) {
-      if (!approved) {
-        this._markAgentStepExceptional(statusHost, {
-          denied: true,
-          effectStatus: "none",
-        });
-      }
-      statusHost.appendChild(
-        buildConvStatus({ approved, always, feedback: feedback || "" }),
-      );
-      statusHost.classList.add(
-        approved ? "conv-batch--approved" : "conv-batch--denied",
-      );
+  // The buttons that answer one question.  It covers all of its calls, so they
+  // are drawn once.  `intro`: null, or for a sub-agent's question the words
+  // before the line that says what each button covers.
+  _buildQuestionActions(items, cycleId, intro) {
+    const asked = items.filter(_isAsked);
+    const tools = Array.from(new Set(asked.map(_plainLabel)));
+    const later = "every later " + tools.join(" and ");
+    const verdicts = items.map(_itemVerdict).filter(Boolean);
+    let note = "";
+    if (intro !== null) {
+      note =
+        intro +
+        "Approve: " +
+        (asked.length > 1 ? "these " + asked.length + " calls" : "this call") +
+        ". Approve all: " +
+        later +
+        " in this " +
+        (this.subAgent ? "tab" : "conversation") +
+        " too.";
     }
+    const answer = (approved, always) => () => {
+      const feedback = this.getFeedback(actions);
+      this.resolveApproval(approved, always, feedback, cycleId);
+    };
+    const actions = buildConvActions({
+      items,
+      kbd: { approve: "y", deny: "n", always: "a" },
+      alwaysLabel: tools.length ? "Approve all: " + later : "",
+      glowRec: verdicts.length
+        ? _strictestVerdict(verdicts.map((v) => v.recommendation || "review"))
+        : null,
+      note,
+      groupLabel: "Approval needed: " + tools.join(", "),
+      withFeedback: true,
+      onApprove: answer(true, false),
+      onDeny: answer(false, false),
+      onAlways: answer(true, true),
+    });
+    return actions;
+  }
 
-    this._syncApprovalState();
-    if (!this.pendingApproval) this.inputEl.focus();
-
-    // POST to server (skip when server already resolved, e.g. timeout).
-    // cycle_id pins the decision to THIS round server-side; call_id
-    // rides along as defense-in-depth (the server 409s a stale pair).
-    if (!skipPost) {
-      authFetch(
+  // Send the answer to exactly ONE cycle — parallel task agents can have
+  // several cards live; a decision must never bleed onto a sibling's.  The
+  // question stays until the node has taken the answer: it can be refused, get
+  // lost, or come too late.
+  async resolveApproval(approved, always, feedback, cycleId) {
+    const entry = this.approvalCycles.get(cycleId);
+    if (!entry || entry.sending) return;
+    entry.sending = true;
+    // Not when it was decided meanwhile: the event about it may be faster.
+    const say = (text) => {
+      if (this.approvalCycles.get(cycleId) === entry) {
+        this._sayOfAnswer(entry, text);
+      }
+    };
+    const waits = [
+      setTimeout(say, 300, "Sending your answer\u2026"),
+      setTimeout(say, 5000, "Still sending: " + _NO_REPLY_TEXT),
+    ];
+    let problem = "";
+    try {
+      const response = await authFetch(
         this._base +
           "/v1/api/workstreams/" +
           encodeURIComponent(this.wsId) +
@@ -3239,19 +3344,126 @@ class Pane {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          // cycle_id pins the decision to THIS round server-side; call_id
+          // rides along as defense-in-depth (the server 409s a stale pair).
           body: JSON.stringify({
             approved: approved,
             feedback: feedback || null,
             always: !!always,
-            cycle_id: id.startsWith("legacy:") ? null : id,
+            cycle_id: cycleId.startsWith("legacy:") ? null : cycleId,
             call_id: entry.callIds[0] || null,
           }),
         },
-      ).catch((err) => {
-        this.addErrorMessage("Connection error: " + err.message);
+      );
+      const data = await response.json().catch(() => ({}));
+      if (data.cycle_id === null || "current_cycle_id" in data) {
+        problem = "This question is closed already.";
+        if (this.approvalCycles.get(cycleId) !== entry) {
+          // Its buttons are gone, and with them the place for `say`.
+          this.addInfoMessage(
+            "Your answer came too late: the question was closed already.",
+          );
+        }
+      } else if (!response.ok) {
+        problem =
+          "Your answer wasn't taken: " +
+          (data.error || "HTTP " + response.status);
+      }
+    } catch (err) {
+      problem =
+        "Your answer may not have arrived. Connection error: " + err.message;
+    }
+    waits.forEach((wait) => clearTimeout(wait));
+    entry.sending = false;
+    if (problem) say(problem);
+    else this._paintAnswer(approved, always, feedback, cycleId);
+  }
+
+  // How the answer to an open question fares, below its buttons.
+  _sayOfAnswer(entry, text) {
+    const actions = _questionActions(entry.blockEls[0]);
+    let line = actions.querySelector(".conv-actions-answer");
+    if (!line) {
+      line = document.createElement("div");
+      line.className = "conv-actions-answer";
+      actions.appendChild(line);
+    }
+    line.textContent = stripAnsi(text);
+    toolAnnounce(line.textContent);
+  }
+
+  // A question was decided, here or somewhere else: say so in its place.
+  _paintAnswer(approved, always, feedback, id) {
+    const entry = this.approvalCycles.get(id);
+    if (!entry) return; // already painted — idempotent
+    this.approvalCycles.delete(id);
+    convQuestionsMoved();
+
+    for (const callId of entry.callIds) {
+      const row = this._toolRow(callId);
+      const asks = row && row.querySelector(".conv-row-asks");
+      if (asks) asks.remove();
+    }
+    const host = entry.blockEls[0];
+    // Words that didn't go along with an answer: somebody else was faster, or
+    // the time was up.  They go to the end of the input line, where one types
+    // on.
+    const field = host && host.querySelector(".conv-feedback");
+    const words = field ? field.value : "";
+    const left = !!words.trim() && words.trim() !== (feedback || "").trim();
+    const typing = left && field === document.activeElement;
+    if (left) {
+      this.composer.value = mergeRejectedComposerText(
+        this.composer.value,
+        words,
+      );
+    }
+    if (host) {
+      const below = host.classList.contains("conv-agent-below");
+      if (below) {
+        // Its calls are steps of a card further down.  No result comes here
+        // that would end what the judge was still about to say.
+        host.querySelectorAll(".conv-row").forEach(clearConvVerdictPending);
+      } else if (!approved) {
+        this._markAgentStepExceptional(host, {
+          denied: true,
+          effectStatus: "none",
+        });
+      }
+      const actions = _questionActions(host);
+      const status = buildConvStatus({
+        approved,
+        always,
+        feedback: feedback || "",
       });
+      if (actions === host) {
+        // In a sub-agent's card the answer takes the buttons' place.
+        host.after(status);
+      } else {
+        host.appendChild(status);
+        if (!below) {
+          host.classList.add(
+            approved ? "conv-batch--approved" : "conv-batch--denied",
+          );
+        }
+      }
+      if (actions) actions.remove();
     }
 
+    this._syncApprovalState();
+    // Not from the pane beside it, which may show the same question, nor from
+    // anything else that has the cursor.
+    const free = convFocusIsFree(
+      document.activeElement,
+      this.el,
+      this.messagesEl,
+    );
+    if (
+      this._host.isFocused(this) &&
+      (typing || (!this.pendingApproval && free))
+    ) {
+      this.inputEl.focus();
+    }
     this.scrollToBottom();
   }
 
@@ -3375,7 +3587,16 @@ class Pane {
     if (!items || !items.length) return false;
     const parentId = items[0] && items[0].parent_call_id;
     if (!parentId) return false;
-    const card = this._ensureAgentCard(parentId);
+    let card = this._ensureAgentCard(parentId);
+    if (
+      card &&
+      card.wrap.dataset.agentWsId &&
+      card.wrap.dataset.agentWsId !== this._agentIds.get(parentId)
+    ) {
+      // An earlier call had this id: the row of the one that these are about
+      // isn't here.
+      card = null;
+    }
     if (!card) {
       // Parent task_agent row isn't painted yet: under the 4-wide tool pool a
       // sub-tool's SSE event can be handled before its task_agent row commits.
@@ -3401,8 +3622,23 @@ class Pane {
       card.wrap.dataset.collapsed = "false";
       const toggle = card.wrap.querySelector(".conv-agent-toggle");
       if (toggle) toggle.setAttribute("aria-expanded", "true");
+      card.body.querySelectorAll(".conv-agent-below").forEach((below) => {
+        if (!_questionActions(below)) below.remove();
+      });
     }
-    const approveRows = [];
+    const stepId = items[0].step_call_id;
+    const step = stepId ? this._toolRow(stepId) : null;
+    let into = card.body;
+    if (stepId) {
+      // A sub-agent of this one asks: below the call that runs it, and only
+      // until the next question.  What it does are no steps of this card.
+      into = document.createElement("div");
+      into.className = "conv-agent-below";
+      if (step) step.after(into);
+      else card.body.appendChild(into);
+      items = items.filter(_isAsked);
+    }
+    let lastRow = null;
     items.forEach((item) => {
       if (!item || !item.parent_call_id) return;
       const escId = item.call_id ? CSS.escape(item.call_id) : "";
@@ -3411,43 +3647,19 @@ class Pane {
         : null;
       if (!row) {
         row = buildToolDiv(item, "");
-        card.body.appendChild(row);
+        into.appendChild(row);
       }
       this._markAgentStepExceptional(row, {
         isError: !!(item.is_error || item.error),
         denied: !!item.denied,
         effectStatus: item.effect_status,
       });
-      if (mode === "approve") {
-        const verdict =
-          item.judge_verdict || item.heuristic_verdict || item.verdict;
-        if (verdict) {
-          row.appendChild(buildConvVerdict(verdict, { judgePending }));
-        }
-        const actions = buildConvActions({
-          kbd: { approve: "y", deny: "n" },
-          glowRec: verdict && verdict.recommendation,
-          withFeedback: true,
-          onApprove: () =>
-            this.resolveApproval(
-              true,
-              false,
-              this.getFeedback(row),
-              false,
-              cycleId,
-            ),
-          onDeny: () =>
-            this.resolveApproval(
-              false,
-              false,
-              this.getFeedback(row),
-              false,
-              cycleId,
-            ),
-        });
-        row.appendChild(actions);
-        approveRows.push(row);
+      if (mode === "approve") _markAsked(row, item);
+      const verdict = mode === "approve" ? _itemVerdict(item) : null;
+      if (verdict) {
+        row.appendChild(buildConvVerdict(verdict, { judgePending }));
       }
+      lastRow = row;
     });
     if (card.body.querySelector(".conv-row")) {
       // A context event can create the card before the agent emits its first
@@ -3457,12 +3669,20 @@ class Pane {
       delete card.wrap.dataset.contextOnly;
       card.wrap.hidden = false;
     }
-    if (mode === "approve" && approveRows.length) {
+    if (mode === "approve" && lastRow) {
       // Register this nested batch as its own approval cycle — the
       // backend gates each sub-agent batch independently, so buttons
       // must resolve THIS cycle, not "the" pending one (parallel task
-      // agents can have several nested prompts live at once).
-      this._registerApprovalCycle(cycleId, approveRows, items);
+      // agents can have several nested prompts live at once).  The buttons
+      // follow the batch's last call and answer for all of them.  They don't
+      // take the focus: somebody may just begin to write a message.
+      const actions = this._buildQuestionActions(
+        items,
+        cycleId,
+        stepId ? "A sub-agent of this one asks. " : "",
+      );
+      lastRow.after(actions);
+      this._registerApprovalCycle(cycleId, [stepId ? into : actions], items);
     }
     this._updateAgentLabel(card);
     this.scrollToBottom();
@@ -3512,10 +3732,218 @@ class Pane {
     }
     parentRow.appendChild(card.wrap);
     this._agentCards.set(parentCallId, card);
-    this._syncAgentToggleLabel(card);
+    this._linkAgentCard(card, this._agentIds.get(parentCallId));
+    if (parentRow._missedSteps && card.wrap.dataset.agentWsId) {
+      card.countUnknown = true;
+      card.body.appendChild(_buildAgentNote(_EARLIER_STEPS_TEXT));
+    }
+    this._updateAgentLabel(card);
     this._syncAgentContext(parentCallId, card);
     this._syncAgentCompaction(parentCallId, card);
     return card;
+  }
+
+  // An event of a sub-agent, and the settled result of the call that ran it,
+  // carry its id.  The card gets the way to its tab, and loads by that id.
+  _noteAgent(evt) {
+    const first = (evt.items || [])[0] || {};
+    const parentId = evt.parent_call_id || first.parent_call_id || evt.call_id;
+    if (!parentId) return;
+    this._agentIds.set(parentId, evt.agent_ws_id);
+    const card = this._agentCards && this._agentCards.get(parentId);
+    if (card) this._linkAgentCard(card, evt.agent_ws_id);
+  }
+
+  // Once, for good: an id that comes later belongs to the next call with the
+  // same call id.
+  _linkAgentCard(card, wsId) {
+    if (!wsId || card.wrap.dataset.agentWsId) return;
+    card.wrap.dataset.agentWsId = wsId;
+    const name = _agentName(card.wrap.closest(".conv-row"));
+    const what = "Open the tab of this sub-agent: " + name;
+    card.open.setAttribute("aria-label", what);
+    card.open.title = what;
+    card.open.hidden = false;
+    card.open.addEventListener("click", () =>
+      this._host.onOpenAgent(wsId, name),
+    );
+    card.toggle.addEventListener("click", () => {
+      if (card.loadState !== "due" || card.wrap.dataset.collapsed === "true") {
+        return;
+      }
+      // They come after the click: following new output would scroll them away.
+      noteConvDetailOpened(card.toggle);
+      this._loadAgentSteps(card);
+    });
+  }
+
+  // The card of a sub-agent that was over before this page saw any of it.
+  _addFinishedAgentCard(row, wsId, isError) {
+    const card = buildAgentCardBody();
+    card.wrap.dataset.state = isError ? "error" : "done";
+    row.appendChild(card.wrap);
+    this._linkAgentCard(card, wsId);
+    this._expectStoredSteps(card);
+    if (row.dataset.callId) {
+      if (!this._agentCards) this._agentCards = new Map();
+      this._agentCards.set(row.dataset.callId, card);
+    }
+  }
+
+  // The call's own result is here: the card is done, and keeps the steps that
+  // this page saw.
+  _settleAgentCard(card, callId, isError) {
+    // An earlier call with the same id keeps its card as it is.
+    const row = this._toolRow(callId);
+    if (row && !row.contains(card.wrap)) return;
+    card.wrap.dataset.state = isError ? "error" : "done";
+    // Nobody waits in there any more.  A Stop may have cut the way up before
+    // the event that says so.
+    for (const [id, { blockEls }] of this.approvalCycles) {
+      if (card.wrap.contains(blockEls[0])) {
+        this._paintAnswer(false, false, "", id);
+      }
+    }
+    this._resetAgentContextBadge(card);
+    // The judge doesn't read on for a call that has no result.
+    const rows = card.body.querySelectorAll(".conv-row");
+    rows.forEach(clearConvVerdictPending);
+    const empty = !rows.length;
+    if (card.wrap.dataset.agentWsId) {
+      if (empty || card.countUnknown) this._expectStoredSteps(card);
+    } else if (empty && card.wrap.dataset.contextOnly === "true") {
+      // A one-turn agent can report usage without ever invoking a sub-tool.
+      // Retain the hidden card in the id-ownership map so a late child event
+      // reuses it, but do not leave an empty "0 steps · done" card visible.
+      card.wrap.hidden = true;
+    }
+  }
+
+  // The steps of this card are in the sub-agent's own history, and stay there
+  // until somebody opens the card.  `card.loadState` says how far that is:
+  // "due", "loading", "loaded" or "deleted"; a card that saw its steps live has
+  // none.
+  _expectStoredSteps(card) {
+    if (card.loadState) return;
+    card.loadState = "due";
+    // They come all at once: a screen reader shouldn't read them out.
+    card.body.setAttribute("aria-live", "off");
+    card.body.replaceChildren();
+    card.countUnknown = true;
+    this._updateAgentLabel(card);
+    this._loadAgentSteps(card);
+  }
+
+  async _loadAgentSteps(card) {
+    if (card.loadState !== "due" || card.wrap.dataset.collapsed === "true") {
+      return;
+    }
+    card.loadState = "loading";
+    card.body.replaceChildren(_buildAgentNote("Loading its steps…"));
+    const { messages, deleted } = await this._fetchAgentHistory(
+      card.wrap.dataset.agentWsId,
+    );
+    if (!card.wrap.isConnected) return; // the transcript was rebuilt meanwhile
+    card.body.replaceChildren();
+    if (messages) {
+      card.loadState = "loaded";
+      this._paintAgentSteps(card, messages);
+      toolAnnounce(card.label.textContent);
+      return;
+    }
+    if (deleted) {
+      card.loadState = "deleted";
+      card.open.hidden = true;
+      card.body.appendChild(_buildAgentNote(AGENT_DELETED_TEXT));
+      toolAnnounce(AGENT_DELETED_TEXT);
+      return;
+    }
+    card.loadState = "due";
+    const failed = "The steps couldn't be loaded.";
+    card.body.appendChild(
+      _buildAgentNote(failed, () => {
+        // The button goes with the note.
+        card.toggle.focus();
+        this._loadAgentSteps(card);
+      }),
+    );
+    toolAnnounce(failed);
+  }
+
+  // The history of a sub-agent that is over: {messages}, {deleted: true}, or {}
+  // when nobody could say.
+  async _fetchAgentHistory(wsId) {
+    try {
+      const response = await authFetch(
+        this._base +
+          "/v1/api/workstreams/" +
+          encodeURIComponent(wsId) +
+          "/history?limit=" +
+          _AGENT_HISTORY_LIMIT,
+      );
+      const data = await response.json();
+      if (response.ok && Array.isArray(data.messages)) {
+        return { messages: data.messages };
+      }
+      return isAgentDeleted(response, data) ? { deleted: true } : {};
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  // The calls in a sub-agent's history as steps, each with its result.  What it
+  // wrote stays in its own tab.
+  _paintAgentSteps(card, messages) {
+    card.countUnknown = messages.length >= _AGENT_HISTORY_LIMIT;
+    if (card.countUnknown) {
+      card.body.appendChild(_buildAgentNote(_EARLIER_STEPS_TEXT));
+    }
+    let waiting = new Map();
+    for (const msg of messages) {
+      const calls = msg.tool_calls || [];
+      // Ids repeat, so a result belongs to the batch before it.
+      if (calls.length) waiting = new Map();
+      for (const tc of calls) {
+        // Without its id, or an event of the conversation could find it.
+        const item = { ...synthToolItem(tc), call_id: "" };
+        const row = buildToolDiv(item, "");
+        if (tc.verdict) {
+          row.appendChild(
+            buildConvVerdict(tc.verdict, { judgePending: false }),
+          );
+        }
+        card.body.appendChild(row);
+        enqueueToolOccurrence(waiting, tc.id, {
+          row,
+          warning: tc.output_assessment,
+        });
+      }
+      if (msg.role !== "tool") continue;
+      const step = shiftToolOccurrence(waiting, msg.tool_call_id);
+      if (!step) continue;
+      const denied = _isDeniedResult(msg);
+      const nodes = denied
+        ? [renderCollapsibleOutput(stripAnsi(msg.content || "").trim(), false)]
+        : this._replayedResult(msg, step.row, card.wrap.dataset.agentWsId);
+      const risk = step.warning && step.warning.risk_level;
+      if (!denied && risk && risk !== "none") {
+        nodes.push(_buildOutputWarningEl(step.warning));
+      }
+      let last = step.row;
+      for (const node of nodes) {
+        last.after(node);
+        last = node;
+      }
+      this._markAgentStepExceptional(step.row, {
+        isError: !!msg.is_error,
+        denied,
+        effectStatus: msg.effect_status,
+      });
+    }
+    if (!card.body.firstElementChild) {
+      card.body.appendChild(_buildAgentNote("It didn't use any tools."));
+    }
+    this._updateAgentLabel(card);
   }
 
   _markAgentStepExceptional(row, details) {
@@ -3525,7 +3953,6 @@ class Pane {
     if (
       !details.isError &&
       !details.denied &&
-      !details.exceptional &&
       (!effectStatus || effectStatus === "committed")
     ) {
       return false;
@@ -3718,8 +4145,11 @@ class Pane {
       if (compaction && compaction.blockedByTerminalRow) {
         delete compaction.blockedByTerminalRow;
       }
+      // A card that is still on the page belongs to an earlier call with this
+      // id.
+      const card = this._agentCards && this._agentCards.get(it.call_id);
       if (
-        (this._agentCards && this._agentCards.has(it.call_id)) ||
+        (card && !card.wrap.isConnected) ||
         this._agentContexts.has(it.call_id) ||
         this._agentCompactions.has(it.call_id)
       ) {
@@ -3733,49 +4163,82 @@ class Pane {
     if (paintedIds.length) this._flushAgentOrphans(paintedIds);
   }
 
+  // `card.countUnknown`: there may be earlier steps, and nobody counted them.
   _updateAgentLabel(card) {
-    const n = card.body.querySelectorAll(".conv-row").length;
-    card.label.textContent = n === 1 ? "1 step" : n + " steps";
+    const n = Array.from(card.body.children).filter((el) =>
+      el.classList.contains("conv-row"),
+    ).length;
+    let label = n + (n === 1 ? " step" : " steps");
+    if (card.countUnknown) label = n ? "last " + label : "steps";
+    card.label.textContent = label;
     this._syncAgentToggleLabel(card);
   }
 
-  _replayAgentCard(row, steps) {
-    // Rebuild a finished task agent's card from its recalled step items
-    // (/history `agent_steps`), mirroring the live _routeAgentItems nesting so a
-    // reload looks identical: a collapsed body of step rows, each with its
-    // result.  Recall is terminal — no live approval affordances.  Card state
-    // defaults to "done"; the caller flips it to "error" from the task's OWN
-    // result (the role==="tool" branch), matching the live path — sub-step
-    // errors don't decide it (an agent can recover and synthesize fine).
-    const card = buildAgentCardBody();
-    steps.forEach((step) => {
-      const stepRow = buildToolDiv(synthToolItem(step), "");
-      card.body.appendChild(stepRow);
-      this._markAgentStepExceptional(stepRow, {
-        isError: !!step.is_error,
-        denied: !!step.denied,
-        exceptional: !!step.contains_exceptional,
-        effectStatus: step.effect_status,
-      });
-      const out = stripAnsi(String(step.output || "")).trim();
-      if (out) {
-        card.body.appendChild(renderCollapsibleOutput(out, !!step.is_error));
-        const denied = step.denied || /^(Denied by user|Blocked)/.test(out);
-        const fileChip = this._fileResultChip(
-          stepRow, step.is_error, denied, step.effect_status,
-        );
-        if (fileChip) card.body.appendChild(fileChip);
-      }
+  // Whether any call of the stored batch at `index` ran, so that it had been
+  // approved.  One that was stopped at its question, or whose node went down
+  // meanwhile, never was.  A call without a result may still run, unless this
+  // is a page to read.
+  _batchRan(messages, index) {
+    let open = messages[index].tool_calls.length;
+    for (let i = index + 1; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg.role === "assistant" || msg.role === "user") break;
+      if (msg.role !== "tool") continue;
+      if (msg.effect_status !== "none" || msg.agent_ws_id) return true;
+      open -= 1;
+    }
+    return open > 0 && !this.readOnly;
+  }
+
+  // Whether a result is the conversation's own.  What comes of a sub-agent's,
+  // in its card or its tab, loads and opens nothing by itself.
+  _isOwnResult(ownerId) {
+    return !this.subAgent && ownerId === this.wsId;
+  }
+
+  // What shows below a stored call that wasn't denied: its result, in the order
+  // of the live one, with pictures and preview fetched from their owner.
+  _replayedResult(msg, row, ownerId) {
+    const nodes = [];
+    const isError = !!msg.is_error;
+    const text = stripAnsi(msg.content || "").trim();
+    if (text) {
+      const own = !isError && this._isOwnResult(ownerId);
+      const media = own ? tryParseMedia(text) : null;
+      nodes.push(
+        media
+          ? buildMediaEmbed(media, text)
+          : renderCollapsibleOutput(text, isError),
+      );
+    }
+    const images = buildToolImages(msg.attachments, {
+      wsId: ownerId,
+      base: this._base,
     });
-    card.wrap.dataset.state = "done";
-    this._updateAgentLabel(card);
-    row.appendChild(card.wrap);
-    return card.wrap;
+    if (images) nodes.push(images);
+    // Replayed preview descriptor: chip only — a reload must never
+    // auto-open panes for every historical preview (the live path's
+    // focused auto-open already happened when it was current).  Error
+    // turns keep their chip: a cancelled BATCH synthesizes an error
+    // result for an open_preview whose content committed fine.
+    if (msg.preview) {
+      nodes.push(
+        buildPreviewChip(msg.preview, (d) => this._host.onPreview(d, ownerId)),
+      );
+    }
+    const fileChip = this._fileResultChip(
+      row,
+      isError,
+      false,
+      msg.effect_status,
+    );
+    if (fileChip) nodes.push(fileChip);
+    return nodes;
   }
 
   _fileResultChip(row, isError, denied, effectStatus) {
     if (
-      !row || !row._filePath || isError || denied ||
+      !row || !row._filePath || isError || denied || this.readOnly ||
       (effectStatus && effectStatus !== "committed")
     ) {
       return null;
@@ -3798,18 +4261,7 @@ class Pane {
     // attached DOM (not a leak); the detached-retention hazard is rebuilds,
     // which _clearAgentTracking covers in replayHistory.
     if (this._agentCards && this._agentCards.has(callId)) {
-      const agentCard = this._agentCards.get(callId);
-      agentCard.wrap.dataset.state = isError ? "error" : "done";
-      this._resetAgentContextBadge(agentCard);
-      if (
-        agentCard.wrap.dataset.contextOnly === "true" &&
-        !agentCard.body.querySelector(".conv-row")
-      ) {
-        // A one-turn agent can report usage without ever invoking a sub-tool.
-        // Retain the hidden card in the id-ownership map so a late child event
-        // reuses it, but do not leave an empty "0 steps · done" card visible.
-        agentCard.wrap.hidden = true;
-      }
+      this._settleAgentCard(this._agentCards.get(callId), callId, isError);
     }
     this._agentContexts.delete(callId);
     if (this._agentCompactions && this._agentCompactions.has(callId)) {
@@ -3818,7 +4270,7 @@ class Pane {
     }
     let target = this._toolRow(callId);
     if (!target) {
-      // A minted sub-agent child id ("<parent>::r{run}s{step}::<id>") whose row hasn't
+      // A sub-agent's call ("<its ws_id, cut>:{step}::<id>") whose row hasn't
       // nested yet must NOT graft its output onto the last top-level batch row
       // — that mislabels a sub-tool's result as a main-harness tool's.  Its row
       // arrives via the orphan flush; skip until then.
@@ -3909,6 +4361,11 @@ class Pane {
     // safe because no tool_result event was ever emitted for denied
     // items, but we now emit one so _tool_error_flags gets set).
     const resultNodes = [];
+    // A step's pictures and preview are the sub-agent's own.  The event says
+    // whose step it is: its row stands in no card where the call that runs the
+    // sub-agent isn't on the page.
+    const ownerId = opts.stepOf || this.wsId;
+    const own = this._isOwnResult(ownerId);
     let insertCursor = target;
     const insertResult = (node) => {
       insertCursor.after(node);
@@ -3919,7 +4376,7 @@ class Pane {
     if (!isDenied && stripped) {
       let resultNode = null;
       // Detect structured media output and render interactive embed.
-      if (!isError) {
+      if (own && !isError) {
         const media = tryParseMedia(stripped);
         if (media) resultNode = buildMediaEmbed(media, stripped);
       }
@@ -3943,7 +4400,7 @@ class Pane {
 
     if (!isDenied) {
       const images = buildToolImages(opts.attachments, {
-        wsId: this.wsId,
+        wsId: ownerId,
         base: this._base,
       });
       if (images) insertResult(images);
@@ -3966,10 +4423,12 @@ class Pane {
     // a cancelled/error result, but accepted publication never auto-opens a
     // pane. The provisional receipt remains the sole focused auto-open edge.
     if (preview && !isDenied && (!isError || accepted)) {
-      const chip = buildPreviewChip(preview, (d) => this._host.onPreview(d));
+      const chip = buildPreviewChip(preview, (d) =>
+        this._host.onPreview(d, ownerId),
+      );
       insertResult(chip);
-      if (!accepted && !isError && this._host.isFocused(this)) {
-        this._host.onPreview(preview);
+      if (own && !accepted && !isError && this._host.isFocused(this)) {
+        this._host.onPreview(preview, ownerId);
       }
     }
     const fileChip =
@@ -4178,6 +4637,21 @@ class Pane {
       sendInit,
     );
     if (sendTimer) sendReq = sendReq.finally(() => clearTimeout(sendTimer));
+    const putBack = () => {
+      this.composer.value = mergeRejectedComposerText(
+        text,
+        this.composer.value,
+      );
+    };
+    sendReq = sendReq.then((response) => {
+      // Nobody read it: the workstream isn't there any more, as when a
+      // sub-agent ended this moment.  A copy can still take the text.
+      if (response.status === 404) {
+        putBack();
+        if (this.readOnly) this._sayFinished();
+      }
+      return response;
+    });
     // Response normalization, the full status dispatch (queued/retro-convert,
     // busy, queue_full, attachments_busy, cross_user, unknown-ok) and the
     // accepted-guarded transport catch all live in the shared helper — ONE
@@ -4192,12 +4666,7 @@ class Pane {
       setBusy: (b) => this.setBusy(b),
       busyIsOptimistic: () => this.busy && this.busySource === "optimistic",
       paneIsBusy: () => this.busy,
-      restoreInput: () => {
-        this.composer.value = mergeRejectedComposerText(
-          text,
-          this.composer.value,
-        );
-      },
+      restoreInput: putBack,
       renderError: (msg) => this.addErrorMessage(msg),
       consumeAttachments: (attached, droppedIds) =>
         this.attachments.consume(attached, droppedIds),
@@ -4208,6 +4677,13 @@ class Pane {
     if (!this.busy || !this.wsId || this.stopBtn.disabled) return;
     const isForce = this.stopBtn.dataset.forceCancel === "true";
     this.stopBtn.disabled = true;
+    let note = null;
+    const wait = setTimeout(() => {
+      if (!this.busy) return;
+      note = this.addErrorMessage(
+        "Stop may not have arrived: " + _NO_REPLY_TEXT,
+      );
+    }, 3000);
     authFetch(
       this._base +
         "/v1/api/workstreams/" +
@@ -4219,6 +4695,10 @@ class Pane {
         body: JSON.stringify({ force: isForce }),
       },
     )
+      .finally(() => {
+        clearTimeout(wait);
+        if (note) note.remove();
+      })
       .then(() => {
         if (isForce) {
           // Force cancel abandons the worker — transition immediately.
@@ -4636,22 +5116,22 @@ function buildToolDiv(item, indexLabel) {
   return row;
 }
 
-// Synthesize the live `item` shape ({func_name, call_id, header, arguments})
-// from a stored tool_call ({name, id, arguments}) so /history replay AND
-// task-agent card recall render the SAME .conv-row as the live path.  Header
-// derivation mirrors the live serialize: bash shows the command; other tools
-// show `key: value` lines, values clipped at 80 chars; unparseable args fall
-// back to a raw clip.  The whole text rides along as `arguments` for the
-// row's "full call".
+// Synthesize the live `item` shape ({func_name, call_id, arguments}, and `line`
+// for the server's header) from a stored tool_call ({name, id, arguments}) so
+// /history replay AND a sub-agent's stored steps render the SAME .conv-row as the
+// live path.  The line mirrors the live serialize: bash shows the command;
+// other tools show `key: value` lines, values clipped at 80 chars; unparseable
+// args fall back to a raw clip.  The whole text rides along as `arguments` for
+// the row's "full call".
 function synthToolItem(tc) {
   tc = tc || {};
-  let header = "";
+  let line = "";
   let filePath = tc.file_path;
   try {
     const args = JSON.parse(tc.arguments);
     if (!filePath && args) filePath = args.path;
     if (tc.name === "bash") {
-      header = String(Object.values(args)[0] || "");
+      line = String(args.command || Object.values(args)[0] || "");
     } else {
       const parts = [];
       const keys = Object.keys(args);
@@ -4661,18 +5141,120 @@ function synthToolItem(tc) {
         if (valStr.length > 80) valStr = valStr.substring(0, 77) + "...";
         parts.push(keys[k] + ": " + valStr);
       }
-      header = parts.join("\n");
+      line = parts.join("\n");
     }
   } catch (e) {
-    header = String(tc.arguments || "").substring(0, 100);
+    line = String(tc.arguments || "").substring(0, 100);
   }
   return {
     func_name: tc.name,
     call_id: tc.id || "",
-    header,
+    line,
     file_path: filePath,
     arguments: typeof tc.arguments === "string" ? tc.arguments : undefined,
   };
+}
+
+// Whether a pending call of a batch is one that somebody has to approve.
+function _isAsked(item) {
+  return !!item && !!item.needs_approval && !item.error;
+}
+
+// What "Approve all" covers, for a sentence of the page.  A label can end in
+// text that a model chose, such as the address of a resource, and an MCP server
+// chooses the names of its tools: only a plain word is taken over.
+function _plainLabel(item) {
+  const plain = (name) => /^[\p{L}\p{N}_.:/@%+~*-]{1,128}$/u.test(name || "");
+  const tool = item.func_name;
+  const label = item.approval_label || tool;
+  if (plain(label)) return label;
+  return (plain(tool) ? tool : "tool") + " call like this one";
+}
+
+// Said on each call that a question covers: its buttons stand below them all.
+function _markAsked(row, item) {
+  if (!_isAsked(item) || row.querySelector(".conv-row-asks")) return;
+  const asks = document.createElement("span");
+  asks.className = "conv-row-asks";
+  asks.textContent = " needs approval";
+  row.querySelector(".conv-row-name").appendChild(asks);
+}
+
+// The verdict that a pending call came with: the judge's, else the rules'.
+function _itemVerdict(item) {
+  return item.judge_verdict || item.heuristic_verdict || item.verdict;
+}
+
+// Of the recommendations for calls that are answered together, the one that
+// counts: anything but approval for all of them asks for a look.
+function _strictestVerdict(recommendations) {
+  if (recommendations.includes("deny")) return "deny";
+  return recommendations.every((rec) => rec === "approve")
+    ? "approve"
+    : "review";
+}
+
+// The buttons of a registered question: in the batch that asks, or, in a
+// sub-agent's card, the registered element itself.
+function _questionActions(host) {
+  return host.classList.contains("conv-actions")
+    ? host
+    : host.querySelector(".conv-actions");
+}
+
+function _isDeniedResult(msg) {
+  const text = stripAnsi(msg.content || "").trim();
+  return msg.denied || /^(Denied by user|Blocked)/.test(text);
+}
+
+const _TO_SUB_AGENT_TEXT = "Write to this sub-agent\u2026";
+const _ONLY_TEXT_TEXT =
+  "A running sub-agent takes only text, up to 2,000 characters.";
+const _EARLIER_STEPS_TEXT = "Earlier steps aren't shown.";
+// The page can't tell a slow node from a request that never left the browser.
+const _NO_REPLY_TEXT =
+  "the node hasn't answered yet. If many tabs are open, close one: a browser " +
+  "keeps only six connections to a server.";
+// By itself, or with its conversation, a rewound call or a fork's original.
+export const AGENT_DELETED_TEXT = "This sub-agent was deleted.";
+
+// What a sub-agent is called, by the row of its call: the start of what it was
+// asked to do, as the server names its workstream.
+function _agentName(row) {
+  let prompt = "";
+  try {
+    prompt = JSON.parse(convRowArguments(row)).prompt;
+  } catch (_e) {
+    // No arguments, or none that parse.
+  }
+  if (typeof prompt !== "string") prompt = "";
+  const words = redactCredentials(prompt).split(/\s+/).filter(Boolean);
+  const start = Array.from(words.join(" ")).slice(0, 60).join("").trim();
+  // "2/3" in a batch: what they were asked to do may well start alike.
+  const place = row.querySelector(".conv-row-idx");
+  return (place ? place.textContent + " " : "") + (start || "Sub-agent");
+}
+
+// Whether a node says that a sub-agent was deleted.  The console answers 404 as
+// well for a node that it doesn't know, which says nothing about the sub-agent.
+export function isAgentDeleted(response, data) {
+  return response.status === 404 && data.code !== "node_not_found";
+}
+
+// A line about a sub-agent's history, in its card or its tab.
+function _buildAgentNote(text, onRetry) {
+  const note = document.createElement("div");
+  note.className = "conv-agent-note";
+  note.appendChild(document.createTextNode(text));
+  if (onRetry) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "conv-agent-retry";
+    retry.textContent = "Try again";
+    retry.addEventListener("click", onRetry);
+    note.appendChild(retry);
+  }
+  return note;
 }
 
 // Append an "✗ error" pill to an approval block as a sibling of the
@@ -4738,7 +5320,7 @@ function renderToolOutput(stripped, isError) {
 // Shared recipe: render tool output and fold it past 10 lines (a long line
 // counting as several) behind "show all".  The one source for the live
 // appendToolOutput's plain-output path, the /history tool-result replay, and
-// the task-agent card recall — so the threshold can't drift between them.
+// a sub-agent's stored steps — so the threshold can't drift between them.
 function renderCollapsibleOutput(stripped, isError) {
   return withResultExpand(renderToolOutput(stripped, isError), 10);
 }
@@ -4781,8 +5363,8 @@ function buildMediaEmbed(media, rawJson) {
 // pane-host root and returns the lifecycle controller the shell drives
 // (connect / deactivate / destroy / onLogin).  Transport is node-proxied — an
 // interactive session lives on a cluster node, so every request is prefixed
-// with /node/{nodeId} (the LOCALITY invariant).  No children/tasks affordance:
-// an interactive persona has no spawn tools (that sidebar is the coordinator's).
+// with /node/{nodeId} (the LOCALITY invariant).  No children/tasks sidebar, as
+// the coordinator has: each of its sub-agents has a card, and a pane like this.
 // ---------------------------------------------------------------------------
 function createInteractivePane(root, wsId, opts) {
   opts = opts || {};
@@ -4829,13 +5411,16 @@ function createInteractivePane(root, wsId, opts) {
     // Bridged through the TS_SHELL seam (mountShell defines it) with THIS
     // pane's transport context attached, so the preview pane fetches blob
     // content from the same workstream through the same node proxy the
-    // session streams from.
-    onPreview(descriptor) {
+    // session streams from.  A step in a sub-agent's card has the sub-agent's.
+    onPreview(descriptor, ownerId) {
       if (
         window.TS_SHELL &&
         typeof window.TS_SHELL.openPreview === "function"
       ) {
-        window.TS_SHELL.openPreview(descriptor, { base: base, wsId: wsId });
+        window.TS_SHELL.openPreview(descriptor, {
+          base: base,
+          wsId: ownerId || wsId,
+        });
       }
     },
     onFiles(path = null) {
@@ -4843,14 +5428,43 @@ function createInteractivePane(root, wsId, opts) {
         window.TS_SHELL.openFiles({ base: base, wsId: wsId }, path);
       }
     },
+    // Beside this conversation, as a coordinator opens its children.  A
+    // sub-agent is in no list, so its tab takes its name and node from here.
+    onOpenAgent(agentWsId, name) {
+      const panes = window.TS_SHELL && window.TS_SHELL.panes;
+      if (!panes) return;
+      panes.openPaneBeside("interactive", agentWsId, {
+        nodeId: opts.nodeId || null,
+        name,
+        subAgent: true,
+        conversationId: opts.conversationId || wsId,
+      });
+    },
+    onOpenCopy(copyWsId, name, draft) {
+      const panes = window.TS_SHELL && window.TS_SHELL.panes;
+      if (!panes) return;
+      panes.openPane("interactive", copyWsId, {
+        nodeId: opts.nodeId || null,
+        name,
+        draft,
+      });
+      // The console hears of it; a node's own page has to ask.
+      const app = window.TS_APP;
+      if (app && app.resyncRoster) app.resyncRoster();
+    },
+    onState(state) {
+      if (typeof opts.onState === "function") opts.onState(state);
+    },
   };
 
   const pane = new Pane(wsId, {
     base,
     host,
+    subAgent: opts.subAgent,
     onClose: opts.onClose,
   });
   root.appendChild(pane.el);
+  if (opts.draft) pane.composer.value = opts.draft;
   // The stream gave up for good (dead is terminal and announced once): the
   // shell paints its reconnect affordance.  Recovery is the shell's revive
   // (re-resolve the node, reopen, rebuild the pane), never automatic, so a
@@ -4879,6 +5493,10 @@ function createInteractivePane(root, wsId, opts) {
       active = true;
       if (!connected) {
         connected = true;
+        if (opts.finished) {
+          pane.showFinished();
+          return;
+        }
         // Load-bearing pre-seed (#890): a failed first load renders nothing,
         // so a FAILED first paint shows this placeholder only because it is
         // seeded here, before the load.  Removing it would leave a genuinely
@@ -4897,7 +5515,12 @@ function createInteractivePane(root, wsId, opts) {
     // the one stale retry.  A healthy live stream, a reload, a cooldown, a
     // repair and a dead pane are left alone.
     onLogin() {
-      pane.sync.retryNow();
+      if (pane.readOnly) pane.loadFinished();
+      else pane.sync.retryNow();
+    },
+    // The sub-agent in this pane is over, or `deleted` with its conversation.
+    finish(deleted) {
+      pane.showFinished(deleted);
     },
     // Terminal-state surface for the shell: `isDead()` gates revive-vs-connect
     // on activate and reopen.

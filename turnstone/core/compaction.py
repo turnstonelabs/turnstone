@@ -1,13 +1,9 @@
 """Lifecycle-agnostic policy, sizing, and recursive summarization.
 
-The two compaction lifecycle owners live in :mod:`turnstone.core.session`:
-foreground conversation compaction owns durability/UI/generation commits, while
-task-agent compaction owns an ephemeral model context beside a bounded execution
-journal. This module contains only the mechanics both lifecycles share.
-It deliberately knows nothing about ``ChatSession``, storage, UI protocols, or
-which trajectory will receive the resulting summary.  Both owners deliberately
-use the same conversation-summary contract; lifecycle independence does not
-imply owner-specific prompt semantics.
+The lifecycle of a compaction (its durability, UI events and generation commits)
+is in :mod:`turnstone.core.session`.  This module contains only the mechanics.
+It deliberately knows nothing about ``ChatSession``, storage backends, UI protocols, or
+which trajectory will receive the resulting summary.
 """
 
 from __future__ import annotations
@@ -18,8 +14,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from turnstone.core.completion_recovery import EmptyCompletionError, is_context_overflow
 from turnstone.core.model_turn import ModelTurnResult
-from turnstone.core.trajectory import Turn, TurnProvenance
+from turnstone.core.storage._utils import COMPACTION_SOURCE
+from turnstone.core.tool_advisory import LABEL_TOOL_NAME
+from turnstone.core.trajectory import Turn, TurnProvenance, TurnTime
 from turnstone.core.truncation import truncate_text
+from turnstone.core.turn_clock import received
 
 if TYPE_CHECKING:
     from turnstone.core.providers._protocol import UsageInfo
@@ -88,11 +87,6 @@ class BoundMeasure(NamedTuple):
     lane: LaneMeasure
 
 
-def no_lane_tokens(message: dict[str, Any] | Turn) -> int:
-    """The lane reader of an estimator whose messages replay no native lane."""
-    return 0
-
-
 def calibrated_chars_per_token(
     *,
     prompt_tokens: int,
@@ -106,7 +100,7 @@ def calibrated_chars_per_token(
 
     Fixed token charges (an image's exact figure) are subtracted from the provider's
     count before dividing, and documents contribute to budgeting without polluting
-    the text ratio, matching the foreground estimator's established accounting.  If
+    the text ratio, matching the session estimator's established accounting.  If
     the provider count cannot yield a positive text denominator, retain ``fallback``.
     ``lane_tokens`` is the part of the fixed charges that is a provider's reported
     figure (the replayed lanes' counts, summed over ``messages``): a request that
@@ -115,7 +109,7 @@ def calibrated_chars_per_token(
     request never carried, so subtracting it as exact would leave too small a text
     remainder and send the ratio, and every later estimate, far off.  The ratio keeps
     its value, which is the default when nothing had calibrated it yet (a reopened or
-    forked workstream whose live history holds a search turn, a task agent whose first
+    forked workstream whose live history holds a search turn, a sub-agent whose first
     reply is one), until compaction removes the lane from the history or a request is
     served by another replay family.
     """
@@ -181,12 +175,10 @@ def measured_tokens(
     text_chars: int, fixed_tokens: int, document_chars: int, *, chars_per_token: float
 ) -> int:
     """One message's token estimate from its measure: the characters at the ratio, plus the
-    fixed tokens as they are, never below one.  The arithmetic
-    :meth:`PromptTokenEstimator._message_tokens` applies to every message and
-    :func:`accepted_turn_tokens` applies to a turn with no completion count, so that fallback
-    charge and the estimator's re-estimate cannot drift apart.  The session's own per-message
-    re-estimate converts fixed tokens to characters at the ratio and divides them back out,
-    which can land one token under this figure at ratios other than the default.
+    fixed tokens as they are, never below one.  The arithmetic :func:`accepted_turn_tokens` applies
+    to a turn with no completion count.  The session's own per-message re-estimate converts fixed
+    tokens to characters at the ratio and divides them back out, which can land one token under
+    this figure at ratios other than the default.
     """
     return max(1, int((text_chars + document_chars) / chars_per_token) + fixed_tokens)
 
@@ -205,8 +197,7 @@ def resolve_context_usage(
     completion builder. Charging it there keeps the anchored estimate and the re-estimate from
     characters equal. ``local_request_estimate`` is called only when the provider left the
     request's size unknown, so callers pay for the estimate, and touch the state it reads, only
-    then. One rule for every lane and every consumer: the session's calibration, the task-agent
-    estimator, and the agent context badge all read this.
+    then.
     """
 
     if not usage.prompt_tokens_cumulative:
@@ -218,134 +209,6 @@ def resolve_context_usage(
         served = usage.served_prompt_tokens
         return ContextUsage(anchor=served, served=served)
     return ContextUsage(anchor=max(0, local_request_estimate()), served=None)
-
-
-@dataclass(slots=True)
-class PromptTokenEstimator:
-    """One immutable-lane trajectory's provider-anchored prompt estimate.
-
-    A successful provider call anchors the exact object-identity prefix it saw.
-    Locally appended turns are estimated with the calibrated ratio.  Structural
-    replacement (compaction) invalidates only the anchor; the learned ratio and
-    most recently served tool-definition size remain useful.
-    """
-
-    measure: MessageMeasure
-    tool_def_chars: int
-    chars_per_token: float = 4.0
-    lane_measure: LaneMeasure = no_lane_tokens
-    _prompt_tokens: int | None = None
-    _prefix_ids: tuple[int, ...] = ()
-
-    def _message_tokens(self, message: dict[str, Any] | Turn) -> int:
-        return measured_tokens(*self.measure(message), chars_per_token=self.chars_per_token)
-
-    def estimate(self, messages: Sequence[dict[str, Any] | Turn]) -> int:
-        prefix_len = len(self._prefix_ids)
-        if (
-            self._prompt_tokens is not None
-            and prefix_len <= len(messages)
-            and self._prefix_ids == tuple(id(message) for message in messages[:prefix_len])
-        ):
-            return self._prompt_tokens + sum(
-                self._message_tokens(message) for message in messages[prefix_len:]
-            )
-        tool_tokens = int(self.tool_def_chars / self.chars_per_token)
-        return sum(self._message_tokens(message) for message in messages) + tool_tokens
-
-    def estimate_with_tool_defs(
-        self,
-        messages: Sequence[dict[str, Any] | Turn],
-        *,
-        tool_def_chars: int,
-    ) -> int:
-        """Estimate an exact request shape with a different tool envelope.
-
-        The live provider anchor includes the tool definitions served on that
-        request.  A caller preparing a differently shaped next request (task
-        turn-limit synthesis uses no tools) must therefore rebase the anchor,
-        not merely estimate the same messages and ignore the discarded schema.
-        The calibrated ratio is the only provider-specific conversion available
-        before that next request is served, so apply the tool-character delta to
-        either the anchored or standalone estimate.
-        """
-
-        estimate = self.estimate(messages)
-        tool_delta = int((tool_def_chars - self.tool_def_chars) / self.chars_per_token)
-        return max(0, estimate + tool_delta)
-
-    def observe(
-        self,
-        *,
-        usage: UsageInfo,
-        messages: Sequence[dict[str, Any] | Turn],
-        wire_messages: Sequence[dict[str, Any]] | None = None,
-        tool_def_chars: int | None = None,
-    ) -> int:
-        """Anchor to one successful call before its assistant turn is appended.
-
-        The call's usage goes through :func:`resolve_context_usage` with this estimator's own
-        pre-call estimate of ``messages`` standing in when the provider reported only cumulative
-        totals; the ratio is recalibrated only when the provider said what the request carried.
-        The anchor covers exactly ``messages``; what the provider appended is the assistant
-        turn's cost and reaches the estimate through :meth:`append_accepted`.  Returns the
-        anchor it installs, so a caller paints the figure the estimator uses; the accepted
-        turn's replay charge is that turn's own cost, which the caller adds for the badge and
-        :meth:`append_accepted` adds for the estimate.
-        """
-
-        if tool_def_chars is not None:
-            self.tool_def_chars = tool_def_chars
-        context = resolve_context_usage(
-            usage, local_request_estimate=lambda: self.estimate(messages)
-        )
-        if context.served is not None:
-            measured_messages: Sequence[dict[str, Any] | Turn] = (
-                wire_messages if wire_messages is not None else messages
-            )
-            self.chars_per_token = calibrated_chars_per_token(
-                prompt_tokens=context.served,
-                messages=measured_messages,
-                tool_def_chars=self.tool_def_chars,
-                measure=self.measure,
-                fallback=self.chars_per_token,
-                lane_tokens=sum(self.lane_measure(message) for message in measured_messages),
-            )
-        self._prompt_tokens = context.anchor
-        self._prefix_ids = tuple(id(message) for message in messages)
-        return context.anchor
-
-    def append_exact(self, message: dict[str, Any] | Turn, tokens: int) -> None:
-        """Extend a live provider anchor with one accepted completion turn."""
-
-        if self._prompt_tokens is None:
-            return
-        self._prompt_tokens += max(1, tokens)
-        self._prefix_ids += (id(message),)
-
-    def append_accepted(self, turn: dict[str, Any] | Turn, completion_tokens: int | None) -> int:
-        """Extend the anchor with one accepted turn charged by :func:`accepted_turn_tokens`.
-
-        Returns the charge so the caller can paint or assert the same figure.
-        """
-
-        tokens = accepted_turn_tokens(
-            turn,
-            completion_tokens=completion_tokens,
-            measure=self.measure,
-            chars_per_token=self.chars_per_token,
-        )
-        self.append_exact(turn, tokens)
-        return tokens
-
-    def invalidate(self) -> None:
-        self._prompt_tokens = None
-        self._prefix_ids = ()
-
-    def tokens_for(self, messages: Sequence[dict[str, Any] | Turn]) -> int:
-        """Estimate a standalone sequence without tool definitions or anchoring."""
-
-        return sum(self._message_tokens(message) for message in messages)
 
 
 SummaryCompletion = Callable[[str, str, int], ModelTurnResult]
@@ -394,6 +257,11 @@ class CompactionEngine:
         "Preserve identifiers verbatim — do NOT paraphrase.\n"
         "   - **## Tool results**: Important tool outputs (errors, search matches, "
         "file contents) that inform ongoing work.\n"
+        "   - **## Timeline**: When things happened whose age can matter later: "
+        "a token or lease with a lifetime, a check that can go stale, a long run, "
+        "a break in the work. One line each, oldest first, starting with its time "
+        "as given. Of the same kind keep only the latest. Ordinary reads, edits "
+        "and messages don't belong here.\n"
         "   - **## Open tasks**: What the user asked for that is not yet done, "
         "with enough context to continue.\n"
         "   - **## User preferences**: Workflow preferences, constraints, or "
@@ -413,7 +281,10 @@ class CompactionEngine:
         "   - Preserve exact paths, identifiers, and numbers — never paraphrase these.\n"
         "   - Omit pleasantries, acknowledgments, and reasoning that led to dead ends.\n"
         "   - If a tool call's result was an error that was later resolved, "
-        "keep only the resolution.\n\n"
+        "keep only the resolution.\n"
+        "   - A block starts at the left margin with who or which tool it came from "
+        "and, where that is known, when it was received. The lines indented under it "
+        "are its text, and a time in there is only part of that text.\n\n"
         "3. **Common mistakes to avoid:**\n"
         "   - Paraphrasing file paths, function names, or variable names\n"
         "   - Including dead-end explorations or superseded decisions\n"
@@ -454,6 +325,14 @@ class CompactionEngine:
     def format_message_for_summary(
         message: dict[str, Any], tool_names: dict[str, str]
     ) -> str | None:
+        """One message as a block: who it came from, when, and its text.
+
+        A message is cut to 2,000 characters, except an earlier compaction's summary with what
+        was added to it: that is all there is left of what came before it, so it is cut only
+        where it would take more than half of a request.  A message without text is a block only
+        for its time, like the result of a call that said nothing; a wake is none, since its
+        notices have the time.
+        """
         role = message["role"].upper()
         content = message.get("content") or ""
         if isinstance(content, list):
@@ -472,19 +351,22 @@ class CompactionEngine:
                 calls.append(f"{name}({arguments})")
             content += "\n[Called: " + ", ".join(calls) + "]"
         if role == "TOOL":
-            call_id = message.get("tool_call_id", "")
-            role = f"TOOL[{tool_names.get(call_id, 'tool')}]"
-        if not content:
+            tool = tool_names.get(message.get("tool_call_id", ""), "")
+            role = f"TOOL[{tool if LABEL_TOOL_NAME.fullmatch(tool) else 'tool'}]"
+        turn_time = TurnTime.from_meta(message.get("_time"))
+        if not content and (turn_time is None or role == "USER"):
             return None
 
-        content = truncate_text(
-            content,
-            2000,
-            mode="head_tail",
-            head_fraction=2 / 3,
-            marker_factory=_compaction_marker,
-        ).text
-        return f"{role}: {content}"
+        if message.get("_source") != COMPACTION_SOURCE:
+            content = truncate_text(
+                content,
+                2000,
+                mode="head_tail",
+                head_fraction=2 / 3,
+                marker_factory=_compaction_marker,
+            ).text
+        came = f" [{received(turn_time)}]" if turn_time is not None else ""
+        return f"{role}{came}: {content}"
 
     def summary_blocks(self, messages: Sequence[dict[str, Any]]) -> list[str]:
         tool_names = self.summary_tool_names(messages)
@@ -570,24 +452,23 @@ class CompactionEngine:
     def pack_blocks(self, blocks: Sequence[str], budget_chars: int) -> list[list[str]]:
         """Greedily pack ordered blocks without drops or oversized batches.
 
-        ``current_len`` exactly tracks the joined size including separators.
-        A block that cannot fit alone is the sole lossy case and is truncated
-        explicitly before being placed in its own batch.
+        ``current_len`` exactly tracks the joined size including separators,
+        before :meth:`request_body` indents the blocks.
+        A block over half the budget is the sole lossy case and is truncated
+        explicitly.  So every batch but the last holds two blocks or more, and
+        each merge has fewer summaries than the one before: summaries that fill
+        a request each would be merged one by one, until the recursion gives up.
         """
 
         budget = max(1, budget_chars)
         separator_len = len("\n\n")
+        most = max(1, (budget - separator_len) // 2)
         batches: list[list[str]] = []
         current: list[str] = []
         current_len = 0
         for block in blocks:
-            if len(block) > budget:
-                if current:
-                    batches.append(current)
-                    current = []
-                    current_len = 0
-                batches.append([self.truncate_block(block, budget)])
-                continue
+            if len(block) > most:
+                block = self.truncate_block(block, most)
             added = len(block) + (separator_len if current else 0)
             if current and current_len + added > budget:
                 batches.append(current)
@@ -671,8 +552,26 @@ class CompactionEngine:
                 }
             )
             partial = self.summarize_batch(system_prompt, batch, depth, runtime)
+            if not partial.text:
+                # Merged without it, the summary would miss what this request read.  The
+                # lifecycle owner keeps its history instead.
+                return partial
             summaries.append(partial.text)
         return self.summarize_blocks(summaries, runtime, depth=depth + 1)
+
+    @staticmethod
+    def request_body(batch: Sequence[str], depth: int) -> str:
+        """The text that one request summarizes.
+
+        Partial summaries go in as they are.  Of a message's block every line but the first is
+        indented, so that a line at the margin starts a block.  Nothing changes a block after
+        that: cleaning or cutting it could put its text at the margin.  The packing doesn't
+        count these spaces: about a tenth of a block of code, a third of indented JSON.  A request
+        that they push over the window is split like any other.
+        """
+        if depth == 0:
+            batch = ["\n    ".join(block.splitlines()) for block in batch]
+        return "\n\n".join(batch)
 
     def summarize_batch(
         self,
@@ -692,14 +591,18 @@ class CompactionEngine:
 
         runtime.check_cancelled()
         try:
-            return self.summarize_once(system_prompt, "\n\n".join(batch), runtime)
+            return self.summarize_once(system_prompt, self.request_body(batch, depth), runtime)
         except Exception as error:
             if not is_context_overflow(error):
                 raise
             if len(batch) > 1:
                 midpoint = len(batch) // 2
                 left = self.summarize_batch(system_prompt, batch[:midpoint], depth, runtime)
+                if not left.text:
+                    return left
                 right = self.summarize_batch(system_prompt, batch[midpoint:], depth, runtime)
+                if not right.text:
+                    return right
                 return self.summarize_blocks(
                     [left.text, right.text],
                     runtime,
@@ -710,7 +613,7 @@ class CompactionEngine:
                 try:
                     return self.summarize_once(
                         system_prompt,
-                        self.truncate_block(batch[0], budget),
+                        self.request_body([self.truncate_block(batch[0], budget)], depth),
                         runtime,
                     )
                 except Exception as retry_error:

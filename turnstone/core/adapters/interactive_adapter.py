@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from turnstone.core.adapters._ui_cleanup import cleanup_session_ui
 from turnstone.core.log import get_logger
+from turnstone.core.sub_agents import SubAgentRunner
 from turnstone.core.workstream import Workstream, WorkstreamKind, WorkstreamState
 
 if TYPE_CHECKING:
@@ -221,7 +222,12 @@ class InteractiveAdapter:
         live one; anything the factory doesn't accept raises
         ``TypeError`` at call time, which is the same fail-loud
         behaviour as direct argument mismatch.
+
+        A conversation gets what starts its sub-agents here (``sub_agents``),
+        and a sub-agent gets its own from the runner that starts it.
         """
+        if not ws.is_sub_agent:
+            extra["sub_agents"] = SubAgentRunner(self.manager)
         return self._session_factory(
             ws.ui,
             model,

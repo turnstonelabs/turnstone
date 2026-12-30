@@ -393,7 +393,9 @@ SERVER_ENDPOINTS: list[EndpointSpec] = [
         "Load a saved workstream into memory",
         description=(
             "``409`` with code ``workstream_lease_held`` names the node that has "
-            "the workstream open. ``429`` when every session slot on the node is "
+            "the workstream open, and with code ``sub_agent_finished`` refuses a "
+            "sub-agent whose work is over: read its history, or go on in a copy "
+            "(``resume_ws``). ``429`` when every session slot on the node is "
             "busy (retry later). ``503`` when its history or saved settings could "
             "not be read (retry shortly) or the session factory is misconfigured."
         ),
@@ -411,7 +413,7 @@ SERVER_ENDPOINTS: list[EndpointSpec] = [
         "/v1/api/workstreams/{ws_id}/refresh-title",
         "POST",
         "Regenerate workstream title via LLM",
-        error_codes=[404, 503],
+        error_codes=[404, 409, 503],
         tags=["Workstreams"],
     ),
     EndpointSpec(

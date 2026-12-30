@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import sqlalchemy as sa
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     from turnstone.core.skill_scanner import ScanResult
     from turnstone.core.storage._protocol import StorageBackend
@@ -33,13 +33,16 @@ from turnstone.core.storage._protocol import (
     ForkDestinationConflictError,
     ForkSourceUnavailableError,
     LeaseFence,
+    SubAgentParentGoneError,
 )
 from turnstone.core.storage._schema import (
     conversations,
+    intent_verdicts,
     mcp_oauth_pending,
     mcp_servers,
     memory_index_snapshots,
     oauth_tokens,
+    output_assessments,
     project_members,
     projects,
     role_permission_overrides,
@@ -47,12 +50,14 @@ from turnstone.core.storage._schema import (
     structured_memories,
     user_roles,
     users,
+    watches,
     workstream_attachments,
     workstream_config,
     workstream_overrides,
     workstreams,
 )
 from turnstone.core.trajectory import (
+    FINISH_META_KEY,
     NATIVE_TOKENS_META_KEY,
     PROVENANCE_META_KEY,
     TURN_TIME_META_KEY,
@@ -68,6 +73,7 @@ from turnstone.core.trajectory import (
     TurnTime,
     assistant_meta_envelope,
     dicts_from_turns,
+    early_finish_from,
     native_tokens_from,
     resolve_attachment_parts,
     sanitize_client_send_ids,
@@ -161,7 +167,11 @@ def memory_index_health_inputs_on_connection(
             workstreams.c.user_id,
             workstreams.c.project_id,
             workstreams.c.state,
-        ).where(~workstreams.c.state.in_(("creating", "deleted")))
+        ).where(
+            ~workstreams.c.state.in_(("creating", "deleted")),
+            # A sub-agent runs once, under its parent's person and project: no envelope of its own.
+            workstreams.c.parent_call_id.is_(None),
+        )
     ).fetchall()
     project_rows = conn.execute(
         sa.select(
@@ -211,6 +221,27 @@ def require_active_workstream_on_connection(
     ).fetchone()
     if workstream is None or str(workstream[0] or "") in {"creating", "deleted"}:
         raise ValueError("workstream is no longer active")
+
+
+def admit_sub_agent_on_connection(conn: Any, parent_ws_id: str | None, parent_call_id: str) -> None:
+    """Lock the conversation that starts a sub-agent, or refuse when it is gone.
+
+    Called in the transaction that inserts the sub-agent's row. The lock is the one PostgreSQL
+    itself takes for a foreign key: the parent can't be deleted before the insert commits, and a
+    delete that waits for it finds the new row when it looks below the parent. A create that
+    comes after the delete waits here and is refused. Other creates, the parent's own lease
+    renewals and changes to its columns go on meanwhile. SQLite's caller holds the only writer
+    slot.
+    """
+    if not parent_ws_id or not parent_call_id:
+        raise ValueError("parent_call_id needs a call id and the parent_ws_id it belongs to")
+    parent = conn.execute(
+        sa.select(workstreams.c.ws_id)
+        .where(workstreams.c.ws_id == parent_ws_id)
+        .with_for_update(read=True, key_share=True)
+    ).fetchone()
+    if parent is None:
+        raise SubAgentParentGoneError
 
 
 class ProjectMemoryAuthorizationError(PermissionError):
@@ -904,6 +935,23 @@ def assert_attachment_blobs_match(
             )
 
 
+def _attachments_in_id_order(attachment_ids: list[str]) -> sa.ColumnElement[bool]:
+    """Match these blobs in an UPDATE that locks their rows in id order.
+
+    A plain UPDATE of several rows locks them as its plan finds them, so on PostgreSQL two
+    transactions that share two blobs could each hold the one that the other waits for. For the
+    same reason a transaction counts all its blobs in one go, and waits for no other row after
+    that. SQLite has one writer at a time and ignores the lock.
+    """
+    in_id_order = (
+        sa.select(workstream_attachments.c.attachment_id)
+        .where(workstream_attachments.c.attachment_id.in_(attachment_ids))
+        .order_by(workstream_attachments.c.attachment_id)
+        .with_for_update()
+    )
+    return workstream_attachments.c.attachment_id.in_(in_id_order)
+
+
 def retain_attachment_refs(conn: Any, attachment_ids: list[str]) -> None:
     """Increment existing blobs for a newly inserted batch of references.
 
@@ -928,7 +976,7 @@ def retain_attachment_refs(conn: Any, attachment_ids: list[str]) -> None:
     retained = set(
         conn.execute(
             sa.update(workstream_attachments)
-            .where(workstream_attachments.c.attachment_id.in_(ids))
+            .where(_attachments_in_id_order(ids))
             .values(refcount=workstream_attachments.c.refcount + increment)
             .returning(workstream_attachments.c.attachment_id)
         ).scalars()
@@ -962,7 +1010,7 @@ def release_attachment_refs(conn: Any, attachment_ids: list[str]) -> None:
     )
     conn.execute(
         sa.update(workstream_attachments)
-        .where(workstream_attachments.c.attachment_id.in_(ids))
+        .where(_attachments_in_id_order(ids))
         .values(refcount=workstream_attachments.c.refcount - decrement)
     )
     conn.execute(
@@ -1143,7 +1191,8 @@ def save_attachment_commit_transaction(
                         "refcount": 0,
                         "origin": origin,
                     }
-                    for attachment in blobs.values()
+                    # In id order: another save of the same new blob waits here.
+                    for _attachment_id, attachment in sorted(blobs.items())
                 ]
             )
             .on_conflict_do_nothing(index_elements=["attachment_id"])
@@ -2192,6 +2241,13 @@ def _restore_turn_time(meta: TurnMeta, raw: Any) -> None:
         meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
 
 
+def _restore_early_finish(meta: TurnMeta, raw: Any) -> None:
+    """Put what ended a row's turn early on its turn, when it decodes."""
+    early_finish = early_finish_from(raw)
+    if early_finish is not None:
+        meta.extra[FINISH_META_KEY] = early_finish.value
+
+
 def _source_meta_from_json(meta_json: str | None) -> dict[str, Any] | None:
     """Decode the stored ``meta`` column into a conversation metadata object.
 
@@ -2258,13 +2314,14 @@ def reconstruct_turns(
         raw_meta = _source_meta_from_json(row[10]) if len(row) > 10 else None
         if raw_meta is not None:
             # The ``meta`` column is role-exclusive: a TOOL row carries the
-            # typed ``{"effect_status": ..., "preview": ...,
-            # "acting_principal": ..., "time": ...}`` envelope (each key optional); a SYSTEM
-            # row carries operator-context ``source_meta``. Route so a tool's
-            # disposition doesn't land under source_meta (and vice versa) —
-            # ``source_meta`` IS a public projection, so an unrouted tool key
-            # would surface as display metadata. Legacy SYSTEM rows (bare
-            # source_meta dict, no tool keys) fall through.
+            # typed ``{"effect_status": ..., "preview": ..., "agent_ws_id": ...,
+            # "acting_principal": ..., "time": ..., "finish": ...}`` envelope
+            # (each key optional); a SYSTEM row carries operator-context
+            # ``source_meta``. Route so a tool's disposition doesn't land under
+            # source_meta (and vice versa) — ``source_meta`` IS a public
+            # projection, so an unrouted tool key would surface as display
+            # metadata. Legacy SYSTEM rows (bare source_meta dict, no tool keys)
+            # fall through.
             if role == "assistant":
                 assistant_meta = dict(raw_meta)
                 provenance = TurnProvenance.from_meta(assistant_meta.pop(PROVENANCE_META_KEY, None))
@@ -2275,6 +2332,8 @@ def reconstruct_turns(
                 native_tokens = native_tokens_from(assistant_meta.pop(NATIVE_TOKENS_META_KEY, None))
                 if native_tokens:
                     meta.extra[NATIVE_TOKENS_META_KEY] = native_tokens
+                # What ended the reply early is for the child report, not for display.
+                _restore_early_finish(meta, assistant_meta.pop(FINISH_META_KEY, None))
                 # A compaction marker carries checkpoint metadata beside the
                 # producing model's provenance. Preserve both envelopes.
                 if assistant_meta:
@@ -2282,14 +2341,19 @@ def reconstruct_turns(
             elif role == "tool" and (
                 "effect_status" in raw_meta
                 or "preview" in raw_meta
+                or "agent_ws_id" in raw_meta
                 or "acting_principal" in raw_meta
                 or TURN_TIME_META_KEY in raw_meta
+                or FINISH_META_KEY in raw_meta
             ):
                 _restore_turn_time(meta, raw_meta.get(TURN_TIME_META_KEY))
+                _restore_early_finish(meta, raw_meta.get(FINISH_META_KEY))
                 if "effect_status" in raw_meta:
                     meta.extra["effect_status"] = raw_meta["effect_status"]
                 if "preview" in raw_meta:
                     meta.extra["preview"] = raw_meta["preview"]
+                if "agent_ws_id" in raw_meta:
+                    meta.extra["agent_ws_id"] = raw_meta["agent_ws_id"]
                 # The principal whose turn executed this effect — an audit
                 # identity kept OFF the dict bridge (``turn_to_dict`` projects
                 # no key for it), so it cannot reach /history, export, SSE, or
@@ -2310,7 +2374,11 @@ def reconstruct_turns(
                 if stable_client_send_ids:
                     meta.extra["client_send_ids"] = stable_client_send_ids
             else:
-                meta.extra["source_meta"] = raw_meta
+                # A system row's time is a fact on the turn, never display metadata.
+                source_meta = dict(raw_meta)
+                _restore_turn_time(meta, source_meta.pop(TURN_TIME_META_KEY, None))
+                if source_meta:
+                    meta.extra["source_meta"] = source_meta
         # Canonical storage loads retain the exact ordered ref-list captured
         # with the conversation row. Blob materialization happens on a second
         # query and may legitimately yield less (for example, source deletion
@@ -2443,17 +2511,28 @@ HISTORY_VISIBILITY_SCOPE_SQL = (
 
 # Deferred creates may already contain a cloned transcript before their
 # lifecycle birth is published.  Ordinary history/recall reads must not expose
-# that provisional content.  Keep this separate from the project-tenancy
-# predicate above because it applies to every caller, including unscoped local
-# CLI reads.  ``NOT EXISTS`` deliberately preserves the historical treatment
-# of orphan conversation rows while hiding only a row that is authoritatively
-# marked ``creating``.
-HISTORY_CREATING_EXCLUSION_SQL = (
+# that provisional content.  Nor do they find what a sub-agent wrote, except its
+# own recall: ``:own_ws`` is the searching workstream, or '' for none.  After a
+# compaction that is where its details are.  Keep this separate from the
+# project-tenancy predicate above because it applies to every caller, including
+# unscoped local CLI reads.  ``NOT EXISTS`` deliberately preserves the historical
+# treatment of orphan conversation rows while hiding only a row that is
+# authoritatively marked ``creating`` or as a sub-agent's.
+HISTORY_HIDDEN_ROW_SQL = (
+    "(w_hidden.state = 'creating'"
+    " OR (w_hidden.parent_call_id IS NOT NULL AND w_hidden.ws_id <> :own_ws))"
+)
+HISTORY_HIDDEN_EXCLUSION_SQL = (
     "AND NOT EXISTS ("
-    "    SELECT 1 FROM workstreams w_creating"
-    "    WHERE w_creating.ws_id = c.ws_id"
-    "      AND w_creating.state = 'creating'"
+    "    SELECT 1 FROM workstreams w_hidden"
+    f"    WHERE w_hidden.ws_id = c.ws_id AND {HISTORY_HIDDEN_ROW_SQL}"
     ") "
+)
+
+# The two operator notes around a compaction say the same words every time, so after a few
+# compactions they would fill a page of results.  (Its marker is left out beside this.)
+HISTORY_COMPACTION_NOTE_EXCLUSION_SQL = (
+    "AND (c._source IS NULL OR c._source NOT IN ('compaction_pending', 'compaction_resume')) "
 )
 
 # Live-context exclusion for the model-facing recall tool: drop rows of ONE
@@ -2494,6 +2573,99 @@ def _compaction_watermark(row: Any) -> int | None:
     return parse_checkpoint_watermark(row[10] if len(row) > 10 else None)
 
 
+def lock_sub_agents_on_connection(
+    conn: Any, ws_id: str, *, call_ids: Collection[str] | None = None, since: str = ""
+) -> list[str]:
+    """Lock the sub-agents of *ws_id* with every level below them, and return their ids.
+
+    With *call_ids*, only the sub-agents that one of these calls started at *since* or later (a
+    stored ``created``), and what is below them.
+
+    The caller has locked the row of *ws_id*. Each level is locked before the one below it is
+    read: a create locks its parent's row first (:func:`admit_sub_agent_on_connection`), so
+    nothing can appear below a locked row that the next read doesn't see. A parent is always
+    locked before its sub-agents, so two transactions that do this can't wait for each other.
+    """
+    sub_agents = (
+        sa.select(workstreams.c.ws_id, workstreams.c.parent_call_id)
+        .where(workstreams.c.parent_call_id.is_not(None))
+        .order_by(workstreams.c.ws_id)
+        .with_for_update()
+    )
+    direct = sub_agents.where(workstreams.c.parent_ws_id == ws_id, workstreams.c.created >= since)
+    level = [
+        row.ws_id
+        for row in conn.execute(direct).fetchall()
+        if call_ids is None or row.parent_call_id in call_ids
+    ]
+    below: list[str] = []
+    while level:
+        below += level
+        level = [
+            row.ws_id
+            for start in range(0, len(level), _PURGE_CHUNK)
+            for row in conn.execute(
+                sub_agents.where(
+                    workstreams.c.parent_ws_id.in_(level[start : start + _PURGE_CHUNK])
+                )
+            ).fetchall()
+        ]
+    return below
+
+
+def delete_workstreams_on_connection(
+    conn: Any,
+    ws_ids: list[str],
+    *,
+    pre_delete: Callable[[Any, sa.ColumnElement[bool]], None] | None = None,
+) -> tuple[set[str], list[str]]:
+    """Delete *ws_ids* and all they own but the blobs. The caller has locked their rows.
+
+    A lease on one of them doesn't matter here: its holder's next write finds the row gone and is
+    refused. *pre_delete* gets the messages that go next, as :func:`delete_messages_after_core`
+    passes them.
+
+    Returns the ids that had a row, and the attachment references that the messages held. The
+    caller releases those all at once, as the last locks of its transaction. A save holds the row
+    of its workstream when it wants the blobs. This writes the rows of a coordinator's children,
+    so with the blobs in hand it could wait for such a save, and the save for it.
+    """
+    deleted: set[str] = set()
+    ref_ids: list[str] = []
+    for start in range(0, len(ws_ids), _PURGE_CHUNK):
+        chunk = ws_ids[start : start + _PURGE_CHUNK]
+        messages = conversations.c.ws_id.in_(chunk)
+        if pre_delete is not None:
+            pre_delete(conn, messages)
+        for (refs,) in conn.execute(
+            sa.delete(conversations).where(messages).returning(conversations.c.attachments)
+        ).fetchall():
+            ref_ids.extend(parse_attachment_refs(refs))
+        conn.execute(
+            sa.delete(structured_memories).where(
+                structured_memories.c.scope == "workstream",
+                structured_memories.c.scope_id.in_(chunk),
+            )
+        )
+        for table in (memory_index_snapshots, workstream_config, workstream_overrides, watches):
+            conn.execute(sa.delete(table).where(table.c.ws_id.in_(chunk)))
+        # A coordinator's children stay. Without this they would keep a parent that is gone, and
+        # ``list_workstreams(parent_ws_id=<deleted>)`` would still return them. Cheaper than a
+        # foreign key with ON DELETE SET NULL, and SQLite's table needn't be rewritten for it.
+        conn.execute(
+            sa.update(workstreams)
+            .where(workstreams.c.parent_ws_id.in_(chunk), workstreams.c.parent_call_id.is_(None))
+            .values(parent_ws_id=None)
+        )
+        gone = conn.execute(
+            sa.delete(workstreams)
+            .where(workstreams.c.ws_id.in_(chunk))
+            .returning(workstreams.c.ws_id)
+        )
+        deleted.update(row[0] for row in gone.fetchall())
+    return deleted, ref_ids
+
+
 # A workstream registered moments ago is a user mid-first-turn, not debris —
 # its first rows may still be held in a serving node's in-memory pending
 # journal, which no other node's prune can see. The grace makes youth a
@@ -2517,6 +2689,9 @@ def prune_workstreams_shared(
     separate-statement recheck; SQLite: ``BEGIN IMMEDIATE`` recheck).  The
     same predicate tuple drives discovery AND recheck, so every conjunct
     must be a pure SQLAlchemy expression with no per-call state.
+
+    Sub-agents are in neither category. They have no retention of their own: the delete of a
+    candidate takes its sub-agents with it, at every level, whatever their age.
 
     Both categories exclude rows with a live owner lease (``dialect_name``
     selects the database-clock expression): a process that has the
@@ -2551,6 +2726,7 @@ def prune_workstreams_shared(
     unleased = unleased_predicate(dialect_name)
     orphan_predicate = (
         workstreams.c.state != "creating",
+        workstreams.c.parent_call_id.is_(None),
         unleased,
         ~sa.exists(
             sa.select(conversations.c.id).where(conversations.c.ws_id == workstreams.c.ws_id)
@@ -2575,6 +2751,7 @@ def prune_workstreams_shared(
         )
         stale_predicate = (
             workstreams.c.state != "creating",
+            workstreams.c.parent_call_id.is_(None),
             unleased,
             workstreams.c.alias.is_(None),
             workstreams.c.updated < stale_cutoff,
@@ -2696,17 +2873,23 @@ def delete_messages_after_core(
     ws_id: str,
     keep_count: int,
     *,
-    pre_delete: Callable[[Any, str, Any], None] | None = None,
+    pre_delete: Callable[[Any, sa.ColumnElement[bool]], None] | None = None,
 ) -> int:
-    """Cutoff → dialect pre-delete hook → DELETE..RETURNING → ref release.
+    """Cutoff → dialect pre-delete hook → DELETE..RETURNING → sub-agents → ref release.
 
     Shared by both dialects; the caller owns the parent lock / writer
-    transaction. ``pre_delete(conn, ws_id, cutoff_id)`` is SQLite's FTS5
+    transaction. ``pre_delete(conn, messages)`` is SQLite's FTS5
     external-content cleanup slot. GC ownership derives from the DELETE's
     RETURNING rows, never a prior SELECT, so a row inserted between the two
     statements cannot be released without being deleted (PostgreSQL READ
     COMMITTED takes a new snapshot per statement; SQLite >= 3.35 RETURNING
     is already required by orphan purging).
+
+    The sub-agents of the calls it removes go too. The id of a call doesn't name one alone: some
+    servers number the calls of every reply from ``call_0``, and a kept call must not lose its
+    sub-agent to a removed one. But every sub-agent of a kept call was created before the first
+    removed message was stored, so only those created since then are deleted. One that this
+    leaves out by mistake is in no list and goes with the conversation.
     """
     cutoff_row = conn.execute(
         sa.select(conversations.c.id)
@@ -2717,22 +2900,25 @@ def delete_messages_after_core(
     ).fetchone()
     if cutoff_row is None:
         return 0
-    cutoff_id = cutoff_row[0]
+    tail = sa.and_(conversations.c.ws_id == ws_id, conversations.c.id >= cutoff_row[0])
     if pre_delete is not None:
-        pre_delete(conn, ws_id, cutoff_id)
+        pre_delete(conn, tail)
     deleted = conn.execute(
         sa.delete(conversations)
-        .where(
-            sa.and_(
-                conversations.c.ws_id == ws_id,
-                conversations.c.id >= cutoff_id,
-            )
+        .where(tail)
+        .returning(
+            conversations.c.attachments, conversations.c.tool_calls, conversations.c.timestamp
         )
-        .returning(conversations.c.attachments)
     ).fetchall()
     doomed_ids: list[str] = []
-    for (refs,) in deleted:
+    call_ids: set[str] = set()
+    for refs, tool_calls, _timestamp in deleted:
         doomed_ids.extend(parse_attachment_refs(refs))
+        call_ids.update(call.id for call in _tool_calls_from_json(tool_calls))
+    if call_ids:
+        first_removed = min(timestamp for _refs, _tool_calls, timestamp in deleted)
+        below = lock_sub_agents_on_connection(conn, ws_id, call_ids=call_ids, since=first_removed)
+        doomed_ids += delete_workstreams_on_connection(conn, below, pre_delete=pre_delete)[1]
     release_attachment_refs(conn, doomed_ids)
     if deleted:
         stamp_conversation_change(conn, ws_id)
@@ -2888,9 +3074,14 @@ def _fork_turn_insert_row(
             meta_envelope["effect_status"] = turn.effect_status.value
         if fork_preview is not None:
             meta_envelope["preview"] = fork_preview
+        # The sub-agent itself isn't copied: it stays with the source and is deleted with it.
+        if turn.agent_ws_id:
+            meta_envelope["agent_ws_id"] = turn.agent_ws_id
         acting_principal = turn.meta.extra.get("acting_principal")
         if isinstance(acting_principal, str) and acting_principal:
             meta_envelope["acting_principal"] = acting_principal
+        if turn.early_finish is not None:
+            meta_envelope[FINISH_META_KEY] = turn.early_finish.value
     else:
         source_meta = turn.meta.extra.get("source_meta")
         sender = turn.meta.extra.get("sender")
@@ -3368,6 +3559,19 @@ def senders_from_user_meta(metas: Iterable[str | None]) -> list[str]:
         if isinstance(sender, str) and sender.strip():
             senders.add(sender.strip())
     return sorted(senders)
+
+
+def tool_call_ids_on_connection(conn: Any, ws_id: str) -> set[str]:
+    """Shared body of the backends' ``list_tool_call_ids`` (see the protocol)."""
+    replies = conn.scalars(
+        sa.select(conversations.c.tool_calls).where(
+            conversations.c.ws_id == ws_id, conversations.c.tool_calls.is_not(None)
+        )
+    )
+    call_ids = {call.id for reply in replies for call in _tool_calls_from_json(reply)}
+    for table in (intent_verdicts, output_assessments):
+        call_ids.update(conn.scalars(sa.select(table.c.call_id).where(table.c.ws_id == ws_id)))
+    return call_ids
 
 
 def consented_server_clause(

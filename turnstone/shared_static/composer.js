@@ -76,6 +76,7 @@ function makeButton(opts) {
  * @param {HTMLElement} mount — container to receive the composer DOM
  * @param {Object} opts — configuration:
  *   onSend: (text) => void
+ *   onSendRefused: () => void (optional) — Enter while send is disabled
  *   onStop: () => void
  *   attachments: { onAttach: (file) => void|false, accept?: string } | null
  *   stopBtn: boolean (default false)
@@ -493,7 +494,7 @@ Composer.prototype._wireEvents = function () {
   var opts = this._opts;
   var pasteFiles =
     opts.pasteFiles != null ? opts.pasteFiles : !!opts.attachments;
-  var enterSends = opts.touchEnterSends || !this._isTouch;
+  this.enterSends = opts.touchEnterSends || !this._isTouch;
 
   this._on(this.inputEl, "input", function () {
     if (self._autoResizeEnabled) self.autoResize();
@@ -508,16 +509,19 @@ Composer.prototype._wireEvents = function () {
     // click-path semantics: when the send button is disabled (busy
     // non-queue / subsystem-down), Enter also must not submit, or
     // a rapid double-press before the first POST resolves would
-    // create duplicate requests.
+    // create duplicate requests.  Neither does an Enter that is held
+    // down: it may have been pressed somewhere else, such as on a
+    // question whose answer brought the cursor here.
     if (
       e.key === "Enter" &&
       !e.shiftKey &&
       !e.isComposing &&
-      enterSends &&
-      !self.sendBtn.disabled
+      self.enterSends
     ) {
       e.preventDefault();
-      self._fireSend();
+      if (e.repeat) return;
+      if (!self.sendBtn.disabled) self._fireSend();
+      else if (opts.onSendRefused) opts.onSendRefused();
     }
   });
 

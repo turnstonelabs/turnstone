@@ -254,6 +254,8 @@ data: {"type":"node_lost","node_id":"db-west-03"}
 data: {"type":"node_updated","node_id":"db-west-04","server_url":"http://10.0.3.4:8080","max_ws":10,"reachable":true,"reachable_reason":"","version":"0.3.0","health":{"status":"ok","version":"0.3.0"},"aggregate":{"total_tokens":48200,"total_tool_calls":156}}
 ```
 
+The `ws_closed` of a workstream that was deleted, and not only closed, has `"reason":"deleted"`.
+
 Keepalive comments (`: keepalive\n\n`) are sent every 5 seconds. Clients should reconnect on error with exponential backoff.
 
 ### `GET /health`
@@ -650,10 +652,10 @@ The tab has two views toggled via a pill control: **Servers** and
   a header that no request could carry (a stray space at either end of a
   value, a character outside ASCII), whether the server comes from the
   form, an import or the registry. A connected server that lists a tool
-  whose input schema is not valid JSON Schema shows a **tools skipped**
-  badge: models are not offered that tool, and the server's details name
-  each tool left out and the schema field that is wrong. Its other tools
-  work as usual
+  whose input schema is not valid JSON Schema, or whose name a question
+  about a call couldn't show, shows a **tools skipped** badge: models are
+  not offered that tool, and the server's details name each tool left out
+  and what is wrong with its schema or name. Its other tools work as usual
 - **Test connection** -- the add and edit forms test a Streamable HTTP
   server with no authorization or static headers before you save it. The
   console connects once with the form's values, the way a save would, and
@@ -661,8 +663,8 @@ The tab has two views toggled via a pill control: **Servers** and
   connection failed: the HTTP status, a TLS failure, a timeout, a URL that
   serves a web page or other non-MCP content, or the catalog entry that
   fails validation. It also lists the tools a save would leave out because
-  their input schema is not valid JSON Schema. Nothing is saved. The test
-  runs from the console's network position; nodes connect from their own,
+  of their input schema or name. Nothing is saved. The test runs from the
+  console's network position; nodes connect from their own,
   so a host that only nodes can reach fails the test but works once saved.
   OAuth servers need a sign-in first and stdio servers run on each node, so
   neither can be tested. The console runs two tests at a time and turns
@@ -754,6 +756,38 @@ carry `UTC`, the zone they were always evaluated in.
 | `pool` | Compatibility alias for the reachable node with the most headroom |
 | `all` | Fan-out to all reachable nodes (capped at `max_fan_out`, default 20) |
 | `<node_id>` | Targets a specific node by ID |
+
+### Approvals in a scheduled run
+
+Nobody is there to answer a scheduled run's questions. A call that needs
+approval waits until somebody answers it in the console, by default without end.
+Its sub-agents ask as well: a run whose sub-agent fetches a page or searches the
+web stops there, even if `task_agent` itself was approved beforehand.
+
+A waiting run keeps its place on the node until somebody answers or closes it,
+and the schedule starts the next run all the same. An hourly schedule takes all
+the places of a node (`server.max_workstreams`, 50 by default) in about two
+days, and the node then refuses new conversations. If you set a limit in
+`tools.approval_timeout_seconds` (see [Approval Wait
+Timeout](settings.md#approval-wait-timeout)), a call that nobody answers in time
+is refused and the run goes on without it. The limit holds for every
+conversation.
+
+Approve what the run needs before it starts:
+
+- `auto_approve_tools` on the schedule (API and SDK) names the tools that run
+  without a question, for this schedule only. A run whose sub-agents read the web
+  needs `["task_agent", "web_fetch", "web_search"]`.
+- An `allow` [tool policy](governance.md#tool-policies) does the same for every
+  conversation of every user.
+- **Auto-approve tool calls** in the schedule form (`auto_approve`) approves
+  every call, shell commands included, and those of its sub-agents. A narrow
+  persona that has `task_agent` doesn't limit such a run (see
+  [Sub-agents](personas.md#choosing-a-persona)).
+
+With `tools.allow_private_network` on, approving `web_fetch` beforehand also
+covers addresses inside your network. A `deny` policy refuses a call that the
+schedule approves.
 
 ### Configuration
 

@@ -1126,6 +1126,7 @@ class TestServerAuth:
         mock_ws.user_id = "u1"
         mock_mgr = MagicMock()
         mock_mgr.list_all.return_value = [mock_ws]
+        mock_mgr.sub_agent_count = 0
         mock_mgr.max_active = 10
 
         from turnstone.core.auth import JWT_AUD_SERVER
@@ -1391,6 +1392,7 @@ class TestServerLogin:
         mock_ws.user_id = "u1"
         mock_mgr = MagicMock()
         mock_mgr.list_all.return_value = [mock_ws]
+        mock_mgr.sub_agent_count = 0
         mock_mgr.max_active = 10
 
         # Mock storage with a test user for password login
@@ -2272,6 +2274,7 @@ class TestCorsConfigurable:
 
         mgr = MagicMock()
         mgr.list_all.return_value = []
+        mgr.sub_agent_count = 0
         mgr.max_active = 10
         app = srv_mod.create_app(
             workstreams=mgr,
@@ -2293,6 +2296,7 @@ class TestCorsConfigurable:
 
         mgr = MagicMock()
         mgr.list_all.return_value = []
+        mgr.sub_agent_count = 0
         mgr.max_active = 10
         app = srv_mod.create_app(
             workstreams=mgr,

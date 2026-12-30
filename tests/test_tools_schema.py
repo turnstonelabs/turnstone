@@ -3,8 +3,6 @@
 from turnstone.core.tools import (
     _META,
     PRIMARY_KEY_MAP,
-    TASK_AGENT_TOOLS,
-    TASK_AUTO_TOOLS,
     TOOLS,
 )
 
@@ -45,16 +43,6 @@ class TestToolsSchema:
         names = [t["function"]["name"] for t in TOOLS]
         assert len(names) == len(set(names)), f"Duplicate tool names: {names}"
 
-    def test_task_agent_tools_subset(self):
-        tool_names = {t["function"]["name"] for t in TOOLS}
-        task_names = {t["function"]["name"] for t in TASK_AGENT_TOOLS}
-        assert task_names.issubset(tool_names), (
-            f"TASK_AGENT_TOOLS has names not in TOOLS: {task_names - tool_names}"
-        )
-
-    def test_task_agent_tools_not_empty(self):
-        assert len(TASK_AGENT_TOOLS) > 0
-
 
 class TestToolsMetadata:
     """Validate the metadata extracted from JSON files."""
@@ -63,9 +51,6 @@ class TestToolsMetadata:
         # 31 tool files total: 12 coordinator-only + the rest interactive,
         # with memory/skills/notify/read_resource/use_prompt dual-kind.
         assert len(TOOLS) == 31
-
-    def test_task_agent_tools_count(self):
-        assert len(TASK_AGENT_TOOLS) == 13
 
     def test_coordinator_tools_count(self):
         from turnstone.core.tools import COORDINATOR_TOOLS
@@ -104,9 +89,9 @@ class TestToolsMetadata:
             # coordinators get the full MCP surface — tools, resources,
             # prompts — persona-gated like every session.  The catalog
             # blocks in the system prompt and the name-keyed dispatch
-            # light up together with these schemas; both tools keep
-            # auto_approve:false, so coordinator calls prompt like any
-            # other MCP-backed action.
+            # light up together with these schemas; both tools need
+            # approval, so coordinator calls prompt like any other
+            # MCP-backed action.
             "read_resource",
             "use_prompt",
             # ``recall`` is dual-kind so a coordinator can get back what
@@ -116,28 +101,6 @@ class TestToolsMetadata:
             # user may see, as on an interactive session.
             "recall",
         }
-
-    def test_auto_approve_sets_match(self):
-        expected = {
-            "read_file",
-            "search",
-            "diff_file",
-            "web_fetch",
-            "web_search",
-            "notify",
-            # Background-shell follow-ups: ``bash_output`` is read-only;
-            # ``kill_shell`` only signals process groups the session itself
-            # spawned via an approved bash call — strictly risk-reducing,
-            # so gating cleanup behind approval adds friction, not safety.
-            "bash_output",
-            "kill_shell",
-            # Coordinator read-only tools (no-mutation, safe to auto-approve):
-            "inspect_workstream",
-            "list_workstreams",
-            "list_nodes",
-            "wait_for_workstream",
-        }
-        assert expected == TASK_AUTO_TOOLS
 
     def test_primary_key_map(self):
         expected = {

@@ -169,7 +169,8 @@ endpoints.
 
 Passing `resume_ws` to create is an atomic **fork**, not an in-place resume.
 It requires the ordinary create capability and source visibility. A private
-project source is visible only to its workstream creator, project owner/member,
+project source is visible only to its workstream creator (for a sub-agent, the
+creator of its conversation), project owner/member,
 or authorized service-to-service cluster plumbing; denials use a not-found
 response so guessed IDs do not become an existence oracle. The caller must also
 be allowed to attach a new workstream to the source's current project. The

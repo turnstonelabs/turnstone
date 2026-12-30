@@ -183,12 +183,12 @@ def test_a_spawn_refused_after_the_fork_lets_its_pseudo_terminal_go(
     checks = 0
     real_check = registry._check_capacity_locked
 
-    def _refuse_after_the_fork(owner):
+    def _refuse_after_the_fork():
         nonlocal checks
         checks += 1
         if checks == 2:
             raise TooManyShellsError("refused after the fork")
-        real_check(owner)
+        real_check()
 
     monkeypatch.setattr(registry, "_check_capacity_locked", _refuse_after_the_fork)
     with stdin_from_pty(), pytest.raises(TooManyShellsError, match="after the fork"):
@@ -212,17 +212,17 @@ def test_spawned_shell_is_running_with_live_pid(registry):
     assert _pid_alive(shell.pid)
 
 
-def test_has_running_sees_shells_of_every_owner_until_they_end(registry):
+def test_has_running_sees_every_shell_until_it_ends(registry):
     assert registry.has_running() is False
-    unowned = registry.spawn("sleep 30")
-    owned = registry.spawn("sleep 30", owner="agent-1")
+    first = registry.spawn("sleep 30")
+    second = registry.spawn("sleep 30")
     assert registry.has_running() is True
 
-    registry.kill(unowned.shell_id)
-    assert _wait_status(unowned, "killed")
-    assert registry.has_running() is True  # the agent's shell still runs
-    registry.kill(owned.shell_id, owner="agent-1")
-    assert _wait_status(owned, "killed")
+    registry.kill(first.shell_id)
+    assert _wait_status(first, "killed")
+    assert registry.has_running() is True  # the second still runs
+    registry.kill(second.shell_id)
+    assert _wait_status(second, "killed")
     assert registry.has_running() is False
 
 
@@ -258,7 +258,7 @@ def test_max_live_shells_cap():
     try:
         reg.spawn("sleep 30")
         s2 = reg.spawn("sleep 30")
-        with pytest.raises(TooManyShellsError):
+        with pytest.raises(TooManyShellsError, match=r"bash_1, bash_2\. Stop one with kill_shell"):
             reg.spawn("sleep 30")
         # Cap counts LIVE shells: killing one frees a slot.
         reg.kill(s2.shell_id)
@@ -619,48 +619,6 @@ def test_close_kills_everything_and_is_idempotent():
     reg.close()  # second close is a no-op
 
 
-def test_reap_owner_kills_only_that_owners_shells(registry):
-    mine = registry.spawn("sleep 60", owner="agent-1")
-    other = registry.spawn("sleep 60", owner="agent-2")
-    main = registry.spawn("sleep 60")
-    registry.reap(owner="agent-1")
-    assert _wait_until(lambda: not _pid_alive(mine.pid))
-    assert _pid_alive(other.pid)
-    assert _pid_alive(main.pid)
-
-
-# ---------------------------------------------------------------------------
-# Owner scoping
-# ---------------------------------------------------------------------------
-
-
-def test_owner_scoped_lookup_isolates_shells(registry):
-    agent_shell = registry.spawn("sleep 30", owner="agent-1")
-    main_shell = registry.spawn("sleep 30")
-    # Main scope cannot see the agent's shell...
-    with pytest.raises(UnknownShellError):
-        registry.read(agent_shell.shell_id)
-    # ...and the agent scope cannot see the main shell.
-    with pytest.raises(UnknownShellError):
-        registry.read(main_shell.shell_id, owner="agent-1")
-    # Each side reads its own.
-    assert registry.read(agent_shell.shell_id, owner="agent-1").status == "running"
-    assert registry.read(main_shell.shell_id).status == "running"
-
-
-def test_shells_snapshot_is_owner_scoped(registry):
-    registry.spawn("sleep 30", owner="agent-1")
-    registry.spawn("sleep 30")
-    assert [s.owner for s in registry.shells(owner="agent-1")] == ["agent-1"]
-    assert [s.owner for s in registry.shells()] == [None]
-
-
-def test_handles_are_unique_across_owners(registry):
-    a = registry.spawn("sleep 30", owner="agent-1")
-    b = registry.spawn("sleep 30")
-    assert a.shell_id != b.shell_id
-
-
 # ---------------------------------------------------------------------------
 # Exit callback (the notice hook)
 # ---------------------------------------------------------------------------
@@ -805,26 +763,6 @@ def test_overlong_filter_pattern_is_rejected(registry):
     assert _wait_status(shell, "completed")
     with pytest.raises(re.error):
         registry.read(shell.shell_id, filter_pattern="x" * 600)
-
-
-def test_cap_error_is_owner_scope_honest():
-    """The cap is registry-wide, but the advice must only name shells the
-    caller can actually kill — kill_shell is owner-scoped."""
-    reg = BackgroundShellRegistry(max_shells=1)
-    try:
-        reg.spawn("sleep 30")  # main scope fills the cap
-        with pytest.raises(TooManyShellsError) as excinfo:
-            reg.spawn("sleep 30", owner="agent-1")
-        msg = str(excinfo.value)
-        assert "bash_1" not in msg, "must not advise killing another scope's shell"
-        assert "other agents" in msg
-        # The same-scope variant names the killable shell.
-        with pytest.raises(TooManyShellsError) as excinfo2:
-            reg.spawn("sleep 30")
-        assert "bash_1" in str(excinfo2.value)
-        assert "kill_shell" in str(excinfo2.value)
-    finally:
-        reg.close()
 
 
 def test_prune_evicts_by_exit_order_not_spawn_order():

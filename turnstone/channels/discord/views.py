@@ -91,7 +91,7 @@ async def _disable_buttons(interaction: discord.Interaction, label: str) -> None
 class ApprovalView:
     """Persistent view with Approve / Reject / Always Approve buttons."""
 
-    def __init__(self, bot: TurnstoneBot) -> None:
+    def __init__(self, bot: TurnstoneBot, *, part_hidden: bool = False) -> None:
         import discord
 
         self.bot = bot
@@ -100,6 +100,9 @@ class ApprovalView:
         class _View(discord.ui.View):
             def __init__(inner_self) -> None:  # noqa: N805
                 super().__init__(timeout=None)
+                if part_hidden:
+                    # Discord has no orange button; green would call it the safe choice.
+                    inner_self.approve.style = discord.ButtonStyle.secondary
 
             @discord.ui.button(
                 label="Approve",

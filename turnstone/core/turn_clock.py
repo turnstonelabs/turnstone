@@ -4,15 +4,19 @@ A model has no clock.  It learns the time from its context, and a time that is r
 request changes the prompt prefix each time the clock moves: the prompt cache misses, and models
 that bind their thinking to the prefix lose it.  So the clock is read once, when a user message or a
 tool result enters the conversation, and the time is stored with that turn
-(:class:`~turnstone.core.trajectory.TurnTime`).  Every request renders the stored value, so a turn
-sends the same bytes for as long as this module says it the same way: a change to :data:`BREAK` or
-to the wording below also changes what saved conversations send, and costs each its cache once.
+(:class:`~turnstone.core.trajectory.TurnTime`).  The operator note that the loop goes on from after
+a compaction is stored with one too, since the summary replaced every time the model had been given,
+and the notices of a wake with the wake's, whose own turn has no text for a summary to keep.
+Every request renders the stored value, so a turn sends the same bytes for as long as this module
+says it the same way: a change to :data:`BREAK` or to the wording below also changes what saved
+conversations send, and costs each its cache once.
 
 What a model sees (:func:`turnstone.core.lowering.add_times`):
 
 * a tool result closes with ``[received 2026-12-24T16:41:07-08:00, ran 3.2s]``;
-* a user turn, or a wake, that comes :data:`BREAK` or more after the last time the model was given
-  is followed by an operator note: ``Environment update: the current time is now ...``;
+* a user turn, a wake or that note, when it comes :data:`BREAK` or more after the last time the
+  model was given, is followed by an operator note: ``Environment update: the current time is now
+  ...``;
 * the system prompt says that the last of these is the current time.  It holds the time the
   workstream started and the names of the server's time zone, which stay the same when the clocks
   change.
@@ -29,6 +33,10 @@ the model has already given.
 
 The line and the note exist only in requests.  The stored text, the UI, history and exports never
 hold them.
+
+A compaction replaces the turns and their times, so the summarizer is shown when each came
+(:meth:`turnstone.core.compaction.CompactionEngine.format_message_for_summary`), and the summary
+says it for the things whose age can matter later.
 """
 
 from __future__ import annotations
@@ -90,13 +98,18 @@ def format_run_time(ran_ms: int) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}m"
 
 
-def result_line(turn_time: TurnTime) -> str:
-    """The line that closes a tool result.
+def received(turn_time: TurnTime) -> str:
+    """When a turn came, and for a tool result how long its call ran.
 
     One word for every outcome: the result itself says when a call was denied, failed or stopped.
     """
     ran = "" if turn_time.ran_ms is None else f", ran {format_run_time(turn_time.ran_ms)}"
-    return f"[received {turn_time.at}{ran}]"
+    return f"received {turn_time.at}{ran}"
+
+
+def result_line(turn_time: TurnTime) -> str:
+    """The line that closes a tool result."""
+    return f"[{received(turn_time)}]"
 
 
 def time_note(at: str) -> str:

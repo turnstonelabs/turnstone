@@ -390,9 +390,7 @@ class TestReasoningFieldReachesWireBytes:
 # both reach the attach.  Post-#832 both funnel through ``model_turn``,
 # which runs the pass itself — so these pin that each funnel still goes
 # through that seam (a call site that grew a private wire path would skip
-# it).  The sub-agent loop rides the same seam via ``_run_agent``'s
-# ``_api_call``; its assistant turns carry no ``_provider_content`` in
-# practice, so the pass no-ops there rather than being wired around.
+# it).
 # ---------------------------------------------------------------------------
 
 

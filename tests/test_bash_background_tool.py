@@ -21,7 +21,6 @@ import pytest
 from tests._proc_helpers import pid_alive as _pid_alive
 from tests._proc_helpers import poll_until as _wait_until
 from tests._session_helpers import make_session
-from turnstone.core.session import _active_shell_owner
 from turnstone.core.storage import get_storage
 
 
@@ -699,66 +698,3 @@ def test_bash_output_notes_clipped_lines_under_filter(session):
     prepared = session._prepare_bash_output("r", {"id": shell.shell_id, "filter": "zzz"})
     _cid, output = prepared["execute"](prepared)
     assert "partially visible" in output
-
-
-# ---------------------------------------------------------------------------
-# task_agent scoping
-# ---------------------------------------------------------------------------
-
-
-def test_task_agent_shells_are_owner_scoped_and_reaped(session, monkeypatch):
-    seen = {}
-
-    def fake_run_agent(agent_turns, label="task", **kwargs):
-        owner = _active_shell_owner.get()
-        seen["owner"] = owner
-        out = _start_background(session, "sleep 60", call_id="sub-bash")
-        seen["start_output"] = out
-        agent_shells = session._background_shells.shells(owner=owner)
-        seen["agent_shells"] = list(agent_shells)
-        seen["pid"] = agent_shells[0].pid if agent_shells else None
-        # The sub-agent's shell is invisible to the main scope.
-        seen["visible_to_parent"] = [s.shell_id for s in session._background_shells.shells()]
-        return "agent done"
-
-    monkeypatch.setattr(session, "_run_agent", fake_run_agent)
-    call_id, result = session._exec_task({"call_id": "task-1", "prompt": "start a server"})
-    assert "agent done" in result
-    assert seen["owner"].startswith("task_agent:task-1:")
-    assert seen["owner"] != "task-1"
-    assert seen["agent_shells"], "shell spawned inside the agent must carry its owner"
-    # Scope honesty in the start message: the sub-agent must not promise its
-    # caller a server that dies the moment it returns.
-    assert "terminated when the agent finishes" in seen["start_output"]
-    assert seen["visible_to_parent"] == []
-    assert seen["pid"] is not None
-    assert _wait_until(lambda: not _pid_alive(seen["pid"])), (
-        "sub-agent shells must be reaped when the agent finishes"
-    )
-
-
-def test_task_agent_cannot_touch_parent_shells(session, monkeypatch):
-    _start_background(session, "sleep 60", call_id="parent-bash")
-    parent_shell = _only_shell(session)
-    seen = {}
-
-    def fake_run_agent(agent_turns, label="task", **kwargs):
-        prepared = session._prepare_bash_output("r", {"id": parent_shell.shell_id})
-        seen["read_output"] = prepared["execute"](prepared)[1]
-        prepared_kill = session._prepare_kill_shell("k", {"id": parent_shell.shell_id})
-        seen["kill_output"] = prepared_kill["execute"](prepared_kill)[1]
-        return "done"
-
-    monkeypatch.setattr(session, "_run_agent", fake_run_agent)
-    session._exec_task({"call_id": "task-1", "prompt": "snoop"})
-    assert "no background shell" in seen["read_output"].lower()
-    assert "no background shell" in seen["kill_output"].lower()
-    assert _pid_alive(parent_shell.pid), "agent must not be able to kill a parent shell"
-
-
-def test_parent_scope_restored_after_task_agent(session, monkeypatch):
-    monkeypatch.setattr(session, "_run_agent", lambda *a, **k: "done")
-    session._exec_task({"call_id": "task-1", "prompt": "noop"})
-    output = _start_background(session, "sleep 30", call_id="after-task")
-    assert "bash_1" in output
-    assert _only_shell(session).owner is None

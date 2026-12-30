@@ -215,6 +215,19 @@ PENDING_SENDS_MAX = 10
 # instead).  A drift between those sites is exactly the silent-truncation
 # bug the defer contract exists to prevent.
 INTERJECTION_CAP_CHARS = 2000
+# What the queue puts at the end of a message that it cut to the cap.
+INTERJECTION_CUT_MARK = "…"
+
+
+def may_hold_cut_interjection(text: str) -> bool:
+    """Whether a message of the user's may hold one that the queue cut to its cap.
+
+    The queue keeps no record of a cut, and a cut message reaches the conversation in several
+    shapes: alone, joined with other queued ones, or behind the words of a new turn.  So this
+    doesn't look where the mark stands.  It says yes for every text that is long enough to hold
+    a cut message and has the mark anywhere, also when the user typed the mark.
+    """
+    return len(text) >= INTERJECTION_CAP_CHARS and INTERJECTION_CUT_MARK in text
 
 
 @dataclass
@@ -289,8 +302,12 @@ class Workstream:
     # Classifier reused by both interactive and coordinator managers —
     # no parallel type hierarchy.
     kind: WorkstreamKind = WorkstreamKind.INTERACTIVE
-    # Non-None for children spawned by a coordinator.
+    # Non-None for children spawned by a coordinator and for sub-agents.
     parent_ws_id: str | None = None
+    # The id of the call that started this sub-agent, in the parent's
+    # conversation; None for every other workstream. Only
+    # ``SessionManager.create`` sets it.
+    parent_call_id: str | None = None
     # The project this workstream is attached to (None = none).  Children
     # inherit the parent's project_id at spawn.
     project_id: str | None = None
@@ -367,6 +384,10 @@ class Workstream:
     # not reopen the slot until the mutation exits. Written and owner-cleared
     # atomically with the rest of the worker claim under ``_lock``.
     _worker_force_abandonable: bool = field(default=True, repr=False)
+    # Told once when the current worker slot is given up, however that
+    # happens. Claimed and cleared with the rest of the worker claim, and
+    # called under ``_lock``, so it may only wake somebody.
+    _worker_on_release: Callable[[], None] | None = field(default=None, repr=False)
     # Sends deferred while the order barrier holds (full-fidelity
     # pending entries — see :class:`_PendingSend` above), dispatched in
     # arrival order by the per-workstream drain thread when the slot
@@ -422,6 +443,11 @@ class Workstream:
     def __post_init__(self) -> None:
         if not self.name:
             self.name = f"ws-{self.id[:4]}"
+
+    @property
+    def is_sub_agent(self) -> bool:
+        """Whether a call in another conversation started this one, to do a part of its work."""
+        return self.parent_call_id is not None
 
     def note_client(self) -> None:
         """A client attached to or started work in this workstream (#988).

@@ -35,6 +35,7 @@ from tests.test_session import NullUI as SendPathUI
 from turnstone.core.compaction import (
     SummaryResult,
     accepted_turn_tokens,
+    calibrated_chars_per_token,
 )
 from turnstone.core.model_turn import (
     ModelContextLimitError,
@@ -128,8 +129,6 @@ def _ingest(result: CompletionResult, lane: ModelLane, *, cfg: Any = None) -> Mo
     return _ingest_completion(
         result,
         lane,
-        mint=None,
-        wire_id_map=None,
         acting_principal_id="user-a",
         cfg=cfg,
         wire_msgs=[],
@@ -609,6 +608,53 @@ def test_calibration_skips_a_request_replaying_a_lane_toward_the_serving_provide
         native_tokens=0,
     )
     assert session._chars_per_token == (served_chars + tool_chars) / 54_000
+
+
+def test_calibration_skips_a_request_that_carries_a_charged_lane() -> None:
+    """A lane count is the provider's own figure, not this process's count, and under
+    reasoning replay off it holds thinking the request never carried.  Subtracting it as
+    exact would leave too small a text remainder and send the ratio, and every later
+    estimate, far off, so a request that carries one teaches the ratio nothing: the
+    calibration keeps its fallback, whatever share of the count the lane is.  This pins
+    the current rule, not an invariant: a later rule that knows a lane replays whole may
+    calibrate such a request."""
+
+    def measure(message: dict[str, Any] | Turn) -> tuple[int, int, int]:
+        assert isinstance(message, dict)
+        return len(str(message["content"])), int(message.get("_fixed", 0)), 0
+
+    for lane in (29_999, 500):
+        messages = [{"role": "assistant", "content": "y" * 4_000, "_fixed": lane}]
+        assert (
+            calibrated_chars_per_token(
+                prompt_tokens=30_000,
+                messages=messages,
+                tool_def_chars=0,
+                measure=measure,
+                fallback=4.0,
+                lane_tokens=lane,
+            )
+            == 4.0
+        )
+
+
+def test_calibration_uses_exact_local_charges_as_they_are() -> None:
+    """An image's fixed figure is this process's own exact count, not a reported one, so a
+    request whose images outweigh its text still calibrates as it always did: three images
+    and 404 characters against a provider count of 3,101 divide to 4.0.  Only a reported
+    lane charge makes a request unusable as a sample."""
+
+    def measure(message: dict[str, Any] | Turn) -> tuple[int, int, int]:
+        assert isinstance(message, dict)
+        return len(str(message["content"])), int(message.get("_fixed", 0)), 0
+
+    messages = [{"role": "user", "content": "x" * 404, "_fixed": 3_000}]
+    assert (
+        calibrated_chars_per_token(
+            prompt_tokens=3_101, messages=messages, tool_def_chars=0, measure=measure, fallback=3.0
+        )
+        == 4.0
+    )
 
 
 def test_anchor_covers_the_request_and_the_turn_carries_the_appended_cost() -> None:

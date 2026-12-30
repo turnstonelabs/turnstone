@@ -112,9 +112,12 @@ conversations = sa.Table(
     # persisted twin of ``Turn.meta.extra["source_meta"]`` / the ``_source_meta``
     # side channel: ``watch_triggered`` carries ``{watch_name, command,
     # poll_count, max_polls, is_final}`` so ``/history`` can rebuild the
-    # structured watch-result card; other kinds (``user_interjection`` →
-    # ``{priority}``) ride generically and never reach a provider.
-    # Added in migration 060.
+    # structured watch-result card; other kinds ride generically.  Two of these
+    # reach a provider: the user's words in a ``user_interjection``'s
+    # ``message``, which a compaction quotes, and the ``time`` of a
+    # ``compaction_resume`` row or of a notice that woke the agent.  A third,
+    # ``in_order`` on a ``user_interjection``, decides where the Messages
+    # converter places it.  Added in migration 060.
     sa.Column("meta", sa.Text, nullable=True),
     # Stable idempotency identity for an admitted live conversation commit. A
     # retry after an ambiguous database acknowledgement can recover the original
@@ -156,10 +159,15 @@ workstreams = sa.Table(
     # turnstone.core.workstream.  Added in migration 039; coordinator entries
     # live only on the console.
     sa.Column("kind", sa.Text, nullable=False, server_default="interactive"),
-    # parent_ws_id: non-NULL for children spawned by a coordinator.  NULL for
-    # top-level workstreams (including the coordinators themselves).  See
-    # migration 039.
+    # parent_ws_id: non-NULL for children spawned by a coordinator and for
+    # sub-agents.  NULL for top-level workstreams (including the coordinators
+    # themselves).  See migration 039.
     sa.Column("parent_ws_id", sa.Text, nullable=True),
+    # parent_call_id: the mark of a sub-agent. It holds the id of the call, in the parent's
+    # conversation, that started it. NULL for every other workstream, a coordinator's children
+    # and forks included. A marked row is in no list, is deleted with its conversation and can't
+    # be opened again. Added in migration 091.
+    sa.Column("parent_call_id", sa.Text, nullable=True),
     # project_id: the project this workstream is attached to (NULL = none).
     # Resolves the ('project', project_id) recall rung; children inherit the
     # parent's project_id at spawn.  Nullable like parent_ws_id; no FK
