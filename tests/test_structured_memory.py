@@ -386,6 +386,45 @@ class TestSanitizeErrorText:
     redaction label.
     """
 
+    def test_keeps_the_reason_behind_a_name(self):
+        """A line of an error may begin with the name of a credential; the words behind it are its
+        reason."""
+        from turnstone.core.memory import sanitize_error_text
+
+        for msg in (
+            "token: expired at 12:03",
+            "password: String should have at least 8 characters",
+            "Authorization: header is missing",
+            "Traceback:\n  token: not valid before 2027\nRuntimeError: stop",
+        ):
+            assert sanitize_error_text(msg) == msg
+
+    def test_hides_one_value_behind_a_name(self):
+        """One value is no reason: by itself, after a scheme, on the next line, or as an argument."""
+        from turnstone.core.memory import sanitize_error_text
+
+        for msg in (
+            "config was:\n  user: app\n  password: hunter2-Zebra\n  port: 5432",
+            "request failed\nAuthorization: Basic hunter2-Zebra\nport: 5432",
+            "config was:\n  password: \n      hunter2-Zebra\n  port: 5432",
+            "Command '['curl', '-H', 'X-Api-Key: hunter2-Zebra', 'https://x.example:5432']' failed",
+            "Command '['curl', '-H', 'X-Api-Key: two hunter2-Zebra', 'https://x.example:5432']' failed",
+            "password: hunter2-Zebra\n    at line 3\nport: 5432",
+            "  password: hunter2-Zebra\n        user: bob\n  port: 5432",
+            "token: expired at 12:03\n    password: hunter2-Zebra\nport: 5432",
+            "token: expired at 12:03\n    Authorization: Basic hunter2-Zebra\nport: 5432",
+            "config:\n  password: \n      hunter2-Zebra\n      more words\n  port: 5432",
+            "Authorization: Basic\n    hunter2-Zebra\nport: 5432",
+            "Authorization: ApiKey hunter2-Zebra\nport: 5432",
+            "connection to server failed: host=db user=app password=hunter2-Zebra port=5432",
+            'ValueError: bad config {"client_secret": "hunter2-Zebra", "port": 5432}',
+            "token: ghp_" + "a1B2" * 9 + "hunter2-Zebra port 5432",
+        ):
+            out = sanitize_error_text(msg)
+            assert "hunter2-Zebra" not in out, msg
+            assert "5432" in out, msg
+        assert sanitize_error_text("Client(api_key=None)") == "Client(api_key=None)"
+
     def test_strips_url_userinfo(self):
         from turnstone.core.memory import sanitize_error_text
 

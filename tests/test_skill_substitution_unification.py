@@ -270,18 +270,3 @@ class TestSkillContextPlacement:
             assert all(m["role"] == "system" for m in session.system_messages)
         finally:
             session.close()
-
-    def test_agent_prefix_excludes_skill_context(self, tmp_db: str) -> None:
-        # task_agent base = the identity system block only; the parent's
-        # applied skill does NOT leak into the sub-agent prefix.
-        db = get_storage()
-        _create_skill(db, "s1", "leak-skill", "SHOULD_NOT_LEAK body")
-
-        session = make_session(skill="leak-skill")
-        try:
-            messages = session._agent_system_messages_for_capabilities(frozenset({"memory"}))
-            assert len(messages) == 1
-            assert messages[0]["role"] == "system"
-            assert "SHOULD_NOT_LEAK" not in messages[0]["content"]
-        finally:
-            session.close()

@@ -39,7 +39,6 @@ class _UI(NullUI):
     def __init__(self) -> None:
         super().__init__()
         self.aux_usage: list[dict[str, Any]] = []
-        self.task_results: list[tuple[str, bool]] = []
 
     def on_state_change(self, state: str) -> None:
         pass
@@ -47,11 +46,6 @@ class _UI(NullUI):
     def on_aux_usage(self, usage: dict[str, Any]) -> None:
         self.aux_usage.append(dict(usage))
         super().on_aux_usage(usage)
-
-    def on_tool_result(self, call_id, name, output, *, is_error=False, preview=None):
-        if name == "task_agent":
-            self.task_results.append((output, is_error))
-        super().on_tool_result(call_id, name, output, is_error=is_error, preview=preview)
 
 
 class _BrokenJsonBody(httpx2.SyncByteStream):
@@ -91,8 +85,6 @@ def _session(replies, *, surface="chat", native=False, sdk_retries=0):
     ):
         lane = session._primary_lane()
         provider = lane.provider
-        session._agent_prompt_components = ()
-        session._task_tools = []
         if native is True:
             if surface == "chat":
                 lane = replace(lane, extra_params={"web_search_options": {}})
@@ -122,13 +114,8 @@ def _invoke(session, caller):
     if caller == "main":
         session.send("Complete the work.")
         return next(turn.text for turn in reversed(session.messages) if turn.role == "assistant")
-    if caller == "task":
-        _, result = session._exec_task({"call_id": "task-response", "prompt": "Complete the work."})
-        return result
     if caller == "summary":
-        runtime = session._build_summary_runtime(
-            session._primary_lane(), continuation_overhead_tokens=0
-        )
+        runtime = session._build_summary_runtime(session._primary_lane())
         return session._compaction_engine.summarize_batch(
             "Summarize the conversation.", ["Earlier useful work."], 0, runtime
         ).text
@@ -136,7 +123,7 @@ def _invoke(session, caller):
 
 
 @pytest.mark.parametrize("surface", ["chat", "responses"])
-@pytest.mark.parametrize("caller,error", [("task", "overloaded"), ("summary", "rate-limit")])
+@pytest.mark.parametrize("caller,error", [("utility", "overloaded"), ("summary", "rate-limit")])
 def test_product_callers_recover_json_errors_without_replaying_their_operation(
     tmp_db, surface, caller, error
 ):
@@ -145,23 +132,16 @@ def test_product_callers_recover_json_errors_without_replaying_their_operation(
         assert requests[0] == requests[1]
         assert len(ui.aux_usage) == 1
         assert ui.aux_usage[0]["completion_tokens"] == 43
-        if caller == "task":
-            assert ui.task_results == [(_ANSWER, False)]
 
 
-@pytest.mark.parametrize("caller", ["task", "summary"])
+@pytest.mark.parametrize("caller", ["utility", "summary"])
 @pytest.mark.parametrize(
     "replies", [["overloaded", "empty", "death"], ["empty", "rate-limit", "overloaded"]]
 )
 def test_json_empty_and_drain_failures_share_one_allowance(tmp_db, caller, replies):
     with _session(replies) as (session, ui, requests):
-        if caller == "task":
-            result = _invoke(session, caller)
-            assert result.startswith("Task error:")
-            assert ui.task_results == [(result, True)]
-        else:
-            with pytest.raises(CompletionRecoveryError):
-                _invoke(session, caller)
+        with pytest.raises(CompletionRecoveryError):
+            _invoke(session, caller)
         assert len(requests) == 3
         assert requests[0] == requests[1] == requests[2]
         # Only the completed empty attempt has usage. Error bodies and
@@ -172,7 +152,7 @@ def test_json_empty_and_drain_failures_share_one_allowance(tmp_db, caller, repli
 
 @pytest.mark.parametrize(
     "caller,surface,native",
-    [("utility", "chat", True), ("utility", "responses", None), ("task", "chat", True)],
+    [("utility", "chat", True), ("utility", "responses", None), ("summary", "chat", True)],
 )
 def test_json_rejection_reissues_regardless_of_native_posture(tmp_db, caller, surface, native):
     """A JSON error body arrives before any stream exists, so nothing ran and

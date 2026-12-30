@@ -222,7 +222,7 @@ def test_paste_text_wiring_guard_rails() -> None:
     assert composer.index("if (uploaded > 0)") < composer.index("pasteTextToFile(text")
     assert "if (accepted !== false) e.preventDefault();" in composer
     assert "if (pending.has(info.attachment_id))" in attachments
-    assert "pending.delete(placeholderId);" in attachments
+    assert "_drop(placeholderId);" in attachments
     assert "uploading: uploading" in attachments
 
     assert "function _handleComposerPaste(" in ui_app

@@ -151,7 +151,12 @@ class PinnedTransport(httpx2.BaseTransport):
             raise ValueError("Blocked: URL has no matching screened addresses")
         self.close()
         self._url = parsed
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        # httpcore2's own answer for the port it will dial, not a copy of its rule: 2.18.2 stopped
+        # taking port 0 for the scheme's default. The guard refuses any scheme but http and https
+        # before this, so ``origin`` knows the scheme.
+        port = httpcore2.URL(
+            scheme=parsed.raw_scheme, host=parsed.raw_host, port=parsed.port
+        ).origin.port
         self._pool = httpcore2.ConnectionPool(
             ssl_context=self._ssl_context,
             network_backend=_PinnedBackend(hostname, port, addresses),

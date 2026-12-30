@@ -22,6 +22,7 @@ from turnstone.sdk.events import (
     InfoEvent,
     NodeJoinedEvent,
     NodeLostEvent,
+    NodeUpdatedEvent,
     OutputWarningEvent,
     ReasoningEvent,
     ServerEvent,
@@ -362,6 +363,27 @@ def test_node_lost_event():
     e = ClusterEvent.from_dict({"type": "node_lost", "node_id": "host2_def"})
     assert isinstance(e, NodeLostEvent)
     assert e.node_id == "host2_def"
+
+
+def test_node_updated_event_carries_the_node_record():
+    e = ClusterEvent.from_dict(
+        {
+            "type": "node_updated",
+            "node_id": "host1_abc",
+            "server_url": "http://host1:8080",
+            "max_ws": 8,
+            "reachable": False,
+            "reachable_reason": "ConnectError",
+            "version": "1.9.5",
+            "health": {"status": "degraded", "default_model": {"alias": "m", "loaded": False}},
+            "aggregate": {"total_tokens": 10},
+        }
+    )
+    assert isinstance(e, NodeUpdatedEvent)
+    assert (e.node_id, e.server_url, e.max_ws) == ("host1_abc", "http://host1:8080", 8)
+    assert (e.reachable, e.reachable_reason, e.version) == (False, "ConnectError", "1.9.5")
+    assert e.health["default_model"] == {"alias": "m", "loaded": False}
+    assert e.aggregate == {"total_tokens": 10}
 
 
 def test_health_changed_event_carries_the_node_verdict():

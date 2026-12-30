@@ -92,7 +92,8 @@
        - color-mix always uses `in srgb`, never `oklch`/`oklab`
        - --warn stays ≤88; 90-130 is the yellow-green "puke" band
        - --ok hue stays ≥145; below tips toward teal in dark
-       - approve UI uses the --ok family (green), NOT --warn
+       - approve UI uses the --ok family (green), NOT --warn; the one
+         exception is --warn-fill, where redaction hides part of the call
      ======================================================================== */
   --accent-h: 75;
 
@@ -122,6 +123,10 @@
      token, written out, so a retune of --warn can't drag chip ink with it;
      in light, --warn itself is only 3.3:1 on the pale tint. */
   --warn-text: oklch(0.7 0.13 80);
+  /* An orange for fills and borders, with dark text on the fill: a question
+     with a hidden part.  One value for both themes: darkened for the light
+     one, as --warn is, an orange turns brown.  Never a text colour. */
+  --warn-fill: oklch(0.77 0.16 58);
   --err: oklch(0.68 0.17 25);
   --err-soft: oklch(0.29 0.07 25);
   --err-fill: oklch(0.56 0.17 25); /* darker filled red for .risk.crit */

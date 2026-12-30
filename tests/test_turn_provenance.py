@@ -20,6 +20,7 @@ from tests._session_helpers import (
     replace_session_lane,
     scripted_chat_client,
     seam_provider,
+    untimed_meta,
 )
 from turnstone.console.coordinator_client import _serialize_messages
 from turnstone.core.export import export_workstream
@@ -275,7 +276,7 @@ def test_tool_rows_record_the_same_principal_as_their_assistant_turn(tmp_db: str
         session.send("run the probe", acting_user_id="user-alice")
 
     assert _provenance(session.messages[-1])["acting_principal_id"] == "user-alice"
-    assert json.loads(tool_meta["call-audit"]) == {"acting_principal": "user-alice"}
+    assert untimed_meta(tool_meta["call-audit"]) == {"acting_principal": "user-alice"}
 
 
 def test_utility_completion_stamps_snapshotted_acting_principal(tmp_db: str) -> None:

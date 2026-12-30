@@ -101,6 +101,7 @@ const pane = {
   scrollToBottom() {},
   removeEmptyState() {},
   _handleAgentCompaction() {},
+  _host: { onState() {} },
 };
 """
     if kind == "interactive":
@@ -816,6 +817,7 @@ const pane = {
   },
       _relinkAgentCards() {},
       _markAgentStepExceptional() { return false; },
+      _isOwnResult() { return true; },
       _streamEl() { return null; },
   isNearBottom() { return false; },
   scrollToBottom() {},

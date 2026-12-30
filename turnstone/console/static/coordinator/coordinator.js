@@ -38,11 +38,14 @@ import {
   buildConvRow,
   attachConvFullCall,
   convCallSummaryEnd,
-  convKeyBelongsToControl,
+  convQuestionsMoved,
+  wireConvAnswer,
+  pressConvAnswer,
   convFocusIsFree,
   buildConvVerdict,
   buildConvWarning,
   buildConvActions,
+  buildConvHiddenWarning,
   buildConvStatus,
   buildConvResult,
   buildConvApprovalPreview,
@@ -611,47 +614,28 @@ function createCoordinatorPane(root, wsId, opts) {
     },
     { signal: rootListeners.signal },
   );
-  // Approval keyboard shortcuts (designer P2 — the console twin of the
-  // interactive.js fix): when a tool-batch is awaiting approval, route the
-  // card's kbd hints (Enter approve / D deny / Shift+A approve-all) to the
-  // resolve path.  Pane-owned on `root`, no global handler.  A focus guard lets
-  // the composer / any input keep its own keys; _currentPendingBatch skips a
-  // batch whose actions are already disabled (the in-flight double-fire guard).
-  // No feedback field here (unlike interactive), so no feedback special-case.
+  // Keys that answer a pending batch (the console twin of interactive.js), on
+  // its head and its buttons only: D and Escape deny, Enter on the head approves
+  // (on a button it is the button's own), and Shift+A approves all.  That one
+  // counts on the two buttons that approve, where _focusBatchPrimary never puts
+  // the focus.  Any other character is the first one of a message, except "?",
+  // which opens the help.  Pane-owned on `root`, no global handler.  While an
+  // answer is on its way the buttons are disabled, so no key fires twice.
   root.addEventListener(
     "keydown",
     function (e) {
-      const ae = document.activeElement;
-      if (
-        ae &&
-        (ae.tagName === "TEXTAREA" ||
-          ae.tagName === "INPUT" ||
-          ae.isContentEditable)
-      )
-        return;
-      // The status-bar chip is a button inside root: Enter on it must reach
-      // its own click (reveal), never the approve arm below — and the
-      // preventDefault there would swallow that click outright.
-      if (ae && ae === sbApprovalEl) return;
-      // Enter on any other focused control runs that control (on Deny it
-      // denies), and Escape on a full call or "show all" does nothing: neither
-      // resolves the batch from there.  D and Shift+A still do.
-      if (convKeyBelongsToControl(e.key, ae)) return;
-      // Ignore browser/OS accelerators (Cmd+D bookmark, Ctrl+D, Alt+D) — only bare
-      // keys + Shift+A resolve, else a stray accelerator silently denies the batch.
+      const batch = e.target.closest(".conv-batch--pending");
+      const head = e.target.closest(".conv-batch-head");
+      const button = e.target.closest(".conv-btn");
+      if (!batch || !(head || button)) return;
+      // Browser/OS accelerators (Cmd+D bookmark, Ctrl+D, Alt+D) are not answers.
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const batch = _currentPendingBatch();
-      if (!batch) return;
-      if (e.key === "Enter") {
-        e.preventDefault();
-        _resolveBatchAction(batch, true, false);
-      } else if (e.key === "Escape" || e.key.toLowerCase() === "d") {
-        e.preventDefault();
-        _resolveBatchAction(batch, false, false);
-      } else if (e.shiftKey && e.key.toLowerCase() === "a") {
-        e.preventDefault();
-        _resolveBatchAction(batch, true, true);
-      }
+      const roles = { d: "deny", escape: "deny" };
+      if (head) roles.enter = "approve";
+      else if (e.shiftKey && button.dataset.role !== "deny") roles.a = "always";
+      const role = roles[e.key.toLowerCase()];
+      if (!role && /^[^\s?]$/.test(e.key)) composer.inputEl.focus();
+      pressConvAnswer(e, batch.querySelector(".conv-actions"), role);
     },
     { signal: rootListeners.signal },
   );
@@ -2002,6 +1986,7 @@ function createCoordinatorPane(root, wsId, opts) {
       ? "Always approve " + alwaysNames.join(", ")
       : "";
     return buildConvActions({
+      items,
       kbd: { approve: "⏎", deny: "D", always: "⇧A" },
       alwaysLabel,
       onApprove: () => _resolveBatchAction(batch, true, false),
@@ -2054,13 +2039,12 @@ function createCoordinatorPane(root, wsId, opts) {
     });
   }
 
-  // The tool-batch currently awaiting an approval decision (for the keyboard
-  // shortcuts and the status-bar chip): the last --pending .conv-batch with a
-  // still-pending row whose actions aren't already disabled — i.e. not
-  // mid-resolve, so a key never double-fires.  The class check matters: a
+  // The tool-batch currently awaiting an approval decision (for the status-bar
+  // chip): the last --pending .conv-batch with a still-pending row whose actions
+  // aren't already disabled — i.e. not mid-resolve.  The class check matters: a
   // resolved batch keeps its rows' data-needs-approval (only _refreshRowStatus
   // clears it) and its status pill has no button, so without it a resolved
-  // batch outranked an older still-pending one and a key 409'd on a stale id.
+  // batch outranked an older still-pending one.
   function _currentPendingBatch() {
     const batches = messagesEl.querySelectorAll(".conv-batch");
     for (let i = batches.length - 1; i >= 0; i--) {
@@ -2069,7 +2053,7 @@ function createCoordinatorPane(root, wsId, opts) {
       if (!b.querySelector('.conv-row[data-needs-approval="1"][data-call-id]'))
         continue;
       const btn = b.querySelector(".conv-actions button");
-      if (btn && btn.disabled) continue; // mid-resolve — don't double-fire
+      if (btn && btn.disabled) continue; // mid-resolve
       return b;
     }
     return null;
@@ -2099,13 +2083,13 @@ function createCoordinatorPane(root, wsId, opts) {
     );
   }
 
-  // Chip click: bring the batch the keyboard shortcuts act on into view and
-  // focus its HEAD, not its primary action — a "show me" click must never
-  // arm Space on Approve.  A deny verdict landing later still moves focus
-  // from the head to Deny (_focusBatchPrimary); an approve verdict leaves it.
-  // Falls back to any --pending batch (all mid-resolve) so the click never
-  // lands on nothing while the chip is showing.  The head focus uses
-  // preventScroll internally, so the smooth scroll keeps the viewport.
+  // Chip click: bring the current batch into view and focus its HEAD, not its
+  // primary action — a "show me" click must never arm Space on Approve.  A deny
+  // verdict landing later still moves focus from the head to Deny
+  // (_focusBatchPrimary); an approve verdict leaves it.  Falls back to any
+  // --pending batch (all mid-resolve) so the click never lands on nothing while
+  // the chip is showing.  The head focus uses preventScroll internally, so the
+  // smooth scroll keeps the viewport.
   function _revealPendingApproval() {
     const batch =
       _currentPendingBatch() ||
@@ -2174,41 +2158,35 @@ function createCoordinatorPane(root, wsId, opts) {
     batch.removeAttribute("aria-label");
     const actions = batch.querySelector(".conv-actions");
     if (actions) actions.replaceWith(_buildStatusPill(opts));
+    convQuestionsMoved();
+    // The next question can have the focus.
+    const head = batch.querySelector(".conv-batch-head");
+    if (head === document.activeElement) head.blur();
     if (activeBatch === batch) activeBatch = null;
     _syncApprovalChip();
   }
 
-  // A verdict moves focus to the action it recommends only from no one:
-  // nothing holds focus (or only the page, this pane's transcript, or its
-  // root or the section around it) and the pane is following.  Focus anyone
-  // holds (a control in the transcript, the composer, a field in another
-  // pane) stays put, or their next key would decide the batch, and a
-  // transcript scrolled back is not pulled down.  One move protects instead:
-  // a deny verdict moves focus to Deny from this batch's own head or actions
-  // (where the status-bar chip or an earlier verdict put it), so Enter there
-  // denies.  Nothing moves focus onto Approve from where someone put it.
+  // A pending batch takes focus only from no one: nothing holds it (or only the
+  // page, this pane's transcript, or its root or the section around it) and the
+  // pane is following.  Focus anyone holds (a control in the transcript, the
+  // composer, a field in another pane) stays put, or their next key would decide
+  // the batch, and a transcript scrolled back is not pulled down.  It goes to
+  // the batch's head, never onto Approve: there a space bar meant to scroll
+  // would run the call.  One move protects: a deny verdict moves focus to Deny,
+  // also from this batch's own head or actions (where its arrival, the
+  // status-bar chip or a person put it), so Enter there denies.
   function _focusBatchPrimary(batch, prefer) {
-    if (!batch) return;
-    const role = prefer === "deny" ? "deny" : "approve";
-    const btn = batch.querySelector(
-      '.conv-actions button[data-role="' + role + '"]',
-    );
-    if (!btn) return;
+    const head = batch.querySelector(".conv-batch-head");
+    const deny = batch.querySelector('.conv-actions [data-role="deny"]');
+    if (!deny) return;
     const ae = document.activeElement;
     const following = scrollFollow.isFollowing();
-    if (convFocusIsFree(ae, root, messagesEl)) {
-      if (!following) return;
-    } else {
-      const head = batch.querySelector(".conv-batch-head");
-      const actions = batch.querySelector(".conv-actions");
-      const ownCard =
-        (head && head.contains(ae)) || (actions && actions.contains(ae));
-      if (role !== "deny" || !ownCard) return;
-    }
-    try {
-      btn.focus({ preventScroll: !following });
-    } catch (_) {
-      /* noop */
+    const free = convFocusIsFree(ae, root, messagesEl);
+    if (free && !following) return;
+    if (prefer !== "deny") {
+      if (free) focusConvBatchHead(batch);
+    } else if (free || head.contains(ae) || deny.parentNode.contains(ae)) {
+      deny.focus({ preventScroll: !following });
     }
   }
 
@@ -2579,9 +2557,9 @@ function createCoordinatorPane(root, wsId, opts) {
       cycleId: cycleId || "",
     });
     const firstPending = list.find((it) => it.needs_approval);
-    if (batch && firstPending && firstPending.call_id) {
+    if (batch && firstPending) {
       const cached = judgeVerdicts.get(firstPending.call_id);
-      if (cached) _focusBatchPrimary(batch, cached.recommendation);
+      _focusBatchPrimary(batch, cached && cached.recommendation);
     }
   }
 
@@ -3362,9 +3340,7 @@ function createCoordinatorPane(root, wsId, opts) {
           const entry = toolRows.get(ev.call_id);
           if (entry) {
             _appendVerdictLineTo(entry.row, judgeVerdicts.get(ev.call_id));
-            // Focus the construct's primary action once the verdict
-            // gives the reviewer context to act on — judge=deny defaults
-            // focus to Deny, otherwise Approve.
+            // Enter on the batch denies once the judge says so.
             if (entry.batch.classList.contains("conv-batch--pending")) {
               _focusBatchPrimary(entry.batch, ev.recommendation);
             }
@@ -3459,9 +3435,8 @@ function createCoordinatorPane(root, wsId, opts) {
         break;
       }
       case "compaction":
-        // The standalone coordinator viewer does not project task-agent
-        // sub-trajectories into nested cards. Never mis-render their transient
-        // model-context work as a durable coordinator transcript compaction.
+        // A sub-agent's compaction is work in its own conversation. Never
+        // mis-render it as a durable coordinator transcript compaction.
         if ((ev.target || "workstream") === "task_agent") break;
         // Context-compaction lifecycle — the shared reducer
         // (conversation.applyCompactionEvent) is the one state machine for
@@ -4008,7 +3983,16 @@ function createCoordinatorPane(root, wsId, opts) {
     }
     const shown = buildConvApprovalPreview(item);
     if (shown) sub.appendChild(shown);
+    if (item.error) sub.appendChild(_refusalLine(item));
     return sub;
+  }
+
+  // Why a call won't run, whatever the answer to those beside it.
+  function _refusalLine(item) {
+    const line = document.createElement("div");
+    line.className = "approval-policy-block";
+    line.textContent = "\u26d4 " + convShownText(item.error).text;
+    return line;
   }
 
   // Loading-state placeholder rendered while the bulk fetch is
@@ -4056,13 +4040,15 @@ function createCoordinatorPane(root, wsId, opts) {
     if (!detail || !Array.isArray(detail.items) || detail.items.length === 0) {
       return null;
     }
-    const items = detail.items;
-    // Pill + body display follow the highest-risk item; tool-name
-    // summary still leads with item[0] (envelope-level approve resolves
-    // them all so leading with [0] keeps the operator's mental model
-    // anchored on "what the LLM dispatched first").
+    // The calls that wait for an answer lead: the block shows its first call
+    // above the buttons and folds the others away.
+    const asks = (it) => !!it.needs_approval && !it.error;
+    const asked = detail.items.filter(asks);
+    const items = [...asked, ...detail.items.filter((it) => !asks(it))];
+    // Pill + body display follow the highest-risk item of those that can run.
     const primary = items[0];
-    const severityItem = maxSeverityItem(items);
+    const runs = items.filter((it) => !it.error);
+    const severityItem = maxSeverityItem(runs.length ? runs : items);
     const judge = severityItem.judge_verdict || null;
     const heuristic = severityItem.heuristic_verdict || null;
     const verdict = judge || heuristic;
@@ -4072,14 +4058,15 @@ function createCoordinatorPane(root, wsId, opts) {
     // pill would contradict that. Only the judge-tier upgrade is
     // genuinely pending; the heuristic itself is already final.
     const judgePending = !!detail.judge_pending && !verdict;
-    // Tool-policy denial detection — any item with .error set and
-    // !needs_approval is server-blocked. Drives a banner instead of
-    // buttons (clicking either would no-op since the call won't run).
-    const policyBlocked = items.some((it) => it.error && !it.needs_approval);
+    // Nothing here can be answered: the calls were refused before anybody was
+    // asked. Drives a banner instead of buttons.
+    const policyBlocked = !asked.length && items.some((it) => it.error);
     const judgeUnavailable = !verdict && !judgePending && !policyBlocked;
 
     const block = document.createElement("div");
     block.className = "approval-block";
+    block.dataset.question =
+      child.ws_id + "/" + (detail.cycle_id || detail.call_id);
     block.setAttribute("role", "region");
     block.setAttribute(
       "aria-label",
@@ -4090,6 +4077,16 @@ function createCoordinatorPane(root, wsId, opts) {
           ? convShownText(primary.header).text
           : items.length + " tool calls"),
     );
+
+    if (detail.asked_by) {
+      // A sub-agent of the child asks. Its name is the start of its task, in
+      // the words of a model.
+      const who = document.createElement("div");
+      who.className = "approval-summary";
+      const name = convShownText(detail.asked_by).text.replaceAll('"', "'");
+      who.textContent = 'Asked by a sub-agent: "' + name + '"';
+      block.appendChild(who);
+    }
 
     // Header line: pill + tool name(s) + tier:model
     const header = document.createElement("div");
@@ -4174,19 +4171,8 @@ function createCoordinatorPane(root, wsId, opts) {
 
     block.appendChild(header);
 
-    // Tool-policy denial: server-side policy already blocked at least
-    // one call in the envelope; render a banner instead of buttons
-    // (clicking either would no-op since the call won't run).
     if (policyBlocked) {
-      const banner = document.createElement("div");
-      banner.className = "approval-policy-block";
-      const denied = items.find((it) => it.error && !it.needs_approval);
-      banner.textContent =
-        "\u26d4 " +
-        (denied && denied.error
-          ? convShownText(denied.error).text
-          : "blocked by tool policy");
-      block.appendChild(banner);
+      block.appendChild(_refusalLine(items.find((it) => it.error)));
       return block;
     }
 
@@ -4222,10 +4208,11 @@ function createCoordinatorPane(root, wsId, opts) {
         reasonLine.appendChild(text);
         block.appendChild(reasonLine);
       }
-      // Auto-expand for high/crit risk, recommendation=deny, or a
-      // long preview (>4 lines) \u2014 the plan's \u00a7Frontend visual design
-      // auto-expand rule. Operator sees the full context by default
-      // at the moment they most need it.
+      // Auto-expand for high/crit risk, recommendation=deny, a long
+      // preview (>4 lines) \u2014 the plan's \u00a7Frontend visual design
+      // auto-expand rule \u2014 or several calls that one Approve answers.
+      // Operator sees the full context by default at the moment they
+      // most need it.
       const risk = ((verdict && verdict.risk_level) || "").toLowerCase();
       const rec = (verdict && verdict.recommendation) || "";
       const previewLines = primary.preview
@@ -4238,7 +4225,8 @@ function createCoordinatorPane(root, wsId, opts) {
         risk === "crit" ||
         risk === "critical" ||
         rec === "deny" ||
-        longPreview;
+        longPreview ||
+        asked.length > 1;
       if (evidence.length > 0 || longReasoning || items.length > 1) {
         const disclosure = document.createElement("details");
         disclosure.className = "approval-disclosure";
@@ -4290,6 +4278,8 @@ function createCoordinatorPane(root, wsId, opts) {
     // Preview \u2014 what's actually being run for the primary item.
     const shown = buildConvApprovalPreview(primary);
     if (shown) block.appendChild(shown);
+    const warning = buildConvHiddenWarning(items);
+    if (warning) block.appendChild(warning);
 
     // Action row: Deny + Approve.  Buttons are addEventListener-bound
     // (not inline onclick) since the row is dynamically created and
@@ -4305,12 +4295,10 @@ function createCoordinatorPane(root, wsId, opts) {
     approveBtn.type = "button";
     approveBtn.className = "act primary sm";
     approveBtn.textContent = "Approve";
-    denyBtn.addEventListener("click", () =>
-      submitChildApproval(child.ws_id, detail, false, denyBtn, approveBtn),
-    );
-    approveBtn.addEventListener("click", () =>
-      submitChildApproval(child.ws_id, detail, true, denyBtn, approveBtn),
-    );
+    const answer = (approved) => () =>
+      submitChildApproval(child.ws_id, detail, approved, denyBtn, approveBtn);
+    wireConvAnswer(denyBtn, answer(false));
+    wireConvAnswer(approveBtn, answer(true));
     actions.appendChild(denyBtn);
     actions.appendChild(approveBtn);
     block.appendChild(actions);
@@ -4554,6 +4542,19 @@ function createCoordinatorPane(root, wsId, opts) {
     else target.focus({ preventScroll: true });
   }
 
+  // Both ways to paint the tree end here, so it doesn't matter how a question
+  // came or went: by an event, the bulk fetch, an answer or a closed child.  A
+  // repaint with the same questions holds no answer back.
+  let _paintedQuestions = "";
+  function _noteQuestions() {
+    const painted = Array.from(
+      childrenTreeEl.querySelectorAll("[data-question]"),
+      (block) => block.dataset.question,
+    ).join();
+    if (painted !== _paintedQuestions) convQuestionsMoved();
+    _paintedQuestions = painted;
+  }
+
   function _renderChildrenNow() {
     const focusKey = _captureRowFocusKey(childrenTreeEl);
     childrenTreeEl.setAttribute("aria-busy", "false");
@@ -4605,6 +4606,7 @@ function createCoordinatorPane(root, wsId, opts) {
     // (see ``pendingApprovalIds`` near the cache definition) so this
     // is O(1) per render rather than an O(N) walk over the cache.
     _refreshChildrenCount();
+    _noteQuestions();
     _restoreRowFocus(childrenTreeEl, focusKey);
   }
 
@@ -4624,6 +4626,7 @@ function createCoordinatorPane(root, wsId, opts) {
       const focusKey = _captureRowFocusKey(row);
       const replacement = renderChildRow(entry);
       row.replaceWith(replacement);
+      _noteQuestions();
       const obs = _getChildObserver();
       if (obs) {
         // Release the detached row from the persistent observer — this is

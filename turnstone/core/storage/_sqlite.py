@@ -126,10 +126,13 @@ from turnstone.core.storage._utils import (
     HEURISTIC_RULE_MUTABLE as _HEURISTIC_RULE_MUTABLE,
 )
 from turnstone.core.storage._utils import (
+    HISTORY_COMPACTION_NOTE_EXCLUSION_SQL as _HISTORY_NOTE_EXCL_SQL,
+)
+from turnstone.core.storage._utils import (
     HISTORY_CONTEXT_EXCLUSION_SQL as _HISTORY_EXCL_SQL,
 )
 from turnstone.core.storage._utils import (
-    HISTORY_CREATING_EXCLUSION_SQL as _HISTORY_CREATING_EXCL_SQL,
+    HISTORY_HIDDEN_EXCLUSION_SQL as _HISTORY_HIDDEN_EXCL_SQL,
 )
 from turnstone.core.storage._utils import (
     HISTORY_VISIBILITY_SCOPE_SQL as _HISTORY_SCOPE_SQL,
@@ -181,11 +184,14 @@ from turnstone.core.storage._utils import (
 )
 from turnstone.core.storage._utils import (
     acquire_memory_index_snapshot_on_connection,
+    admit_sub_agent_on_connection,
     build_memory_scope_or_clause,
     clone_workstream_transaction,
+    delete_workstreams_on_connection,
     find_orphan_conversations,
     get_watch_snapshot_on_connection,
     listed_project_predicate,
+    lock_sub_agents_on_connection,
     memory_index_health_inputs_on_connection,
     parse_checkpoint_watermark,
     prepare_attachment_commit,
@@ -203,6 +209,7 @@ from turnstone.core.storage._utils import (
     stamp_conversation_change,
     structured_memory_exact_scope_predicate,
     structured_memory_filter_scope_predicate,
+    tool_call_ids_on_connection,
 )
 from turnstone.core.storage._utils import (
     assert_single_default_persona as _assert_single_default_persona,
@@ -636,9 +643,10 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 raise
 
     def list_message_senders(self, ws_id: str) -> list[str]:
-        # DISTINCT on the raw meta blob: a user row's meta carries only
-        # {"sender": ...}, so distinct blobs ≈ distinct senders and the JSON
-        # parse (shared, backend-neutral) runs on a handful of rows.
+        # DISTINCT on the raw meta blob folds rows stored before user rows
+        # carried a time.  Later rows are all distinct, so the JSON parse
+        # (shared, backend-neutral) reads one small blob per message; a session
+        # asks once per load.
         with self._conn() as conn:
             rows = conn.execute(
                 sa.select(conversations.c.meta)
@@ -650,6 +658,10 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 )
             ).fetchall()
         return senders_from_user_meta(meta for (meta,) in rows)
+
+    def list_tool_call_ids(self, ws_id: str) -> set[str]:
+        with self._conn() as conn:
+            return tool_call_ids_on_connection(conn, ws_id)
 
     def save_messages_bulk(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
@@ -710,7 +722,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             conn.commit()
 
     def _conversation_rows(
-        self, ws_id: str, limit: int | None
+        self, ws_id: str, limit: int | None, *, attachments: bool = True
     ) -> tuple[list[tuple[Any, ...]], dict[int, list[dict[str, Any]]] | None]:
         """Fetch a ws's conversation rows + resolved attachment map.
 
@@ -753,13 +765,13 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                     .order_by(conversations.c.id)
                 ).fetchall()
 
-        attachments = self._resolve_row_attachments(rows)
+        resolved = self._resolve_row_attachments(rows) if attachments else None
         # Keep the trailing raw ref-list on canonical Turn loads. The
         # reconstruction layer stores it in wire-invisible TurnMeta so a fork
         # can retain the exact source refs even if source deletion wins before
         # the separate blob-materialization query.
         msg_rows = [tuple(r) for r in rows]
-        return msg_rows, (attachments or None)
+        return msg_rows, (resolved or None)
 
     def load_messages(
         self,
@@ -768,10 +780,11 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
-        msg_rows, attachments = self._conversation_rows(ws_id, limit)
+        msg_rows, resolved = self._conversation_rows(ws_id, limit, attachments=attachments)
         return _reconstruct_messages(
-            msg_rows, ws_id, attachments, repair=repair, include_compaction=include_compaction
+            msg_rows, ws_id, resolved, repair=repair, include_compaction=include_compaction
         )
 
     def load_message_turns(self, ws_id: str, *, checkpointed: bool = True) -> list[Turn]:
@@ -948,22 +961,24 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
     ) -> int:
         """Delete one conversation tail; caller owns the writer transaction."""
         return _delete_messages_after_core(
-            conn, ws_id, keep_count, pre_delete=self._delete_fts_tail
+            conn, ws_id, keep_count, pre_delete=self._delete_fts_entries
         )
 
-    def _delete_fts_tail(self, conn: sa.engine.Connection, ws_id: str, cutoff_id: Any) -> None:
-        """Remove FTS5 entries first (external content table doesn't auto-sync)."""
+    def _delete_fts_entries(
+        self, conn: sa.engine.Connection, messages: sa.ColumnElement[bool]
+    ) -> None:
+        """Remove the FTS5 entries of *messages* first (external content table doesn't
+        auto-sync).
+
+        Only those with text have one. Each entry taken out that never went in lowers the
+        index's own count of its rows, and once that runs out the statement fails.
+        """
         if not self._fts5_available:
             return
+        index = sa.table("conversations_fts", sa.column("rowid"))
+        with_text = sa.select(conversations.c.id).where(messages, conversations.c.content != "")
         try:
-            conn.execute(
-                sa.text(
-                    "DELETE FROM conversations_fts WHERE rowid IN "
-                    "(SELECT id FROM conversations "
-                    " WHERE ws_id = :ws_id AND id >= :cutoff_id)"
-                ),
-                {"ws_id": ws_id, "cutoff_id": cutoff_id},
-            )
+            conn.execute(sa.delete(index).where(index.c.rowid.in_(with_text)))
         except Exception:
             self._fts5_available = False
 
@@ -1024,7 +1039,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                         "FROM workstreams w "
                         "WHERE EXISTS "
                         "  (SELECT 1 FROM conversations c WHERE c.ws_id = w.ws_id) "
-                        "AND w.state != 'creating' "
+                        "AND w.state != 'creating' AND w.parent_call_id IS NULL "
                         "ORDER BY w.updated DESC LIMIT :limit"
                     ),
                     {"limit": limit},
@@ -1134,6 +1149,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 sa.select(workstreams.c.ws_id).where(
                     workstreams.c.ws_id.like(alias_or_id + "%"),
                     workstreams.c.state != "creating",
+                    workstreams.c.parent_call_id.is_(None),
                 )
             ).fetchall()
             if len(rows) == 1:
@@ -1480,6 +1496,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
         persona: str | None = None,
         fork_reservation_token: str = "",
         required_node_id: str | None = None,
+        parent_call_id: str | None = None,
     ) -> bool:
         now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
         # Kind validation at the storage edge — third of three layers
@@ -1507,6 +1524,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             "skill_version": skill_version,
             "kind": norm_kind,
             "parent_ws_id": norm_parent,
+            "parent_call_id": parent_call_id,
             "project_id": norm_project,
             "persona": norm_persona,
             "created": now,
@@ -1518,6 +1536,11 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             ~sa.exists().where(channel_routes.c.ws_id == ws_id)
         )
         with self._conn() as conn:
+            if parent_call_id is not None:
+                # Own the writer slot from before the look at the parent, so that no
+                # delete comes between it and the insert.
+                conn.execute(sa.text("BEGIN IMMEDIATE"))
+                admit_sub_agent_on_connection(conn, parent_ws_id, parent_call_id)
             result = conn.execute(
                 sa.insert(workstreams).prefix_with("OR IGNORE").from_select(list(values), source)
             )
@@ -1658,48 +1681,14 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             conn.commit()
 
     def _delete_workstream_on_connection(self, conn: Any, ws_id: str) -> bool:
-        """Delete one row and dependents inside the caller's transaction."""
-        # Refcount GC over every referenced blob (content-addressed ids are
-        # global, so a deduped blob may be shared with another workstream —
-        # decrement, don't blanket-delete by ws_id).  Blobs that hit 0 are
-        # pruned; any still referenced elsewhere survive.
-        referenced = conn.execute(
-            sa.select(conversations.c.attachments).where(
-                sa.and_(
-                    conversations.c.ws_id == ws_id,
-                    conversations.c.attachments.is_not(None),
-                )
-            )
-        ).fetchall()
-        ref_ids: list[str] = []
-        for (refs,) in referenced:
-            ref_ids.extend(_parse_attachment_refs(refs))
+        """Delete one row, its dependents and its sub-agents inside the caller's transaction."""
+        deleted, ref_ids = delete_workstreams_on_connection(
+            conn,
+            [ws_id, *lock_sub_agents_on_connection(conn, ws_id)],
+            pre_delete=self._delete_fts_entries,
+        )
         release_attachment_refs(conn, ref_ids)
-        conn.execute(sa.delete(conversations).where(conversations.c.ws_id == ws_id))
-        conn.execute(
-            sa.delete(memory_index_snapshots).where(memory_index_snapshots.c.ws_id == ws_id)
-        )
-        conn.execute(
-            sa.delete(structured_memories).where(
-                structured_memories.c.scope == "workstream",
-                structured_memories.c.scope_id == ws_id,
-            )
-        )
-        conn.execute(sa.delete(workstream_config).where(workstream_config.c.ws_id == ws_id))
-        conn.execute(sa.delete(workstream_overrides).where(workstream_overrides.c.ws_id == ws_id))
-        # Null-out parent_ws_id on children before dropping the row —
-        # otherwise a deleted coordinator leaves orphaned pointers and
-        # ``list_workstreams(parent_ws_id=<deleted>)`` keeps returning
-        # ghost-parented rows.  Cheaper than a schema-level FK with
-        # ON DELETE SET NULL and avoids rewriting the workstreams
-        # table on SQLite.
-        conn.execute(
-            sa.update(workstreams)
-            .where(workstreams.c.parent_ws_id == ws_id)
-            .values(parent_ws_id=None)
-        )
-        result = conn.execute(sa.delete(workstreams).where(workstreams.c.ws_id == ws_id))
-        return bool(result.rowcount > 0)
+        return ws_id in deleted
 
     def delete_workstream(self, ws_id: str, *, lease: LeaseFence | None = None) -> bool:
         with self._conn() as conn:
@@ -1935,6 +1924,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
         parent_ws_id: str | None = None,
         kind: WorkstreamKind | str | None = None,
         user_id: str | None = None,
+        include_sub_agents: bool = False,
     ) -> list[Any]:
         with self._conn() as conn:
             q = (
@@ -1973,6 +1963,8 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 q = q.where(workstreams.c.kind == WorkstreamKind(kind).value)
             if user_id is not None:
                 q = q.where(workstreams.c.user_id == user_id)
+            if not include_sub_agents:
+                q = q.where(workstreams.c.parent_call_id.is_(None))
             q = q.where(workstreams.c.state != "creating")
             return list(conn.execute(q).fetchall())
 
@@ -1992,6 +1984,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
             q = (
                 sa.select(workstreams.c.state, sa.func.count())
                 .where(workstreams.c.state != "creating")
+                .where(workstreams.c.parent_call_id.is_(None))
                 .group_by(workstreams.c.state)
             )
             if parent_ws_id is not None:
@@ -2020,6 +2013,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 .select_from(workstreams)
                 .where(workstreams.c.created >= since)
                 .where(workstreams.c.state != "creating")
+                .where(workstreams.c.parent_call_id.is_(None))
             )
             if parent_ws_id is not None:
                 q = q.where(workstreams.c.parent_ws_id == parent_ws_id)
@@ -2049,10 +2043,11 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
         # SQL, not post-filtered in Python, so limit/offset pagination stays
         # honest — a page never silently shrinks because hidden rows were
         # fetched then dropped.
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_HIDDEN_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
+        scope_params: dict[str, Any] = {"own_ws": exclude_ws_id or ""}
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
-        scope_params: dict[str, Any] = {"scope_user": user_id} if user_id is not None else {}
+            scope_params["scope_user"] = user_id
         if exclude_ws_id is not None:
             scope_sql += _HISTORY_EXCL_SQL
             # exclude_after=None → never compacted → the whole ws is live
@@ -2105,10 +2100,11 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
 
     def search_history_recent(self, limit: int = 20, *, user_id: str | None = None) -> list[Any]:
         capped = min(limit, 100)
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_HIDDEN_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
+        scope_params = {"own_ws": ""}
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
-        scope_params = {"scope_user": user_id} if user_id is not None else {}
+            scope_params["scope_user"] = user_id
         with self._conn() as conn:
             return list(
                 conn.execute(
@@ -4555,6 +4551,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                     workstreams.c.project_id,
                     workstreams.c.persona,
                     workstreams.c.required_node_id,
+                    workstreams.c.parent_call_id,
                     live_lease_node_id("sqlite"),
                 ).where(workstreams.c.ws_id.in_(clean))
             ).fetchall()
@@ -4576,8 +4573,9 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 "project_id": r[13],
                 "persona": r[14],
                 "required_node_id": r[15],
+                "parent_call_id": r[16],
                 # Owner-lease routing hint: the live holder's node, or None.
-                "lease_node_id": r[16],
+                "lease_node_id": r[17],
             }
             out[r[0]] = item
         return out
@@ -6707,6 +6705,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 .where(
                     workstreams.c.project_id == project_id,
                     workstreams.c.state != "creating",
+                    workstreams.c.parent_call_id.is_(None),
                 )
                 .order_by(workstreams.c.updated.desc())
             ).fetchall()
@@ -6738,6 +6737,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 )
                 .where(
                     workstreams.c.project_id == project_id,
+                    workstreams.c.parent_call_id.is_(None),
                     conversations.c.attachments.is_not(None),
                 )
                 .order_by(conversations.c.id)

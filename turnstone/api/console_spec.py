@@ -255,7 +255,10 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "Cluster SSE event stream",
         description="Server-Sent Events stream for real-time cluster updates. "
         "First event is a 'snapshot' with full cluster state, followed by "
-        "node_joined, node_lost, cluster_state, ws_created, ws_closed, ws_rename events.",
+        "incremental events including node_joined, node_lost, node_updated (a node's "
+        "snapshot entry without its workstreams, sent when its health, reachability or "
+        "version changes; its aggregate, server_url and max_ws are as of that moment), "
+        "cluster_state, ws_created, ws_closed, ws_unloaded and ws_rename.",
         tags=["Streaming"],
     ),
     # --- Auth ---

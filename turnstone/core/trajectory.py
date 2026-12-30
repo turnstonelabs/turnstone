@@ -18,7 +18,9 @@ inline part by point-lookup against the blob store, via :func:`resolve_attachmen
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -55,6 +57,21 @@ class EffectStatus(StrEnum):
     UNKNOWN = "unknown"  # stopped mid-flight; may or may not have acted
     PARTIAL = "partial"  # ran part-way
     ROLLED_BACK = "rolled_back"  # ran, then reverted
+
+
+class EarlyFinish(StrEnum):
+    """What ended a turn before it was done; a turn that ended by itself has none.
+
+    Rides ``TurnMeta.extra["finish"]`` and the row's private metadata.  :mod:`child_report
+    <turnstone.core.child_report>` reads it, so that a parent never takes such a reply of its
+    child for an answer.  Never sent to the model or shown in a public projection.
+    """
+
+    LENGTH = "length"  # the reply was cut at the model's output limit
+    FILTERED = "content_filter"  # a content filter stopped the reply
+    BROKEN_OFF = "broken_off"  # the provider ended the reply early for a reason of its own
+    STOPPED = "cancelled"  # a Stop broke off the reply, or the call this tool result answers
+    PAUSED = "paused"  # the model had been asked to wrap up for a compaction, and stopped here
 
 
 @dataclass(slots=True)
@@ -110,6 +127,36 @@ def native_tokens_from(raw: object) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw <= NATIVE_TOKENS_CAP:
         return raw
     return 0
+
+
+FINISH_META_KEY = "finish"
+# What a Stop leaves at the end of the reply it broke off, or alone when no word had come yet.  The
+# model reads it in its own history.
+STOPPED_REPLY_NOTE = "[generation cancelled before completion]"
+
+
+# Some providers' own words for an early end, beside ``length`` and ``content_filter``.  A word that
+# isn't listed leaves no mark, because a server can have its own word for a normal end as well.
+_EARLY_FINISH_REASONS = {
+    "model_context_window_exceeded": EarlyFinish.LENGTH,
+    "sensitive": EarlyFinish.FILTERED,
+    "abort": EarlyFinish.BROKEN_OFF,
+    "aborted": EarlyFinish.BROKEN_OFF,
+    "insufficient_system_resource": EarlyFinish.BROKEN_OFF,
+    "network_error": EarlyFinish.BROKEN_OFF,
+    "pause_turn": EarlyFinish.BROKEN_OFF,
+    "repetition": EarlyFinish.BROKEN_OFF,
+}
+
+
+def early_finish_from(raw: object) -> EarlyFinish | None:
+    """Read a stored mark, or a provider's finish reason: ``None`` for any but an early one."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        return _EARLY_FINISH_REASONS.get(raw) or EarlyFinish(raw)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +220,65 @@ class TurnProvenance:
         )
 
 
+TURN_TIME_META_KEY = "time"
+# Longer than any call can run, so a corrupt stored value is dropped instead of rendered.
+_RAN_MS_CAP = 10**12
+# The one shape a stored time may have.  It is rendered into requests, so a value that does not
+# match, whatever put it there, is dropped rather than sent.  A hand-written TZ can have seconds in
+# its offset.
+_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?[+-]\d{2}:\d{2}(?::\d{2})?")
+
+
+def iso_time_or_empty(raw: object) -> str:
+    """*raw* when it is a real ISO 8601 time with a numeric offset, else ``""``."""
+    if not isinstance(raw, str) or not _ISO_TIME.fullmatch(raw):
+        return ""
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError:  # the right shape, but no such day or hour
+        return ""
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class TurnTime:
+    """When a turn entered the conversation, read once and stored with it.
+
+    ``at`` is the wall-clock time with its offset, kept as text: a request renders the stored
+    text, so it sends the same bytes on any node and in any time zone.  ``ran_ms`` is how long a
+    tool call executed, without the wait for its own approval or for a worker (a task agent's
+    includes the approvals its steps waited for); ``None`` when nothing measured it.
+    Rides ``TurnMeta.extra[TURN_TIME_META_KEY]``; :mod:`turnstone.core.turn_clock` reads the
+    clock and says what a request shows.
+    """
+
+    at: str
+    ran_ms: int | None = None
+
+    def to_meta(self) -> dict[str, str | int]:
+        """Return the JSON-safe metadata object."""
+        meta: dict[str, str | int] = {"at": self.at}
+        if self.ran_ms is not None:
+            meta["ran_ms"] = self.ran_ms
+        return meta
+
+    @classmethod
+    def from_meta(cls, raw: Any) -> TurnTime | None:
+        """Decode a stored time; ``None`` for anything this class did not write.
+
+        A run time that does not decode is dropped alone: the time itself still holds.
+        """
+        if not isinstance(raw, dict):
+            return None
+        at = iso_time_or_empty(raw.get("at"))
+        if not at:
+            return None
+        ran_ms = raw.get("ran_ms")
+        if isinstance(ran_ms, int) and not isinstance(ran_ms, bool) and 0 <= ran_ms <= _RAN_MS_CAP:
+            return cls(at=at, ran_ms=ran_ms)
+        return cls(at=at)
+
+
 @dataclass(slots=True)
 class ToolCall:
     """A client (locally-executed) tool call.  Server-side tool calls live in
@@ -202,7 +308,11 @@ class ProviderNative:
 
 @dataclass(slots=True)
 class TurnMeta:
-    """Sidecar metadata: never reaches the wire, never read by the lowering layer.
+    """Sidecar metadata: the object itself never reaches the wire.
+
+    Lowering tells the model two of its values: a shared workstream's ``"sender"`` and the turn's
+    ``"time"`` (:data:`TURN_TIME_META_KEY`).  A compaction quotes two more in its summary, the words
+    of a ``user_interjection`` and the turns in ``"said"``.  Nothing else here is model-visible.
 
     ``event_id`` is the per-ws SSE ``Last-Event-ID`` resume cursor;
     ``commit_key`` is the storage idempotency identity used only to reconcile a
@@ -213,9 +323,15 @@ class TurnMeta:
     ``conversations.meta`` column, surfaced to the FE for per-kind rendering) and
     ``"attachments_meta"`` (display metadata for by-reference attachments) and
     ``"provenance"`` (the immutable model alias / backend id / registry
-    generation / acting-principal tuple captured by the successful attempt) and, on
+    generation / acting-principal tuple captured by the successful attempt) and
+    ``"finish"`` (what ended the turn early, see :class:`EarlyFinish`) and, on
     ASSISTANT turns, ``"native_tokens"`` (the provider-native lane's replay cost, see
-    :data:`NATIVE_TOKENS_META_KEY`).
+    :data:`NATIVE_TOKENS_META_KEY`) and, on TOOL turns, ``"agent_ws_id"`` (the sub-agent
+    that the call ran).
+    Two keys live in memory only, for the compactions of one run: ``"said"`` (what the user said, as
+    turns: all that a summary quotes, a sub-agent's task in front, or on an ASSISTANT turn that they
+    refused its calls) and ``"comment"`` (a USER turn typed with an approval, which adds to the
+    message before it).
     Storage-backed canonical loads also carry ``"storage_attachment_ids"`` (the
     raw ordered row ref-list used only to make fork retention fail-closed) and,
     on TOOL turns, ``"acting_principal"`` (the principal whose turn executed
@@ -279,6 +395,25 @@ class Turn:
             return None
 
     @property
+    def agent_ws_id(self) -> str:
+        """The sub-agent that this TOOL turn's call ran, or ``""``.
+
+        A page finds the sub-agent and its steps by this id, never by the call's: some servers
+        number the calls of every reply from ``call_0``.  The model doesn't see it."""
+        raw = self.meta.extra.get("agent_ws_id")
+        return raw if isinstance(raw, str) else ""
+
+    @property
+    def early_finish(self) -> EarlyFinish | None:
+        """What ended this turn before it was done, or ``None`` for one that ended by itself."""
+        return early_finish_from(self.meta.extra.get(FINISH_META_KEY))
+
+    @property
+    def time(self) -> TurnTime | None:
+        """When this turn entered the conversation, or ``None`` for one stored without a time."""
+        return TurnTime.from_meta(self.meta.extra.get(TURN_TIME_META_KEY))
+
+    @property
     def native_tokens(self) -> int:
         """Tokens the provider-native lane costs when replayed to its producer, or 0.
 
@@ -293,8 +428,11 @@ class Turn:
 
     # -- construction helpers (blunt the wrapping cost of uniform block content) --
     @classmethod
-    def user(cls, text: str) -> Turn:
-        return cls(Role.USER, (TextBlock(text),))
+    def user(cls, text: str, *, turn_time: TurnTime | None = None) -> Turn:
+        meta = TurnMeta()
+        if turn_time is not None:
+            meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
+        return cls(Role.USER, (TextBlock(text),), meta=meta)
 
     @classmethod
     def assistant(
@@ -319,10 +457,13 @@ class Turn:
         *,
         is_error: bool = False,
         effect_status: EffectStatus | None = None,
+        turn_time: TurnTime | None = None,
     ) -> Turn:
         meta = TurnMeta()
         if effect_status is not None:
             meta.extra["effect_status"] = effect_status.value
+        if turn_time is not None:
+            meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
         return cls(
             Role.TOOL,
             (TextBlock(text),) if text else (),
@@ -451,6 +592,10 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
     pv = msg.get("_preview")
     if pv:
         meta.extra["preview"] = pv
+    # The sub-agent that ran for the call, for the frontend as well.
+    agent = msg.get("_agent_ws_id")
+    if agent:
+        meta.extra["agent_ws_id"] = agent
     # Per-message sender identity for shared workstreams (who actually sent this
     # user turn). Wire-invisible side channel — folded into the model-visible
     # content at :meth:`ChatSession._prepare_wire_messages` only when the
@@ -459,6 +604,9 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
     sndr = msg.get("_sender")
     if sndr:
         meta.extra["sender"] = sndr
+    turn_time = TurnTime.from_meta(msg.get("_time"))
+    if turn_time is not None:
+        meta.extra[TURN_TIME_META_KEY] = turn_time.to_meta()
     stable_client_send_ids = sanitize_client_send_ids(msg.get("_client_send_ids"))
     if stable_client_send_ids:
         meta.extra["client_send_ids"] = stable_client_send_ids
@@ -468,6 +616,9 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
     native_tokens = native_tokens_from(msg.get("_native_tokens"))
     if native_tokens:
         meta.extra[NATIVE_TOKENS_META_KEY] = native_tokens
+    early_finish = early_finish_from(msg.get("_finish"))
+    if early_finish is not None:
+        meta.extra[FINISH_META_KEY] = early_finish.value
 
     return Turn(
         role=role,
@@ -484,11 +635,11 @@ def turn_from_dict(msg: dict[str, Any]) -> Turn:
 def assistant_meta_envelope(turn: Turn) -> dict[str, Any]:
     """The well-known keys an ASSISTANT turn persists in its row's ``meta`` column.
 
-    The producing call's provenance and the native lane's replay cost travel together: the
-    builder the live save path and the atomic fork clone use, mirrored on the read side by
-    the storage decoder, so a key added here reaches both copies of a turn's row.  Rows
-    written without a native lane by construction (a cancelled partial reply, a compaction
-    summary marker) persist their provenance by hand and do not pass through here.
+    The producing call's provenance, the native lane's replay cost and what ended the reply
+    early travel together: the builder the live save paths and the atomic fork clone use,
+    mirrored on the read side by the storage decoder, so a key added here reaches every copy
+    of a turn's row.  A compaction summary marker is no reply; it persists its provenance by
+    hand and does not pass through here.
     """
     envelope: dict[str, Any] = {}
     provenance = TurnProvenance.from_meta(turn.meta.extra.get(PROVENANCE_META_KEY))
@@ -496,6 +647,8 @@ def assistant_meta_envelope(turn: Turn) -> dict[str, Any]:
         envelope[PROVENANCE_META_KEY] = provenance.to_meta()
     if turn.native_tokens:
         envelope[NATIVE_TOKENS_META_KEY] = turn.native_tokens
+    if turn.early_finish is not None:
+        envelope[FINISH_META_KEY] = turn.early_finish.value
     return envelope
 
 
@@ -537,9 +690,14 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
     pv = turn.meta.extra.get("preview")
     if pv:
         msg["_preview"] = pv
+    if turn.agent_ws_id:
+        msg["_agent_ws_id"] = turn.agent_ws_id
     sndr = turn.meta.extra.get("sender")
     if sndr:
         msg["_sender"] = sndr
+    turn_time = turn.meta.extra.get(TURN_TIME_META_KEY)
+    if turn_time:
+        msg["_time"] = turn_time
     client_send_ids = turn.meta.extra.get("client_send_ids")
     if isinstance(client_send_ids, list) and client_send_ids:
         msg["_client_send_ids"] = list(client_send_ids)
@@ -548,6 +706,8 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
         msg["_provenance"] = provenance.to_meta()
     if turn.native_tokens:
         msg["_native_tokens"] = turn.native_tokens
+    if turn.early_finish is not None:
+        msg["_finish"] = turn.early_finish.value
     return msg
 
 
@@ -559,30 +719,6 @@ def dicts_from_turns(turns: list[Turn]) -> list[dict[str, Any]]:
     return [turn_to_dict(t) for t in turns]
 
 
-def last_assistant_text(turns: Sequence[Turn]) -> str | None:
-    """Text of the most recent assistant turn with non-blank text.
-
-    The SALVAGE walk (partial-work recovery): assistant turns that said
-    nothing quotable — tool-call-only, all-reasoning, or whitespace-only
-    — are skipped, so the caller recovers the last SUBSTANTIVE assistant
-    text, or ``None`` when the trajectory has none.  A same-named
-    dict-row walk with DIFFERENT deliberate semantics lives in
-    ``console/coordinator_client._last_assistant_text`` (skips
-    list-content rows, tri-state return for its storage try/except) —
-    a substantiveness-rule change here does not reach it, and vice
-    versa; keep both docstrings pointing at each other.  Skipping means an
-    empty final turn falls back to an EARLIER turn's text, which is
-    exactly what salvage wants and exactly what a final-answer read must
-    NOT do — callers reporting "the final say" (an analyst diagnosis, an
-    eval's final_content) should read the last assistant turn directly
-    instead of using this walk.
-    """
-    for t in reversed(turns):
-        if t.role is Role.ASSISTANT and t.text.strip():
-            return t.text
-    return None
-
-
 def final_assistant_text(turns: Sequence[Turn]) -> str:
     """The LAST assistant turn's text, stripped — ``""`` when the
     trajectory has no assistant turn or its final say was empty
@@ -591,7 +727,6 @@ def final_assistant_text(turns: Sequence[Turn]) -> str:
     The FINAL-SAY read (optimizer analyst diagnosis, eval final_content):
     NO walk-back — an empty final say reports empty, never replaced by an
     earlier turn's mid-loop narration presented as the conclusion.
-    Salvage wants the opposite walk: :func:`last_assistant_text`.
     """
     return next((t.text for t in reversed(turns) if t.role is Role.ASSISTANT), "").strip()
 

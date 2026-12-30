@@ -1297,7 +1297,13 @@ class TestOutputBudget:
         judge.evaluate("payload", call_id="c1")
         assert sent["max_tokens"] == 9000
 
-    def test_model_limit_applies_without_a_setting_and_bounds_the_others(self) -> None:
+    def test_without_a_store_the_settings_default_applies_and_the_model_limit_bounds_it(
+        self,
+    ) -> None:
+        judge, _binding_, sent = self._judge(max_output=64_000)
+        judge.evaluate("payload", call_id="c1")
+        assert sent["max_tokens"] == 32_768
+
         judge, _binding_, sent = self._judge(max_output=8000)
         judge.evaluate("payload", call_id="c1")
         assert sent["max_tokens"] == 8000

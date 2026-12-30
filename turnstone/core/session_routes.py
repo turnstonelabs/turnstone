@@ -47,6 +47,7 @@ from turnstone.core.node_affinity import NodeAffinityError
 from turnstone.core.session_manager import (
     CloseOutcome,
     SessionCapacityError,
+    SubAgentFinishedError,
     WorkstreamAlreadyExistsError,
 )
 from turnstone.core.session_replay import session_replay_preamble
@@ -513,7 +514,7 @@ class SessionEndpointConfig:
     # (alias_or_id) -> canonical_id_or_None. When set, the lifted
     # ``open`` body resolves the path-param ws_id through this
     # callable before any storage lookup. Interactive wires
-    # :func:`turnstone.core.memory.resolve_workstream` so user-friendly
+    # :func:`turnstone.server._resolve_open_target` so user-friendly
     # aliases ("my-debug-ws") map to canonical hex ids. Coord wires
     # ``None`` — coord uses hex ids only.
     open_resolve_alias: AliasResolver | None = None
@@ -1522,7 +1523,7 @@ def make_cancel_handler(
         # attributed sweep; an incompatible custom UI is logged without
         # weakening the workstream cancel itself.
         try:
-            session.cancel()
+            session.cancel(auth_user_id(request))
         except Exception:
             log.debug("ws.cancel.session_failed ws=%s", ws_id[:8], exc_info=True)
         try:
@@ -2588,7 +2589,7 @@ async def _open_or_refusal(
         # Off the event loop: opening builds a session, takes the owner lease
         # and can retire a stopped copy here.
         return await asyncio.to_thread(mgr.open_with_outcome, ws_id, refuse_closed=refuse_closed)
-    except NodeAffinityError as exc:
+    except (NodeAffinityError, SubAgentFinishedError) as exc:
         return JSONResponse(exc.as_dict(), status_code=exc.status_code)
     except (WorkstreamLeaseHeldError, WorkstreamLeaseLostError) as exc:
         # Open on another node: the 409 names the holder. The console
@@ -2778,7 +2779,7 @@ def make_open_handler(
         # Optional alias resolution. Interactive lets callers pass
         # user-friendly aliases; coord skips this entirely.
         if cfg.open_resolve_alias is not None:
-            resolved = cfg.open_resolve_alias(ws_id)
+            resolved = await asyncio.to_thread(cfg.open_resolve_alias, ws_id)
             if not resolved:
                 return JSONResponse({"error": cfg.not_found_label}, status_code=404)
             ws_id = resolved
@@ -4721,16 +4722,15 @@ def _resume_cursor_and_trim(
     can_replay = getattr(ui, "can_replay_from", None)
     if not callable(can_replay):
         return messages, None
-    resulted: set[str] = {
-        str(m.get("tool_call_id"))
-        for m in messages
-        if m.get("role") == "tool" and m.get("tool_call_id")
-    }
     # Locate the trailing assistant tool-call turn (break at the first
     # one from the end — mirrors project_history_messages' #610 gate) and
     # whether it still has an unresolved tool_call (an in-flight orphan).
+    # Only the results after it are its own: some servers repeat their ids.
     orphan_idx: int | None = None
+    resulted: set[str] = set()
     for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "tool":
+            resulted.add(str(messages[i].get("tool_call_id")))
         tcs = messages[i].get("tool_calls")
         if tcs:
             has_orphan = any(
@@ -5290,29 +5290,6 @@ def make_history_handler(cfg: SessionEndpointConfig) -> Handler:
                 messages = await asyncio.to_thread(
                     project_history_messages, to_project, awaiting_approval
                 )
-                # Task-agent recall: attach each task_agent tool_call's stashed
-                # sub-trajectory (projected step items) so the client's
-                # ``replayHistory`` can rebuild the collapsible card.  Live
-                # in-memory session only — a cold/closed ws, or an entry evicted
-                # past the LRU cap, has none, so the card renders the flat parent
-                # record ("not retained"), never a fabricated 0-step card.
-                # [[HYPOTHESIS]] an unobserved sub-trajectory is unknown, not none.
-                get_traj = getattr(getattr(live_session, "ui", None), "get_agent_trajectory", None)
-                if get_traj is not None:
-                    for msg in messages:
-                        for tc in msg.get("tool_calls") or ():
-                            # Only task_agent calls ever stash — skip the rest so
-                            # we don't take the agent-state lock once per tool_call
-                            # on a long history for ids that can never match.
-                            if tc.get("name") != "task_agent":
-                                continue
-                            steps = get_traj(tc.get("id") or "")
-                            # Attach only a well-formed, non-empty list — the
-                            # ``get_agent_trajectory`` contract is ``list | None``,
-                            # and the guard keeps a malformed result out of the
-                            # JSON payload (a non-list can't be serialized).
-                            if isinstance(steps, list) and steps:
-                                tc["agent_steps"] = steps
             except Exception:
                 # This pipeline is the public-schema and privacy boundary, not
                 # optional decoration. Raw reconstructed rows may carry
@@ -5336,14 +5313,17 @@ def make_history_handler(cfg: SessionEndpointConfig) -> Handler:
         # scrub remains defense in depth for any future canonical projection
         # that preserves an input mapping. Provenance can carry an acting
         # principal id, so that key must always fail closed.
-        # The native lane's replay cost is an estimator input the projection
-        # already leaves out; the pop keeps this list honest for the same
+        # The native lane's replay cost is an estimator input, a turn's time is for
+        # requests, and what ended a turn early is for the child report; the projection
+        # already leaves all three out, and the pops keep this list honest for the same
         # future-projection case.
         for message in messages:
             message.pop("_commit_key", None)
             message.pop("_pending_durability", None)
             message.pop("_provenance", None)
             message.pop("_native_tokens", None)
+            message.pop("_time", None)
+            message.pop("_finish", None)
         return messages, cursor, load_failed, handoff_token, storage_fallback
 
     return history
@@ -5582,15 +5562,16 @@ def make_detail_handler(cfg: SessionEndpointConfig) -> Handler:
         # (``pending_approval`` + ``pending_approval_details``) are
         # always present in the response: a UI that doesn't expose
         # ``serialize_pending_approval_details`` (CLI / channel
-        # adapters) reports ``False`` / ``[]`` for them.  The
-        # ``_pending_approval`` lookup is asserted as ``dict`` (its
-        # only real production shape — the oldest-cycle view kept by
-        # ``SessionUIBase``) so a MagicMock-based unit test or other
-        # non-dict sentinel doesn't trip the path.
+        # adapters) reports ``False`` / ``[]`` for them.  The oldest
+        # question, this workstream's or a sub-agent's below it, is
+        # asserted as ``dict`` (a card is its only real production
+        # shape) so a MagicMock-based unit test or other non-dict
+        # sentinel doesn't trip the path.
         pending_approval = False
         pending_approval_details: list[dict[str, Any]] = []
         ui = ws.ui
-        pending_raw = getattr(ui, "_pending_approval", None) if ui is not None else None
+        find_question = getattr(ui, "find_approval_cycle", None)
+        pending_raw = find_question() if callable(find_question) else None
         if isinstance(pending_raw, dict):
             pending_approval = True
             # Full per-cycle list — parallel task agents can have
@@ -6448,9 +6429,10 @@ def make_send_handler(cfg: SessionEndpointConfig) -> Handler:
             )
 
         if not ok:
-            if ws._closed:
+            if ws._closed or getattr(session_now, "_queue_closed", False) is True:
                 # ``send`` refused because the workstream closed between our
-                # resolution and the dispatch — a ``queue_full`` here would
+                # resolution and the dispatch, or is a sub-agent that closes
+                # now that its work is done — a ``queue_full`` here would
                 # tell the client to retry a workstream whose very next
                 # resolution 404s.  Mirror the resolution miss instead.
                 return JSONResponse({"error": cfg.not_found_label}, status_code=404)

@@ -109,6 +109,8 @@ export interface AgentContextEvent {
   parent_call_id: string;
   prompt_tokens: number;
   context_window: number;
+  /** The sub-agent right below this workstream that the event comes from; absent on its own. */
+  agent_ws_id?: string;
 }
 
 export interface StateChangeEvent {
@@ -119,6 +121,8 @@ export interface StateChangeEvent {
 export interface ToolInfoEvent {
   type: "tool_info";
   items: Array<Record<string, unknown>>;
+  /** The sub-agent right below this workstream that the event comes from; absent on its own. */
+  agent_ws_id?: string;
 }
 
 /** One approval CYCLE awaiting the operator.  Several can be outstanding
@@ -134,6 +138,12 @@ export interface ApproveRequestEvent {
   cycle_id?: string;
   items: Array<Record<string, unknown>>;
   judge_pending?: boolean;
+  /** The sub-agent right below this workstream that asks, or through which one further down
+   *  does.  Each item then has a `step_call_id`, the call that runs the one who asks. */
+  agent_ws_id?: string;
+  /** The start of its task, if a sub-agent asks, even one further down
+   *  than `agent_ws_id`. */
+  asked_by?: string;
 }
 
 /** A specific approval cycle resolved; `cycle_id`/`call_ids` identify
@@ -150,6 +160,8 @@ export interface ApprovalResolvedEvent {
   always?: boolean;
   cycle_id?: string;
   call_ids?: string[];
+  /** The sub-agent right below this workstream that the event comes from; absent on its own. */
+  agent_ws_id?: string;
 }
 
 export interface ToolResultEvent {
@@ -164,12 +176,17 @@ export interface ToolResultEvent {
   effect_status?: string;
   /** Monotonic accepted-row identity; present for projection-capable clients. */
   _event_id?: number;
+  /** The sub-agent whose step this is, or, on the accepted row of the call that
+   *  ran one, that sub-agent. */
+  agent_ws_id?: string;
 }
 
 export interface ToolOutputChunkEvent {
   type: "tool_output_chunk";
   call_id: string;
   chunk: string;
+  /** The sub-agent right below this workstream that the event comes from; absent on its own. */
+  agent_ws_id?: string;
 }
 
 export interface StatusEvent {
@@ -226,6 +243,8 @@ export interface CompactionEvent {
   target?: "workstream" | "task_agent";
   /** Present when target is `task_agent`; keys the nested task card. */
   parent_call_id?: string;
+  /** The sub-agent right below this workstream that the event comes from; absent on its own. */
+  agent_ws_id?: string;
   /** Correlates every event of one compaction attempt. */
   compaction_id?: number;
   /**
@@ -347,6 +366,11 @@ export interface NodeLostEvent {
   node_id: string;
 }
 
+/** A node's health, reachability or version changed: its snapshot entry, minus workstreams. */
+export type NodeUpdatedEvent = Omit<ClusterSnapshotNode, "workstreams"> & {
+  type: "node_updated";
+};
+
 export interface ClusterStateEvent {
   type: "cluster_state";
   ws_id: string;
@@ -398,6 +422,7 @@ export interface ClusterSnapshotEvent {
 export type ClusterEvent =
   | NodeJoinedEvent
   | NodeLostEvent
+  | NodeUpdatedEvent
   | ClusterStateEvent
   | ClusterWsCreatedEvent
   | ClusterWsClosedEvent

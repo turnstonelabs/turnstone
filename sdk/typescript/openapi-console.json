@@ -464,7 +464,7 @@
         "tags": [
           "Streaming"
         ],
-        "description": "Server-Sent Events stream for real-time cluster updates. First event is a 'snapshot' with full cluster state, followed by node_joined, node_lost, cluster_state, ws_created, ws_closed, ws_rename events.",
+        "description": "Server-Sent Events stream for real-time cluster updates. First event is a 'snapshot' with full cluster state, followed by incremental events including node_joined, node_lost, node_updated (a node's snapshot entry without its workstreams, sent when its health, reachability or version changes; its aggregate, server_url and max_ws are as of that moment), cluster_state, ws_created, ws_closed, ws_unloaded and ws_rename.",
         "responses": {
           "200": {
             "description": "Success"
@@ -9795,6 +9795,11 @@
             "title": "Reachable",
             "type": "boolean"
           },
+          "reachable_reason": {
+            "default": "",
+            "title": "Reachable Reason",
+            "type": "string"
+          },
           "health": {
             "additionalProperties": true,
             "title": "Health",
@@ -9954,6 +9959,11 @@
             "title": "Reachable",
             "type": "boolean"
           },
+          "reachable_reason": {
+            "default": "",
+            "title": "Reachable Reason",
+            "type": "string"
+          },
           "metadata": {
             "items": {
               "$ref": "#/components/schemas/NodeMetadataEntry"
@@ -10035,6 +10045,11 @@
             "default": true,
             "title": "Reachable",
             "type": "boolean"
+          },
+          "reachable_reason": {
+            "default": "",
+            "title": "Reachable Reason",
+            "type": "string"
           },
           "version": {
             "default": "",
@@ -13179,7 +13194,7 @@
         "type": "object"
       },
       "McpSkippedTool": {
-        "description": "A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema.\n\n``reason`` names the field of the input schema that is wrong and what is wrong with it.",
+        "description": "A tool a server lists that its catalog leaves out.\n\n``reason`` names the field of the input schema that is not valid JSON Schema and what is wrong\nwith it, or says why a question about a call couldn't show the tool's name.",
         "properties": {
           "name": {
             "title": "Name",
@@ -16741,6 +16756,24 @@
             "title": "Judge Pending",
             "type": "boolean"
           },
+          "agent_ws_id": {
+            "default": "",
+            "description": "The sub-agent right below this workstream that asks, or through which one further down does. Empty for the workstream's own question. A sub-agent can ask for a tool that the workstream doesn't have.",
+            "title": "Agent Ws Id",
+            "type": "string"
+          },
+          "parent_call_id": {
+            "default": "",
+            "description": "The ``task_agent`` call that this sub-agent runs for.",
+            "title": "Parent Call Id",
+            "type": "string"
+          },
+          "asked_by": {
+            "default": "",
+            "description": "The start of its task, if a sub-agent asks, at whichever level below. Empty when the workstream itself does.",
+            "title": "Asked By",
+            "type": "string"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/PendingApprovalItem"
@@ -16758,6 +16791,18 @@
           "call_id": {
             "default": "",
             "title": "Call Id",
+            "type": "string"
+          },
+          "parent_call_id": {
+            "default": "",
+            "description": "The ``task_agent`` call of this workstream whose sub-agent asks, if one does.",
+            "title": "Parent Call Id",
+            "type": "string"
+          },
+          "step_call_id": {
+            "default": "",
+            "description": "For a sub-agent further down: the call, as this workstream names it, that runs the one who asks.",
+            "title": "Step Call Id",
             "type": "string"
           },
           "header": {

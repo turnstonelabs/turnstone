@@ -52,6 +52,49 @@
   z-index: 10;
 }
 
+/* The tab of a finished sub-agent: a line that says so in place of the input
+   line, with the button that goes on in a copy.  It takes no files. */
+.pane-finished {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  flex-shrink: 0;
+  padding: 10px 14px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--hair-2);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.pane-finished > span {
+  flex: 1 1 220px;
+}
+.pane-finished-draft {
+  flex-basis: 100%;
+  max-height: 6.75em; /* four lines and a half: there is more */
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+.pane-finished .sh-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.pane--sub-agent.pane-drop-target {
+  outline: none;
+}
+.pane--sub-agent.pane-drop-target::after {
+  content: none;
+}
+@media (max-width: 700px) {
+  .pane-finished .sh-btn {
+    flex: 1 1 100%;
+    min-height: 44px; /* WCAG 2.5.5 touch target */
+  }
+}
+
 /* No embedded pane header — name / persona / state are shown by the tab + rail
    (Workspaces), so the conversation reclaims the full pane height.  The slim
    header + kind-tag rules were removed here when the embedded header was

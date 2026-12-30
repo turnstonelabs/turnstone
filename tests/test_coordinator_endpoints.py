@@ -3206,6 +3206,7 @@ def test_cluster_inspect_coordinator_self_path(storage):
     assert body["persisted"]["kind"] == "coordinator"
     # The console holds this coordinator's lease; the holder is a routing hint only.
     assert "lease_node_id" not in body["persisted"]
+    assert "parent_call_id" not in body["persisted"]
     # Live is populated from the manager snapshot (pending_approval key signals
     # we went through the coordinator branch, not the node-fetch branch).
     assert body["live"] is not None

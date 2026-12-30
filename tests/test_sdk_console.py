@@ -273,6 +273,64 @@ async def test_workstreams():
 
 
 @pytest.mark.anyio
+async def test_snapshot_keeps_each_nodes_reachable_reason():
+    transport = _mock_transport(
+        {
+            "GET /v1/api/cluster/snapshot": _json_response(
+                {
+                    "nodes": [
+                        {
+                            "node_id": "n1",
+                            "reachable": False,
+                            "reachable_reason": "ConnectError",
+                            "health": {"status": "ok", "backend": {"status": "up"}},
+                            "workstreams": [],
+                        }
+                    ],
+                    "overview": {"nodes": 1},
+                    "timestamp": 1.0,
+                }
+            )
+        }
+    )
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as hc:
+        client = AsyncTurnstoneConsole(httpx_client=hc)
+        resp = await client.snapshot()
+    assert resp.nodes[0].reachable_reason == "ConnectError"
+    assert resp.nodes[0].health["backend"] == {"status": "up"}
+
+
+@pytest.mark.anyio
+async def test_nodes_and_node_detail_keep_reachable_reason():
+    transport = _mock_transport(
+        {
+            "GET /v1/api/cluster/nodes": _json_response(
+                {
+                    "nodes": [
+                        {"node_id": "n1", "reachable": False, "reachable_reason": "HTTP 403"}
+                    ],
+                    "total": 1,
+                }
+            ),
+            "GET /v1/api/cluster/node/n1": _json_response(
+                {
+                    "node_id": "n1",
+                    "reachable": False,
+                    "reachable_reason": "HTTP 403",
+                    "workstreams": [],
+                }
+            ),
+        }
+    )
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as hc:
+        client = AsyncTurnstoneConsole(httpx_client=hc)
+        listed = await client.nodes()
+        detail = await client.node_detail("n1")
+    assert listed.nodes[0].reachable_reason == "HTTP 403"
+    assert (detail.reachable, detail.reachable_reason) == (False, "HTTP 403")
+
+
+@pytest.mark.anyio
 async def test_node_detail():
     transport = _mock_transport(
         {

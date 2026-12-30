@@ -670,11 +670,10 @@ fetcher; the User-Agent still identifies Turnstone. As in browsers, each hop is
 judged by its own URL, so an https page redirecting to plain http sends none on
 the http hop. ``Sec-Fetch-User`` stays unset: ``?1`` asserts a user-activated
 navigation, and this fetcher cannot tell whether a person approved the call
-(task agents and auto-approval run it unattended). ``Sec-Fetch-Site: none``
-says no site initiated the request, which holds for a tool call, and
-resource-isolation policies, as usually written, admit a request without
-Fetch Metadata as well, so the header grants nothing that omitting it would
-not.
+(auto-approval runs it unattended). ``Sec-Fetch-Site: none`` says no site
+initiated the request, which holds for a tool call, and resource-isolation
+policies, as usually written, admit a request without Fetch Metadata as well,
+so the header grants nothing that omitting it would not.
 """
 
 
@@ -754,6 +753,7 @@ def fetch_with_ssrf_guard(
     TLS verification. It never resolves that hostname again to connect.
     Proxy-routed requests are refused because a proxy could resolve the
     destination independently; ``NO_PROXY`` exclusions can connect directly.
+    Only http and https URLs are fetched, on every hop.
 
     The permission is also revoked the moment the chain leaves that network.
     Once any hop resolves PUBLIC, private hops are refused for the rest of the
@@ -791,6 +791,12 @@ def fetch_with_ssrf_guard(
             except httpx2.InvalidURL:
                 screen = UrlScreen(AddressLane.NEVER, f"Blocked: malformed URL ({current})", False)
                 raise UrlBlockedError(screen, hop) from None
+            if parsed.scheme not in ("http", "https"):
+                # A redirect can name any scheme. The client fetches ws and wss like http and https,
+                # but HTTP_PROXY and HTTPS_PROXY don't cover them, so the next check would not refuse.
+                raise ValueError(
+                    "Blocked: only http and https URLs can be fetched, including by redirect."
+                )
             if proxy_required(parsed):
                 raise ValueError(
                     "Blocked: URL fetches cannot use a proxy because the connection must use"

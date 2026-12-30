@@ -24,8 +24,9 @@ transferring ownership.
 ## Choosing a Base Branch
 
 Contributions target `main`, including features, refactors, and fixes for user
-escalations. Maintainers backport fixes to supported `stable/X.Y` branches when
-needed. There is no separate `dev` branch.
+escalations. The `stable/X.Y` branches are historical artifacts of past releases
+and don't receive changes unless that work is funded. There is no separate `dev`
+branch.
 
 See [the release process](docs/releasing.md) for the complete branch and
 backport policy.

@@ -30,10 +30,11 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from typing import Any
+from typing import Any, NoReturn
 
 from openai import DefaultHttpxClient, OpenAI
 
+from turnstone.core import fence
 from turnstone.core.attachments import Attachment, classify_upload
 from turnstone.core.model_turn import cap_tool_calls, model_turn, require_lane_capabilities
 from turnstone.core.providers import LLMProvider, create_client, create_provider
@@ -45,8 +46,10 @@ from turnstone.core.session import (
     _without_tool,
 )
 from turnstone.core.storage import get_storage, init_storage, reset_storage
+from turnstone.core.sub_agents import SubAgentNotStartedError, SubAgentRunner
 from turnstone.core.tools import INTERACTIVE_TOOLS, PRIMARY_KEY_MAP
 from turnstone.core.trajectory import Turn, final_assistant_text, turn_from_dict, turns_from_dicts
+from turnstone.core.turn_clock import read_clock
 
 # Eval evaluates interactive-session agent behaviour — coordinator tools
 # require a console-hosted session and aren't exercised by the harness.
@@ -314,6 +317,21 @@ def _apply_tool_overrides(
 # ─── Headless session ────────────────────────────────────────────────────────
 
 
+class _NoSubAgents(SubAgentRunner):
+    """Answers every ``task_agent`` call with the same line and starts nothing.
+
+    A case scores which tools the model calls, and the log holds this call like any other.
+    """
+
+    def __init__(self) -> None:
+        """It has no manager to start them on."""
+
+    def start(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+        raise SubAgentNotStartedError(
+            "No sub-agents run in this evaluation. Do this part yourself."
+        )
+
+
 class HeadlessSession(ChatSession):
     """ChatSession subclass for headless evaluation.
 
@@ -360,6 +378,7 @@ class HeadlessSession(ChatSession):
             auto_compact_pct=auto_compact_pct,
             agent_max_turns=agent_max_turns,
             tool_truncation=tool_truncation,
+            sub_agents=_NoSubAgents(),
             **session_kwargs,
         )
         self.tool_call_log: list[dict[str, Any]] = []
@@ -380,7 +399,21 @@ class HeadlessSession(ChatSession):
         return self._total_usage
 
     def _override_system_prompt(self, content: str) -> None:
-        """Replace the system/developer message content with a custom prompt."""
+        """Replace the system/developer message content with a custom prompt.
+
+        The prompt under test was composed by another session, or read from a file, so it declares
+        that session's operator marker or none.  The run uses the marker it declares.  One that
+        declares none gets the declaration, which every production prompt on such a lane has:
+        without it the model is right to distrust the note that gives it the time.  Its marker
+        comes from the prompt, so that every run sends the same one and a server can cache it.
+        """
+        declared = re.search(rf"\[start {fence.SYSTEM_REMINDER_TAG}_([0-9a-f]+)\]", content)
+        self._envelope_nonce = (
+            declared[1] if declared else hashlib.sha256(content.encode()).hexdigest()[:16]
+        )
+        addition = self._operator_prompt_addition(self._get_capabilities())
+        if addition and not declared:
+            content = f"{content}\n\n{addition}"
         for i, msg in enumerate(self.system_messages):
             if msg["role"] in ("developer", "system"):
                 self.system_messages[i] = {"role": msg["role"], "content": content}
@@ -412,7 +445,7 @@ class HeadlessSession(ChatSession):
         if attachments:
             self._append_user_turn(user_input, tuple(attachments))
         else:
-            self.messages.append(Turn.user(user_input))
+            self.messages.append(Turn.user(user_input, turn_time=read_clock()))
             self._msg_tokens.append(max(1, int(len(user_input) / self._chars_per_token)))
         return self._run_headless_loop(max_turns=max_turns, verbose=verbose, log_prefix=log_prefix)
 
@@ -433,7 +466,7 @@ class HeadlessSession(ChatSession):
         self.tool_call_log = []
 
         # Pin one immutable semantic primary-lane snapshot for the whole eval
-        # run, like the sub-agent seam.  A concurrent session rebind must not
+        # run.  A concurrent session rebind must not
         # splice a different provider/model/config into one measured tool loop;
         # retirement of the old registry client may abort the run instead.  The
         # same lane's capabilities drive every full-history wire fold below.
@@ -456,8 +489,8 @@ class HeadlessSession(ChatSession):
 
             t0 = time.monotonic()
             # PRODUCTION WIRE, not a shortcut concatenation.  The send
-            # path lowers through ``_prepare_wire_messages``: sender
-            # labels, then ``fold_system_turns`` (which wraps
+            # path lowers through ``_prepare_wire_messages``: the times,
+            # sender labels, then ``fold_system_turns`` (which wraps
             # mid-conversation operator turns in the nonce-fenced
             # ``[start system-reminder]`` block for models whose
             # capability row lacks native mid-conversation system
@@ -539,9 +572,8 @@ class HeadlessSession(ChatSession):
                 # grants one result.
                 refit = _ADMISSION_REFITS.get(tc["function"]["name"])
                 if refit is not None and isinstance(raw_output, str):
-                    raw_output = refit(
-                        raw_output, self._result_limit_chars(floor_chars=_TRUNCATION_FLOOR_CHARS)
-                    )
+                    limit = self._result_limit_chars(floor_chars=_TRUNCATION_FLOOR_CHARS)
+                    raw_output = refit(raw_output, limit, None)
                 # Flatten list content (image tool results) to text for logging
                 if isinstance(raw_output, list):
                     output = " ".join(
@@ -600,6 +632,7 @@ class HeadlessSession(ChatSession):
                     "role": "tool",
                     "tool_call_id": tc_id,
                     "content": raw_output,
+                    "_time": read_clock(self._tool_run_s.pop(tc_id, None)).to_meta(),
                 }
                 self.messages.append(turn_from_dict(tool_msg))
                 self._msg_tokens.append(max(1, int(len(output) / self._chars_per_token)))

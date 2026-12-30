@@ -167,6 +167,7 @@ class MetricsCollector:
         total_workstreams: int,
         workstream_metrics: list[dict[str, Any]] | None = None,
         mcp_info: dict[str, int] | None = None,
+        sub_agents: dict[str, int] | None = None,
     ) -> str:
         """Return Prometheus text exposition format (v0.0.4)."""
         lines: list[str] = []
@@ -236,6 +237,19 @@ class MetricsCollector:
         lines.append("# TYPE turnstone_workstreams_by_state gauge")
         for state, count in sorted(workstream_states.items()):
             lines.append(f'turnstone_workstreams_by_state{{state="{state}"}} {count}')
+
+        # turnstone_sub_agents_*
+        if sub_agents:
+            gauge(
+                "turnstone_sub_agents_running",
+                "Sub-agents running on this node, not counted as workstreams",
+                sub_agents["running"],
+            )
+            gauge(
+                "turnstone_sub_agents_max",
+                "Sub-agents this node runs at most",
+                sub_agents["max"],
+            )
 
         # turnstone_http_requests_total
         lines.append("# HELP turnstone_http_requests_total Total HTTP requests handled")

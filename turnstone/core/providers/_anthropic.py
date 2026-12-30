@@ -9,7 +9,9 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import re
 import sys
+from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +26,7 @@ from turnstone.core.providers._protocol import (
     UsageInfo,
     _join_reasoning_with_cap,
     _lookup_capabilities,
+    _match_capability_row,
     finish_shim_due,
     merge_reasoning_template_kwargs,
     refuse_aborted_request,
@@ -401,6 +404,12 @@ def _stubs_for_unoffered_references(
     ]
 
 
+class _OwnWords(str):
+    """What the user sent while tools ran: a system message, unless a user turn comes next."""
+
+    __slots__ = ()
+
+
 def _place_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Move inline ``system`` messages to positions the Messages API accepts.
 
@@ -412,12 +421,14 @@ def _place_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
     idle wake, whose empty user turn is dropped, leaves one right after the
     assistant's turn.  A system message followed by user turns moves after
     them (``_merge_consecutive`` then joins the user turns, tool results
-    first); one that would follow an ordinary assistant turn gets
+    first), except for :class:`_OwnWords`: behind a later message they would
+    read as the user's last word, so they become a user turn ahead of it.  One
+    that would follow an ordinary assistant turn gets
     :data:`_ANCHOR_USER_TEXT` as a user turn ahead of it.  Held system
     messages are released no later than the next assistant turn, so the wire
     before each assistant turn depends only on the messages before it and
     stays fixed as later turns are appended, which preserved thinking relies
-    on.  Only a trailing system message can still move, when a user turn
+    on.  Only a trailing system message can still change, when a user turn
     follows it (as after a failed wake).
     """
     placed: list[dict[str, Any]] = []
@@ -440,6 +451,9 @@ def _place_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
         if msg["role"] == "system":
             held.append(msg)
         elif msg["role"] == "user":
+            words = [note for note in held if isinstance(note["content"], _OwnWords)]
+            held[:] = [note for note in held if not isinstance(note["content"], _OwnWords)]
+            placed.extend({**note, "role": "user"} for note in words)
             placed.append(msg)
         else:
             release()
@@ -549,6 +563,52 @@ _ANTHROPIC_COMPAT_DEFAULT = ModelCapabilities(
 )
 
 _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
+    # Fable 5.2: the fable-5-1 surface (below).  Of its four documented breaking
+    # changes the first two reach this lane:
+    #   * a replayed thinking block whose prefix has changed is a 400 on every
+    #     account (fable-5-1: a possible one) -- the row opts into drop_block
+    #     via ``thinking_prefix_bound``.
+    #   * fable-5-1 cannot read this model's thinking blocks -- a block the
+    #     target model cannot read, or one from another account, is dropped
+    #     server-side, unbilled; replay stays verbatim.
+    #   * the older computer-use tool is a 400 -- this lane sends none.
+    #   * the advisor tool accepts only 5.2 advisors -- this lane sends none.
+    "claude-fable-5-2": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        thinking_prefix_bound=True,
+    ),
+    # Mythos 5.2: the same model as fable-5-2, for organizations Anthropic has
+    # verified.
+    "claude-mythos-5-2": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        thinking_prefix_bound=True,
+    ),
     # Fable 5.1: the fable-5 surface (below) plus three documented breaking
     # changes, of which only the last reaches this lane:
     #   * forced tool choice (``tool_choice`` any/tool) is a 400 -- this lane
@@ -562,6 +622,25 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
     # as fable-5.  ``display: "summarized"`` also returns the model's
     # between-tool-call progress notes as thinking text.
     "claude-fable-5-1": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        thinking_prefix_bound=True,
+    ),
+    # Mythos 5.1: the same model as fable-5-1, for verified organizations, but a
+    # failed prefix check is a 400 on every account.
+    "claude-mythos-5-1": ModelCapabilities(
         context_window=1000000,
         max_output_tokens=128000,
         token_param="max_tokens",
@@ -599,6 +678,62 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         thinking_display="summarized",
         supports_reasoning_replay=True,
         supports_mid_conversation_system=True,
+    ),
+    # Mythos 5: the same model as fable-5, for verified organizations.  It runs
+    # no prefix check.
+    "claude-mythos-5": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+    ),
+    # Opus 5.6: the opus-5-5 surface (below), API default effort medium included.
+    # What is new and reaches this lane:
+    #   * a replayed thinking block whose prefix has changed is a 400 on every
+    #     account (opus-5-5: a possible one) -- the row opts into drop_block via
+    #     ``thinking_prefix_bound``.
+    #   * a thinking summary arrives only once its block ends, so the reasoning
+    #     pane stays empty until then (the API sends empty deltas meanwhile).
+    #   * a system message right after tool results should open with a line that
+    #     introduces it, or the model may ignore a decision or a handoff note in
+    #     it (docs: mid-conversation system messages).
+    #   * it calls server and client tools in one response more often.  A system
+    #     message after the tool results leaves such a turn open, and the waiting
+    #     search still runs (checked live, on sonnet-5-6 too).
+    #   * other models, and other accounts, cannot read its thinking blocks (those
+    #     of opus-5-5 carry over) -- a server-side, unbilled drop; replay stays
+    #     verbatim.
+    #   * it needs 30-day data retention (opus-5-5 does not): without it, an
+    #     organization that is not exempt gets a 400 on every request.
+    # Its other breaking changes concern structured outputs, strict tools,
+    # computer use, MCP connector names, fast mode and batches, none of which
+    # this lane sends.
+    "claude-opus-5-6": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        thinking_prefix_bound=True,
     ),
     # Opus 5.5: the opus-5 surface (below) plus four documented breaking
     # changes, of which only the third reaches this lane:
@@ -706,6 +841,34 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=False,
         supports_reasoning_replay=True,
     ),
+    # Sonnet 5.6: the sonnet-5-5 surface (below), except that the API default
+    # effort is medium (sonnet-5-5: high) and thinking cannot be turned off at
+    # all: "between_tools" is a 400 too, and the adaptive branch sends neither.
+    # As on opus-5-6 (above), a failed prefix check is a 400 on every account and
+    # a thinking summary arrives only once its block ends.  Its other breaking
+    # changes concern structured outputs, strict tools, computer use, the advisor
+    # tool, MCP connector names and batches, none of which this lane sends.
+    # After a question that asks only for a calculation's result, a system
+    # message with instructions or reference text can lead to a wrong answer; the
+    # docs put that text before the question, in the same user message.  This
+    # lane does send notes there (``_place_system_messages``).
+    "claude-sonnet-5-6": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        thinking_prefix_bound=True,
+    ),
     # Sonnet 5.5: the sonnet-5 surface (below) plus mid-conversation system
     # messages, which sonnet-5 does not accept.  Of its five documented
     # breaking changes only the third reaches this lane:
@@ -763,9 +926,8 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         thinking_display="summarized",
         supports_reasoning_replay=True,
     ),
-    # Sonnet 4.6: effort ladder tops at max (no xhigh — that level exists
-    # only on Fable 5 / Sonnet 5 / Opus 4.7+); knob xhigh rides max via the
-    # ordinal snap.
+    # Sonnet 4.6: effort ladder tops at max with no xhigh, a level that came
+    # with Opus 4.7; knob xhigh rides max via the ordinal snap.
     "claude-sonnet-4-6": ModelCapabilities(
         context_window=1000000,
         max_output_tokens=128000,
@@ -865,6 +1027,25 @@ _ANTHROPIC_CAPABILITIES = {
     name: replace(caps, server_parses_reasoning=True)
     for name, caps in _ANTHROPIC_CAPABILITIES.items()
 }
+
+
+_NEXT_VERSION_NUMBER = re.compile(r"-\d{1,2}(?![0-9A-Za-z])")
+
+
+def borrowed_capability_row(model: str) -> str | None:
+    """The row *model* borrows, "default" if no row matches, ``None`` if it has its own.
+
+    A name can extend a row's key and still mean that row's model: the date of an
+    id from before the 4.6 generation (``claude-haiku-4-5-20251001``) or a
+    deployment suffix (``claude-fable-5-2-fast``, ``claude-opus-5-6-1m``).  A
+    further version number means another model: later ids carry no date, so
+    ``claude-opus-5-6`` is a different model from ``claude-opus-5``, whose key the
+    lookup would match.
+    """
+    row = _match_capability_row(model, _ANTHROPIC_CAPABILITIES)
+    if not row:
+        return "default"
+    return row if _NEXT_VERSION_NUMBER.match(model, len(row)) else None
 
 
 def _map_reasoning_to_effort(
@@ -1058,7 +1239,7 @@ class AnthropicProvider:
             kwargs["tools"] = [*kwargs.get("tools", []), *stubs]
         kwargs.update(thinking_params)
 
-        # Effort param for models that support it (Opus 4.8, Opus 4.7, Opus 4.6, Sonnet 4.6, Opus 4.5).
+        # Effort param, on rows that set ``supports_effort``.
         # Never on the compat lane: ``output_config`` is not in vLLM's request
         # schema — graded effort there is ``caps.effort_param`` via
         # chat_template_kwargs.
@@ -1135,9 +1316,11 @@ class AnthropicProvider:
         ``lowering.fold_system_turns``) and is emitted inline as a
         ``{"role": "system"}`` message at or just after its trajectory
         position (``_place_system_messages`` moves it to a slot the API
-        accepts).  When False (every other row) all system messages
-        hoist, as before — the fold pass has already removed any
-        mid-conversation operator turns for those models.
+        accepts, and makes a user turn of what the user sent while tools
+        ran if their next message follows it).  When False (every other
+        row) all system messages hoist, as before — the fold pass has
+        already removed any mid-conversation operator turns for those
+        models.
 
         Foreign-shaped blocks (OpenAI ``reasoning``, Gemini thought
         parts, the synthetic ``reasoning_text`` from path-3 capture) are
@@ -1189,6 +1372,10 @@ class AnthropicProvider:
                     # ``converted`` guarantees ``converted[0]`` is non-system;
                     # otherwise the turn hoists into ``system`` below.
                     if content:
+                        # Stored without ``in_order``, the user turn behind it can be the
+                        # comment of an earlier approval: sent as it always was.
+                        if (msg.get("_source_meta") or {}).get("in_order"):
+                            content = _OwnWords(content)
                         converted.append({"role": "system", "content": content})
                 elif content:
                     system_parts.append(content)
@@ -1879,6 +2066,7 @@ class AnthropicProvider:
                     _attach_terminal_blocks(sc)
 
             elif event_type == "message_start":
+                _log_dropped_thinking(event.message)
                 u = getattr(event.message, "usage", None)
                 if u:
                     inp = getattr(u, "input_tokens", 0) or 0
@@ -1990,6 +2178,38 @@ def _merge_extra_headers(wire: dict[str, str] | None, caller: dict[str, str]) ->
     return merged
 
 
+def _log_dropped_thinking(message: Any) -> None:
+    """Log the replayed thinking the API left out of a request, by reason.
+
+    With the ``thinking-binding-controls`` beta the opening message lists each
+    dropped block in ``input_transformations``.  The request goes on without that
+    reasoning, so this line is its only trace.  ``prefix_binding_mismatch`` means
+    that something before the block changed; ``model_binding_mismatch`` and
+    ``organization_binding_mismatch`` follow a switch of model or account.
+
+    One line for every reply that ran without the blocks, as long as history
+    holds them.  Nothing here tells which workstream a request belongs to, so a
+    once-only line would miss the same loss in a second fork.
+    """
+    entries = getattr(message, "input_transformations", None)
+    if not isinstance(entries, list):
+        return
+    reasons = Counter(
+        str(entry.get("reason"))
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("type") == "thinking_dropped"
+    )
+    if reasons:
+        # A gateway may have written these strings: %r escapes them, and the
+        # precision bounds them.
+        log.info(
+            "anthropic.thinking_dropped: the API left out replayed thinking blocks "
+            "(model=%.80r, reasons=%.200r)",
+            getattr(message, "model", None),
+            dict(reasons),
+        )
+
+
 def _normalize_finish_reason(reason: str) -> str:
     """Normalize Anthropic stop reasons to OpenAI-compatible strings.
 
@@ -2008,12 +2228,10 @@ def _normalize_finish_reason(reason: str) -> str:
         # SUCCESSFUL HTTP 200 with content empty (declined before any
         # output) or partial (declined mid-stream), so nothing upstream
         # raises — the drain gate only errors on an ABSENT finish reason.
-        # "content_filter" is the OpenAI-vocabulary equivalent this
-        # function normalizes onto, and both consumers already handle it:
-        # the interactive wrapper's _finalize_stream_result warns the
-        # user, and the sub-agent loop stops early instead of flailing on
-        # an empty turn.  Falling through to the raw "refusal" string
-        # instead would land a truncated answer as a complete result.
+        # "content_filter" is the OpenAI-vocabulary equivalent this function normalizes onto, and
+        # its consumer already handles it: the session's _finalize_stream_result warns the user.
+        # Falling through to the raw "refusal" string instead would land a truncated answer as a
+        # complete result.
         return "content_filter"
     return reason
 

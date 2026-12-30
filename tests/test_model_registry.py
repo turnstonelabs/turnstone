@@ -1026,6 +1026,33 @@ class TestLoadModelRegistryWithDB:
         assert cfg.surface_persisted_reasoning is True
         assert cfg.replay_reasoning_to_model is False
 
+    def test_the_made_up_default_carries_the_clients_reply_limit(self) -> None:
+        """The terminal client has no stored settings.  Its ``--max-tokens`` is the limit of its
+        session's turns, and as the alias's ``max_tokens`` it is also the limit of the framework's
+        own calls on that model (the judges), which would otherwise send the setting's default
+        to a server that the user lowered the limit for."""
+        with patch("turnstone.core.model_registry.load_config", return_value={}):
+            lowered = load_model_registry("http://x/v1", "x", "m", max_tokens=4_096)
+            plain = load_model_registry("http://x/v1", "x", "m")
+        assert lowered.get_config("default").max_tokens == 4_096
+        assert plain.get_config("default").max_tokens is None
+
+    def test_the_clients_reply_limit_stands_in_on_every_model_that_sets_none(self) -> None:
+        """It is what the client has in place of the ``model.max_tokens`` setting.  A model
+        under ``[models.*]`` keeps a limit of its own."""
+        defined = {
+            "models": {
+                "local": {"base_url": "http://x/v1", "model": "m", "context_window": 32_768},
+                "small": {"base_url": "http://x/v1", "model": "s", "max_tokens": 2_000},
+            }
+        }
+        with patch("turnstone.core.model_registry.load_config", return_value=defined):
+            reg = load_model_registry("http://x/v1", "x", "m", max_tokens=8_000)
+            server = load_model_registry("http://x/v1", "x", "m")
+        assert reg.get_config("local").max_tokens == 8_000
+        assert reg.get_config("small").max_tokens == 2_000
+        assert server.get_config("local").max_tokens is None
+
     def test_db_default_alias_not_clobbered(self) -> None:
         """DB model with alias='default' is not overwritten by CLI args."""
         storage = _MockStorage(
@@ -2361,7 +2388,7 @@ class TestSessionReopenModelBinding:
     def test_a_model_call_no_check_stops_never_reaches_the_stand_in(self) -> None:
         """The hold is structural: a held session's binding carries a client
         that refuses every call, so a model call made without the explicit
-        hold check (a future path, the task agent) fails with the hold's
+        hold check (a future path) fails with the hold's
         message and never reaches the stand-in it was built on."""
         from turnstone.core.model_turn import model_turn
         from turnstone.core.session import ModelNotLoadedError
@@ -2389,11 +2416,6 @@ class TestSessionReopenModelBinding:
         with pytest.raises(ModelNotLoadedError) as exc_info:
             model_turn(session._primary_lane(), [Turn.user("unchecked")])
         assert "This workstream's model 'deleted' isn't loaded" in str(exc_info.value)
-
-        _call_id, task_result = session._exec_task(
-            {"call_id": "task-1", "prompt": "Complete the work."}
-        )
-        assert "deleted" in task_result
 
         stand_in_create.assert_not_called()
         # Diagnostics still read the held lane.
@@ -3201,74 +3223,6 @@ class TestSessionRegistryGenerationPropagation:
         assert batch() is None
         assert session._ensure_output_guard_judge() is None
         assert _judge_notes(session) == 2
-
-    def test_a_refusal_inside_a_task_agent_is_told_at_the_next_main_loop_batch(self) -> None:
-        """Info raised inside a task agent never reaches the web pane, so the person learns that
-        no LLM is judging from the main loop's next batch, once (#1529)."""
-        from turnstone.core.judge import JudgeConfig
-
-        reg = ModelRegistry(
-            models={"gw": ModelConfig("gw", "http://primary.example/v1", "k", "primary-model")},
-            default="gw",
-        )
-        session = _make_session(
-            registry=reg, model_alias="gw", judge_config=JudgeConfig(model="intent")
-        )
-        session.ui = MagicMock()
-
-        assert session._evaluate_intent([], agent_gate=True) is None
-        assert _judge_notes(session) == 0
-        session._evaluate_intent([])
-        session._evaluate_intent([])
-        assert _judge_notes(session) == 1
-
-    def test_a_refusal_inside_a_task_agent_is_told_when_the_agent_ends(self, tmp_db: Any) -> None:
-        """The main loop's next tool batch may not come in that turn, so the agent's own end
-        tells it (#1529)."""
-        from turnstone.core.judge import JudgeConfig
-
-        reg = ModelRegistry(
-            models={"gw": ModelConfig("gw", "http://primary.example/v1", "k", "primary-model")},
-            default="gw",
-        )
-        session = _make_session(
-            registry=reg, model_alias="gw", judge_config=JudgeConfig(model="intent")
-        )
-        session.ui = MagicMock()
-
-        def run_agent(agent_turns: Any, **kwargs: Any) -> str:
-            assert session._evaluate_intent([], agent_gate=True) is None
-            assert _judge_notes(session) == 0
-            return "done"
-
-        with patch.object(session, "_run_agent", side_effect=run_agent):
-            session._exec_task({"call_id": "c1", "prompt": "do x"})
-
-        assert _judge_notes(session) == 1
-
-    def test_a_judge_switched_off_after_an_untold_refusal_says_nothing(
-        self, tmp_db: Any, sqlite_backend_factory: Any
-    ) -> None:
-        """A refusal met inside a task agent waits to be told; a judge switched off meanwhile
-        leaves nothing to tell (#1529)."""
-        from turnstone.core.config_store import ConfigStore
-        from turnstone.core.judge import JudgeConfig
-
-        reg = ModelRegistry(
-            models={"gw": ModelConfig("gw", "http://primary.example/v1", "k", "primary-model")},
-            default="gw",
-        )
-        store = ConfigStore(sqlite_backend_factory(str(tmp_db), create_tables=True))
-        store.set("judge.model", "intent", changed_by="test")
-        session = _make_session(
-            registry=reg, model_alias="gw", config_store=store, judge_config=JudgeConfig()
-        )
-        session.ui = MagicMock()
-
-        assert session._evaluate_intent([], agent_gate=True) is None
-        store.set("judge.enabled", False, changed_by="test")
-        session._evaluate_intent([])
-        assert _judge_notes(session) == 0
 
     def test_a_refusal_logs_its_role_alias_and_cause(
         self, caplog: pytest.LogCaptureFixture
@@ -5206,220 +5160,6 @@ class TestSessionNoFailover:
             session.send("hi")
 
 
-class TestSessionAgentModel:
-    def test_agent_model_resolved(self) -> None:
-        reg = ModelRegistry(
-            models={
-                "main": ModelConfig(
-                    "main", "http://m/v1", "k", "main-model", provider="openai-compatible"
-                ),
-                "agent": ModelConfig(
-                    "agent", "http://a/v1", "k", "agent-model", provider="openai-compatible"
-                ),
-            },
-            default="main",
-            agent_model="agent",
-        )
-        session = _make_session(registry=reg, model_alias="main")
-
-        # Scripted client records kwargs; read the model off its calls.
-        fake_create = scripted_chat_client({"content": "done"})
-
-        # Get the agent client from the registry and patch it
-        agent_client = reg.get_client("agent")
-        agent_client.chat.completions.create = fake_create
-
-        agent_msgs = [
-            Turn.system("You are an agent."),
-            Turn.user("Do something."),
-        ]
-        session._run_agent(agent_msgs)
-        assert fake_create.calls[-1].get("model") == "agent-model"
-
-    @staticmethod
-    def _capture_on(client: Any) -> dict[str, Any]:
-        """Patch a registry-resolved or primary-lane client to capture kwargs.
-
-        Rides the shared scripted client; the returned dict mirrors the
-        LAST call's kwargs (existing reader contract).
-        """
-        captured: dict[str, Any] = {}
-        scripted = scripted_chat_client({"content": "done"})
-
-        def fake_create(**kwargs: Any) -> Any:
-            captured.update(kwargs)
-            return scripted(**kwargs)
-
-        client.chat.completions.create = fake_create
-        return captured
-
-    def _capture(self, reg: ModelRegistry, alias: str) -> dict[str, Any]:
-        return self._capture_on(reg.get_client(alias))
-
-    @staticmethod
-    def _captured_effort(captured: dict[str, Any]) -> str | None:
-        """Pull reasoning_effort out of provider-specific shapes.
-
-        Chat Completions delivers it as a top-level ``reasoning_effort`` kwarg
-        (when the model's caps permit it).  Operators who route reasoning_effort
-        through ``chat_template_kwargs`` (gpt-oss-style local templates) get
-        it inside ``extra_body.chat_template_kwargs``.
-        """
-        if "reasoning_effort" in captured:
-            return captured["reasoning_effort"]
-        eb = captured.get("extra_body") or {}
-        ctk = eb.get("chat_template_kwargs") or {}
-        return ctk.get("reasoning_effort")
-
-    @staticmethod
-    def _effort_caps() -> dict[str, Any]:
-        """Capabilities that allow Chat-Completions reasoning_effort to flow."""
-        return {
-            "reasoning_effort_values": [
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "max",
-            ],
-        }
-
-    def _three_model_registry(self, **kwargs: Any) -> ModelRegistry:
-        caps = self._effort_caps()
-        return ModelRegistry(
-            models={
-                "main": ModelConfig(
-                    "main",
-                    "http://m/v1",
-                    "k",
-                    "main-model",
-                    provider="openai-compatible",
-                    capabilities=dict(caps),
-                ),
-                "smart": ModelConfig(
-                    "smart",
-                    "http://s/v1",
-                    "k",
-                    "smart-model",
-                    provider="openai-compatible",
-                    capabilities=dict(caps),
-                ),
-                "fast": ModelConfig(
-                    "fast",
-                    "http://f/v1",
-                    "k",
-                    "fast-model",
-                    provider="openai-compatible",
-                    capabilities=dict(caps),
-                ),
-            },
-            default="main",
-            **kwargs,
-        )
-
-    def test_task_model_overrides_agent_model(self) -> None:
-        reg = self._three_model_registry(agent_model="smart", task_model="fast")
-        session = _make_session(registry=reg, model_alias="main")
-        captured = self._capture(reg, "fast")
-        session._run_agent([Turn.user("x")], label="task")
-        assert captured["model"] == "fast-model"
-
-    def test_plan_falls_back_to_agent_model(self) -> None:
-        reg = self._three_model_registry(agent_model="fast")
-        session = _make_session(registry=reg, model_alias="main")
-        captured = self._capture(reg, "fast")
-        session._run_agent([Turn.user("x")], label="plan")
-        assert captured["model"] == "fast-model"
-
-    def test_plan_uses_session_model_when_no_overrides(self) -> None:
-        # No agent_model/plan_model configured — _run_agent falls through to
-        # the exact primary lane resolved for the session.
-        reg = self._three_model_registry()
-        session = _make_session(registry=reg, model_alias="main")
-        captured = self._capture_on(_client(session))
-        session._run_agent([Turn.user("x")], label="plan")
-        assert captured["model"] == "main-model"
-
-    def test_task_effort_inherits_session_when_unset(self) -> None:
-        # Task with no task_effort override must inherit whatever the SESSION
-        # is configured for — assert against an explicit value rather than
-        # the constructor default so the invariant is unambiguous if someone
-        # changes ChatSession's default later.
-        reg = self._three_model_registry()
-        session = _make_session(registry=reg, model_alias="main", reasoning_effort="low")
-        captured = self._capture_on(_client(session))
-        session._run_agent([Turn.user("x")], label="task")
-        assert self._captured_effort(captured) == "low"
-
-    def test_agent_model_routes_both_plan_and_task(self) -> None:
-        """Back-compat invariant via _run_agent: with only the legacy
-        agent_model knob set, both plan and task labels must route through it."""
-        reg = self._three_model_registry(agent_model="fast")
-        session = _make_session(registry=reg, model_alias="main")
-
-        plan_captured = self._capture(reg, "fast")
-        session._run_agent([Turn.user("x")], label="plan")
-        assert plan_captured["model"] == "fast-model"
-
-        task_captured = self._capture(reg, "fast")
-        session._run_agent([Turn.user("y")], label="task")
-        assert task_captured["model"] == "fast-model"
-
-    def test_explicit_effort_wins_over_registry(self) -> None:
-        reg = self._three_model_registry(task_effort="low")
-        session = _make_session(registry=reg, model_alias="main")
-        captured = self._capture_on(_client(session))
-        session._run_agent([Turn.user("x")], label="task", reasoning_effort="minimal")
-        assert self._captured_effort(captured) == "minimal"
-
-    # -- per-call agent_alias override (LLM passes model="<alias>") ----------
-
-    def test_run_agent_uses_explicit_alias_override(self) -> None:
-        """agent_alias kwarg routes the agent call to the chosen client/model."""
-        reg = self._three_model_registry()
-        session = _make_session(registry=reg, model_alias="main")
-        captured = self._capture(reg, "fast")
-        session._run_agent([Turn.user("x")], label="task", agent_alias="fast")
-        assert captured["model"] == "fast-model"
-
-    def test_session_fallback_uses_exact_primary_lane_and_pinned_auth(self) -> None:
-        """A sub-agent keeps the primary lane and pins its auth resolver."""
-        import turnstone.core.session as session_module
-
-        reg = self._three_model_registry()  # no agent_model / plan_model set
-        session = _make_session(registry=reg, model_alias="main")
-        primary_lane = session._primary_lane()
-        primary_caps = primary_lane.capabilities
-        assert primary_caps is not None
-        self._capture_on(primary_lane.client)
-
-        with patch.object(
-            session_module,
-            "model_turn",
-            wraps=session_module.model_turn,
-        ) as model_turn_spy:
-            session._run_agent([Turn.user("x")], label="plan")
-
-        assert model_turn_spy.call_count == 1
-        used_lane = model_turn_spy.call_args.args[0]
-        assert used_lane == dataclasses.replace(
-            primary_lane,
-            backend_auth_resolver=used_lane.backend_auth_resolver,
-        )
-        assert used_lane.backend_auth_resolver is not None
-        assert used_lane.capabilities is primary_caps
-        assert used_lane.client is _client(session)
-        assert used_lane.alias == "main"
-
-    def test_invalid_alias_raises_in_run_agent(self) -> None:
-        """Defence-in-depth: _prepare_* validates first, but _run_agent
-        rejects unknown aliases too rather than silently falling back."""
-        reg = self._three_model_registry()
-        session = _make_session(registry=reg, model_alias="main")
-        with pytest.raises(ValueError, match="Unknown agent_alias"):
-            session._run_agent([Turn.user("x")], label="plan", agent_alias="bogus")
-
-
 # ---------------------------------------------------------------------------
 # Workstream integration
 # ---------------------------------------------------------------------------
@@ -5444,13 +5184,15 @@ def _make_manager(
         ui_factory=lambda ws: MagicMock(),
         session_factory=session_factory,
     )
-    return SessionManager(
+    manager = SessionManager(
         adapter,
         storage=storage if storage is not None else MagicMock(),
         max_active=10,
         event_emitter=adapter,
         model_validator=model_validator,
     )
+    adapter.attach(manager)
+    return manager
 
 
 class TestWorkstreamModelParam:
@@ -6306,6 +6048,45 @@ class TestContextWindowAutoDetect:
             for r in caplog.records
         )
         assert any("'gemini'" in _rendered(r) for r in caplog.records)
+
+    def test_anthropic_model_on_a_borrowed_row_is_named_once(self) -> None:
+        """A newer release runs on an older model's row without any other sign (#1679)."""
+
+        def entry(model: str, provider: str = "anthropic") -> dict[str, Any]:
+            url = "http://localhost:8000"
+            return {
+                "provider": provider,
+                "model": model,
+                "base_url": url,
+                "context_window": 200000,
+            }
+
+        fake_cfg: dict[str, Any] = {
+            "models": {
+                "listed": entry(_ANTHROPIC_ID),
+                "dated": entry("claude-haiku-4-5-20251001"),
+                "newer": entry("claude-opus-5-99"),
+                "same-model-again": entry("claude-opus-5-99"),
+                "gateway": entry("gateway/claude-opus-5"),
+                "local": entry("claude-opus-5-98", "anthropic-compatible"),
+            }
+        }
+        mr_module._warn_borrowed_row_once.cache_clear()
+        with (
+            patch("turnstone.core.model_registry.load_config", return_value=fake_cfg),
+            patch("turnstone.core.model_registry.log") as log,
+        ):
+            load_model_registry()
+            load_model_registry()  # a reload says nothing new
+        named = [
+            (call.kwargs["model"], call.kwargs["capability_row"])
+            for call in log.warning.call_args_list
+            if call.args == ("model_registry.borrowed_capability_row",)
+        ]
+        assert named == [
+            ("claude-opus-5-99", "claude-opus-5"),
+            ("gateway/claude-opus-5", "default"),
+        ]
 
     def test_explicit_value_is_taken_verbatim(self) -> None:
         with (

@@ -1,9 +1,10 @@
 """admin.js: how the MCP Servers view shows the tools a server's catalog leaves out.
 
-A tool whose input schema is not valid JSON Schema is left out of its server's catalog, and the
-server's status lists it under ``skipped_tools``. The list marks a server whose connected nodes
-leave tools out, the detail panel names each one with the reason on each node, and the connection
-test lists the tools a save would leave out.
+A tool whose input schema is not valid JSON Schema, or whose name a question about a call couldn't
+show, is left out of its server's catalog, and the server's status lists it under
+``skipped_tools``. The list marks a server whose connected nodes leave tools out, the detail panel
+names each one with the reason on each node, and the connection test lists the tools a save would
+leave out.
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ function _kebabMenu() {
 function _wireMcpTokenDropButtons() {}
 __FUNCTIONS__
 const skipped = { name: "getOpportunities", reason: __REASON__ };
-const markup = { name: "<b>x</b>", reason: "inputSchema.type is not of type 'string'" };
+const markup = { name: "<b>x</b>", reason: "name has a line break" };
 const node = (extra) => ({
   connected: true,
   tools: 27,
@@ -201,12 +202,12 @@ def test_the_list_marks_a_server_whose_connected_nodes_leave_tools_out() -> None
     badges = [_badge(row) for row in results["rows"]]
     assert badges == [
         (
-            "Left out because the input schema is not valid JSON Schema: getOpportunities. "
+            "Left out because of the input schema or the name: getOpportunities. "
             "Open the server for details.",
             "1 tool skipped",
         ),
         (
-            "Left out because the input schema is not valid JSON Schema: getOpportunities, "
+            "Left out because of the input schema or the name: getOpportunities, "
             "&lt;b>x&lt;/b>. Open the server for details.",
             "2 tools skipped",
         ),
@@ -214,7 +215,7 @@ def test_the_list_marks_a_server_whose_connected_nodes_leave_tools_out() -> None
         None,
         None,
         (
-            "Left out because the input schema is not valid JSON Schema: t0, t1, t2, t3, t4, t5, "
+            "Left out because of the input schema or the name: t0, t1, t2, t3, t4, t5, "
             "t6, t7, t8, t9 and 2 more. Open the server for details.",
             "12 tools skipped",
         ),
@@ -235,10 +236,10 @@ def test_the_detail_panel_names_each_tool_left_out_with_the_reason() -> None:
     detail = results["detail"]
 
     # Node n1 leaves two tools out and says so once; node n2 leaves none out.
-    assert detail.count("left out: input schema not valid JSON Schema") == 1
-    assert "2 tools left out: input schema not valid JSON Schema" in detail
+    assert detail.count("left out:") == 1
+    assert "2 tools left out:" in detail
     assert f"getOpportunities: {_REASON}" in detail
-    assert "&lt;b>x&lt;/b>: inputSchema.type is not of type 'string'" in detail
+    assert "&lt;b>x&lt;/b>: name has a line break" in detail
     assert "<b>x</b>" not in detail
     # A node that reports no list still opens, with nothing left out.
     assert ">connected</span>" in results["unlistedDetail"]
@@ -269,7 +270,7 @@ def test_the_connection_test_lists_the_tools_a_save_would_leave_out() -> None:
         "skipped": [
             connected,
             names,
-            ["⚠ 1 tool left out: input schema not valid JSON Schema", "var(--yellow)"],
+            ["⚠ 1 tool left out:", "var(--yellow)"],
             [f"getOpportunities: {_REASON}", ""],
             where,
         ],

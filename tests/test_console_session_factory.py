@@ -24,6 +24,9 @@ has to satisfy ChatSession's full kwarg contract.
 
 from __future__ import annotations
 
+import ast
+import inspect
+import textwrap
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -430,31 +433,46 @@ def test_mcp_getter_resolved_per_construction() -> None:
     assert second is manager
 
 
-def test_the_node_factory_hands_a_chosen_judge_to_the_session_as_is() -> None:
-    """The node builds its factory inside ``server.main``, so this reads that ``ChatSession`` call
-    with ast, which ignores comments and layout where a text match wouldn't (#1529)."""
-    import ast
-    import inspect
-    import textwrap
+def _node_main() -> ast.Module:
+    """``server.main``, in which the node builds its factory and its manager.
 
+    Read with ast, which ignores comments and layout where a text match wouldn't.
+    """
     from turnstone import server
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(server.main)))
-    calls = [
-        node
+    return ast.parse(textwrap.dedent(inspect.getsource(server.main)))
+
+
+def _arguments(tree: ast.Module, function: str, having: str) -> dict[str | None, str]:
+    """What *tree*'s one call of *function* with a keyword *having* passes by keyword."""
+    [found] = [
+        {k.arg: ast.unparse(k.value) for k in node.keywords}
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "ChatSession"
-        and any(k.arg == "judge_config" for k in node.keywords)
+        and ast.unparse(node.func) == function
+        and any(k.arg == having for k in node.keywords)
     ]
-    assert len(calls) == 1
-    keywords = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+    return found
+
+
+def test_the_node_factory_hands_a_chosen_judge_to_the_session_as_is() -> None:
+    """An alias that isn't loaded fails there with its name (#1529)."""
+    tree = _node_main()
+    keywords = _arguments(tree, "ChatSession", "judge_config")
     assert keywords["workstream_judge_model"] == "judge_model or ''"
     # Nothing checks the alias first and keeps ``judge.model`` when it doesn't resolve.
     assert not any(
         isinstance(node, ast.Call) and ast.unparse(node) == "registry.resolve(judge_model)"
         for node in ast.walk(tree)
     )
+
+
+def test_the_node_can_start_sub_agents() -> None:
+    """Without one of these the tool is gone from every conversation, or fails at every call."""
+    tree = _node_main()
+    assert _arguments(tree, "ChatSession", "judge_config")["sub_agents"] == "sub_agents"
+    adapter = _arguments(tree, "InteractiveAdapter", "session_factory")
+    assert adapter["ui_factory"] == "workstream_ui"
 
 
 @pytest.mark.parametrize(

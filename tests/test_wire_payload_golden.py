@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from tests._wire_capture import RecordingClient
-from turnstone.core.lowering import fold_system_turns, repair_wire_messages
+from turnstone.core.lowering import add_times, fold_system_turns, repair_wire_messages
 from turnstone.core.providers._anthropic import AnthropicProvider
 from turnstone.core.providers._google import GoogleProvider
 from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
@@ -276,6 +276,42 @@ def test_wire_payload(
     provider = factory()
     payload = _capture(provider, model=model, messages=[dict(m) for m in messages], **opts)
     _assert_golden(f"{provider_id}__{fixture_id}", payload)
+
+
+# What each provider is sent about the time: a line under a result, a note after the first message
+# and after a break, none for a message that comes soon after.
+FIX_TIMES: list[dict[str, Any]] = [
+    {
+        "role": "user",
+        "content": "Weather in Paris?",
+        "_time": {"at": "2026-12-24T09:00:00-08:00"},
+    },
+    {"role": "assistant", "content": "", "tool_calls": [_tc("call_1")]},
+    {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "18C, clear.",
+        "_time": {"at": "2026-12-24T09:00:04-08:00", "ran_ms": 3_214},
+    },
+    {"role": "assistant", "content": "It's 18C and clear in Paris."},
+    {"role": "user", "content": "Thanks.", "_time": {"at": "2026-12-24T09:01:00-08:00"}},
+    {"role": "assistant", "content": "You're welcome."},
+    {"role": "user", "content": "And now?", "_time": {"at": "2026-12-24T16:30:00-08:00"}},
+]
+
+
+@pytest.mark.parametrize("provider_id,factory,model", _PROVIDERS, ids=[p[0] for p in _PROVIDERS])
+def test_wire_payload_times(provider_id: str, factory: type[LLMProvider], model: str) -> None:
+    provider = factory()
+    messages = fold_system_turns(
+        add_times(FIX_TIMES),
+        supports_mid_conversation_system=provider.get_capabilities(
+            model
+        ).supports_mid_conversation_system,
+        nonce="0123456789abcdef",
+    )
+    payload = _capture(provider, model=model, messages=messages, tools=_TOOLS)
+    _assert_golden(f"{provider_id}__times", payload)
 
 
 # The anthropic-compatible lane (vLLM /v1/messages) has no static capability

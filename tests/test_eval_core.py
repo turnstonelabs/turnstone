@@ -710,6 +710,9 @@ class TestHeadlessAttachments:
 
         user = [m for m in wires[0] if m["role"] == "user"][-1]
         assert user["content"][0] == {"type": "text", "text": "Summarize notes.md"}
+        # The note comes after the file, not in the user's own text in front of it.
+        assert "the current time is now" in user["content"][-1]["text"]
+        assert [part["type"] for part in user["content"][-3:]] == ["text", "document", "text"]
         documents = [p for p in user["content"] if p["type"] == "document"]
         assert documents == [
             {

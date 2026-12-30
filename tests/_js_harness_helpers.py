@@ -265,6 +265,18 @@ FakeElement.prototype.dispatchEvent = function(event) {
   return true;
 };
 document.createDocumentFragment = () => document.createElement('fragment');
+// A fragment hands its children over and is no part of the page itself.
+for (const name of ['appendChild', 'insertBefore', 'after']) {
+  const insert = FakeElement.prototype[name];
+  FakeElement.prototype[name] = function(node, before) {
+    if (!node || node.tagName !== 'FRAGMENT') return insert.call(this, node, before);
+    const parts = [...node.children];
+    // after() puts each one right behind this element, so the last goes first.
+    if (name === 'after') parts.reverse();
+    parts.forEach(part => insert.call(this, part, before));
+    return node;
+  };
+}
 document.createTextNode = text => {
   const node = document.createElement('text'); node.textContent = String(text); return node;
 };
@@ -327,19 +339,93 @@ globalThis.requestAnimationFrame = fn => { frames.push(fn); return frames.length
 const flushFrames = () => { while (frames.length) frames.shift()(); };
 """
 
-# Focus as a browser keeps it, opt-in: removing the focused node (or a node
-# holding it) hands focus to the body, and parentElement is the parent node.
+# Focus as a browser keeps it, opt-in, and parentElement is the parent node.  Only a control, or an
+# element with a tabindex, takes the focus, and not while it is detached, disabled or hidden.  The
+# element that has it loses it to the body: at once when it is removed or hidden, with the next
+# frame when it is disabled.  A disabled control gets no click.
 BROWSER_FOCUS = r"""
 Object.defineProperty(FakeElement.prototype, 'parentElement', {get() {
   return this.parentNode && this.parentNode.tagName ? this.parentNode : null;
 }});
-const removeNode = FakeElement.prototype.remove;
-FakeElement.prototype.remove = function() {
-  const active = document.activeElement;
-  const held = !!active && this.contains(active);
-  removeNode.call(this);
-  if (held) document.activeElement = document.body;
-};
+{
+  const CONTROLS = ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'];
+  const hidden = new WeakSet();
+  const disabled = new WeakSet();
+  const isShown = el => {
+    for (let at = el; at; at = at.parentNode) if (hidden.has(at)) return false;
+    return el.isConnected;
+  };
+  const observed = [];
+  globalThis.MutationObserver = class {
+    constructor(fn) { this.fn = fn; this.records = []; }
+    observe(target, {attributeFilter}) { observed.push({by: this, target, attributeFilter}); }
+  };
+  const report = (target, attributeName) => {
+    for (const {by, target: at, attributeFilter} of observed) {
+      if (at !== target || !attributeFilter.includes(attributeName)) continue;
+      if (!by.records.length) queueMicrotask(() => by.fn(by.records.splice(0)));
+      by.records.push({type: 'attributes', target, attributeName});
+    }
+  };
+  const takesFocus = el => isShown(el) && !disabled.has(el) &&
+    (el.hasAttribute('tabindex') || el.tabIndex >= 0 || CONTROLS.includes(el.tagName) ||
+      (el.tagName === 'A' && !!(el.href || el.getAttribute('href'))));
+  const drop = el => {
+    document.activeElement = document.body;
+    el.dispatch('blur');
+  };
+  const flag = (name, set, lost) => Object.defineProperty(FakeElement.prototype, name, {
+    get() { return set.has(this); },
+    set(value) {
+      if (value || set.has(this)) report(this, name);
+      if (value) set.add(this);
+      else set.delete(this);
+      if (value) lost(this);
+    },
+  });
+  flag('hidden', hidden, el => {
+    const active = document.activeElement;
+    if (active && active !== document.body && el.contains(active)) drop(active);
+  });
+  flag('disabled', disabled, el => {
+    if (document.activeElement !== el) return;
+    requestAnimationFrame(() => {
+      if (document.activeElement === el && disabled.has(el)) drop(el);
+    });
+  });
+  FakeElement.prototype.focus = function() {
+    const active = document.activeElement;
+    if (active === this || !takesFocus(this)) return;
+    document.activeElement = this;
+    if (active && active !== document.body) active.dispatch('blur');
+  };
+  const removeNode = FakeElement.prototype.remove;
+  FakeElement.prototype.remove = function() {
+    const active = document.activeElement;
+    const held = !!active && active !== document.body && this.contains(active);
+    removeNode.call(this);
+    if (held) document.activeElement = document.body;
+  };
+  const click = FakeElement.prototype.click;
+  FakeElement.prototype.click = function() { if (!disabled.has(this)) click.call(this); };
+}
+"""
+
+# Clicks as a person makes them, opt-in after BROWSER_FOCUS: only on what can be seen, so not in
+# something hidden, nor in the card of a sub-agent that is shut (conversation.css hides its body).
+VISIBLE_CLICKS = r"""
+{
+  const click = FakeElement.prototype.click;
+  FakeElement.prototype.click = function() {
+    for (let at = this; at; at = at.parentNode) {
+      const shut = at.classList.contains('conv-agent-body') &&
+        at.parentNode.dataset.collapsed === 'true';
+      if (at.hidden || shut) throw Error('nobody can click this: ' + this.className);
+    }
+    if (!this.isConnected) throw Error('not on the page: ' + this.className);
+    click.call(this);
+  };
+}
 """
 
 # Node removal as pane teardown does it, opt-in after PANE_DOM: ``removeChild``

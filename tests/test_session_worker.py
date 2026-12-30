@@ -125,6 +125,8 @@ def _make_blocked_principal_session(
     session._acting_user_id = previous_actor
     session._mcp_user_id = "owner"
     session._queued_lock = threading.Lock()
+    session._queue_changes = 0
+    session._queue_closed = False
     session._queued_messages = collections.OrderedDict()
     session._retracted_while_popped = set()
     session._popped_in_flight = set()
@@ -605,6 +607,93 @@ def test_abandoned_worker_does_not_clear_successor_principal_claim() -> None:
     assert ws.worker_thread is sentinel
     assert ws._worker_running is True
     assert ws._worker_principal_id == "bob"
+
+
+def _held_by_a_waiter(ws: Workstream, session: _SendSession, told: list[str], name: str) -> None:
+    """Start a turn for a caller that waits for it, which *told* then holds as *name*."""
+
+    def on_release() -> None:
+        assert ws._lock.locked()
+        told.append(f"{name}, slot free: {not ws._worker_running}")
+
+    assert session_worker.send(
+        ws,
+        enqueue=lambda: pytest.fail("the slot is taken"),
+        run=lambda: session.send(name),
+        on_release=on_release,
+    )
+
+
+def test_who_waits_for_a_turn_is_told_once_that_it_is_over() -> None:
+    session = _SendSession()
+    ws = _make_ws(session)
+    told: list[str] = []
+    for name in ("first", "second"):
+        _held_by_a_waiter(ws, session, told, name)
+        assert ws.worker_thread is not None
+        ws.worker_thread.join(timeout=5)
+    assert told == ["first, slot free: True", "second, slot free: True"]
+
+    # Neither a forced Stop of the idle workstream nor the next turn tells them again.
+    with ws._lock:
+        session_worker.release_slot_locked(ws)
+    assert _send_message(ws, session, "third")
+    ws.worker_thread.join(timeout=5)
+    assert len(told) == 2
+
+
+def test_who_waits_for_a_turn_is_told_at_a_forced_stop() -> None:
+    """At the Stop, not once the thread that hangs has returned.  By then the slot is somebody
+    else's, who is told about their own turn only."""
+    hangs = threading.Event()
+    session = _SendSession(send_gate=hangs)
+    ws = _make_ws(session)
+    told: list[str] = []
+    _held_by_a_waiter(ws, session, told, "first")
+    abandoned = ws.worker_thread
+    assert abandoned is not None
+    with ws._lock:
+        session_worker.release_slot_locked(ws)
+    assert told == ["first, slot free: True"]
+
+    _held_by_a_waiter(ws, session, told, "second")
+    successor = ws.worker_thread
+    hangs.set()
+    for thread in (abandoned, successor):
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert told == ["first, slot free: True", "second, slot free: True"]
+
+
+def test_who_waits_for_a_turn_is_told_when_it_cant_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    ws = _make_ws(_SendSession())
+    told: list[str] = []
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        _held_by_a_waiter(ws, _SendSession(), told, "first")
+    assert told == ["first, slot free: True"]
+
+
+def test_a_turn_that_runs_already_tells_nobody_new() -> None:
+    hangs = threading.Event()
+    session = _SendSession(send_gate=hangs)
+    ws = _make_ws(session)
+    assert _send_message(ws, session, "first")
+    told: list[str] = []
+    assert session_worker.send(
+        ws,
+        enqueue=lambda: session.queue_message("second"),
+        run=lambda: pytest.fail("the slot is taken"),
+        on_release=lambda: told.append("told"),
+    )
+    hangs.set()
+    assert ws.worker_thread is not None
+    ws.worker_thread.join(timeout=5)
+    assert session.queue_calls == ["second"]
+    assert told == []
 
 
 def test_force_during_nonabandonable_mutation_keeps_slot_until_owner_exits() -> None:

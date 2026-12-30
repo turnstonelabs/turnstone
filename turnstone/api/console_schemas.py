@@ -66,6 +66,7 @@ class ClusterNodeInfo(BaseModel):
     total_tokens: int = 0
     started: float = 0.0
     reachable: bool = True
+    reachable_reason: str = ""
     health: dict[str, Any] = Field(default_factory=dict)
     version: str = ""
 
@@ -126,6 +127,7 @@ class NodeDetailResponse(BaseModel):
     workstreams: list[ClusterWorkstreamInfo] = []
     aggregate: dict[str, int] = Field(default_factory=dict)
     reachable: bool = True
+    reachable_reason: str = ""
     metadata: list[NodeMetadataEntry] = Field(default_factory=list)
 
 
@@ -139,6 +141,7 @@ class ClusterSnapshotNode(BaseModel):
     server_url: str = ""
     max_ws: int = 10
     reachable: bool = True
+    reachable_reason: str = ""
     version: str = ""
     health: dict[str, Any] = Field(default_factory=dict)
     aggregate: dict[str, int] = Field(default_factory=dict)
@@ -821,9 +824,10 @@ class McpServerInfo(BaseModel):
 
 
 class McpSkippedTool(BaseModel):
-    """A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema.
+    """A tool a server lists that its catalog leaves out.
 
-    ``reason`` names the field of the input schema that is wrong and what is wrong with it.
+    ``reason`` names the field of the input schema that is not valid JSON Schema and what is wrong
+    with it, or says why a question about a call couldn't show the tool's name.
     """
 
     name: str

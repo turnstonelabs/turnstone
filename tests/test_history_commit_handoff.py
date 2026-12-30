@@ -17,7 +17,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import make_registered_session, make_result, make_session
+from tests._session_helpers import (
+    make_registered_session,
+    make_result,
+    make_session,
+    untimed_meta,
+)
 from tests.test_session_manager import _make_manager
 from turnstone.core import session as session_module
 from turnstone.core.attachments import Attachment
@@ -626,7 +631,7 @@ def test_tool_admission_projects_final_row_once_to_two_tabs_without_recounting(
     # the plain ``save_message`` shape writes.  The accepted SSE payload
     # asserted above deliberately does NOT grow the key: it is audit
     # metadata, and every listener-facing projection stays public-safe.
-    assert json.loads(attachment_saves[0]["meta"]) == {
+    assert untimed_meta(attachment_saves[0]["meta"]) == {
         "effect_status": "unknown",
         "preview": descriptor,
         "acting_principal": "owner",
@@ -712,8 +717,8 @@ def test_both_tool_persist_shapes_stamp_one_acting_principal(tmp_db: Any) -> Non
     ):
         session.send("run both probes", acting_user_id="user-alice")
 
-    assert json.loads(store.tool_meta["call-answered"]) == {"acting_principal": "user-alice"}
-    assert json.loads(store.tool_meta["call-dropped"]) == {
+    assert untimed_meta(store.tool_meta["call-answered"]) == {"acting_principal": "user-alice"}
+    assert untimed_meta(store.tool_meta["call-dropped"]) == {
         "effect_status": "unknown",
         "acting_principal": "user-alice",
     }
@@ -738,7 +743,7 @@ def test_unattributed_lane_tool_rows_omit_the_principal_key(tmp_db: Any) -> None
     ):
         session.send("run")
 
-    assert store.tool_meta[_TOOL_CALL["id"]] is None
+    assert untimed_meta(store.tool_meta[_TOOL_CALL["id"]]) == {}
 
 
 def test_tool_repair_stamps_exact_event_before_unrelated_concurrent_frame(
@@ -888,6 +893,7 @@ def test_top_level_tool_id_reuse_across_batches_stays_occurrence_local(
         if name == "first_probe":
             session._tool_error_flags[call_id] = True
             session._tool_status[call_id] = EffectStatus.UNKNOWN
+            session._tool_run_s[call_id] = 3.0
             return [(call_id, "first guarded output")], None
         return [(call_id, "second guarded output")], None
 
@@ -926,8 +932,10 @@ def test_top_level_tool_id_reuse_across_batches_stays_occurrence_local(
     ]
     assert live_rows[2]["is_error"] is True
     assert live_rows[2]["_effect_status"] == EffectStatus.UNKNOWN.value
+    assert live_rows[2]["_time"]["ran_ms"] == 3000
     assert live_rows[4].get("is_error") is not True
     assert "_effect_status" not in live_rows[4]
+    assert "ran_ms" not in live_rows[4]["_time"]
 
     durable_rows = store.snapshot()
     assert [row["role"] for row in durable_rows] == [

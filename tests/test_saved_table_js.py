@@ -549,6 +549,22 @@ assert.equal(pending(), true, 'the rest wait for the fresh page');
     )
 
 
+def test_deleting_saved_sessions_says_so_to_the_open_tabs():
+    """They have no tab of their own, but the tabs of their sub-agents may be open."""
+    _run(
+        _DELETE_DIALOG
+        + r"""
+const told = [];
+window.TS_SHELL = {notifySessionClosed: (...args) => told.push(args)};
+await open(rows(0, 20), 45);
+table.controller.start();
+click(body.children[0]); click(body.children[1]);
+await deleteSelected();
+assert.deepEqual(told, [['ws-0', 'deleted'], ['ws-1', 'deleted']]);
+"""
+    )
+
+
 def test_closing_the_delete_results_fetches_even_with_nothing_waiting():
     _run(
         _DELETE_DIALOG

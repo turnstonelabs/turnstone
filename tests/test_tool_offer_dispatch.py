@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import functools
 import json
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -30,8 +31,10 @@ from tests._session_helpers import (
     make_session,
     prepare_call,
     replace_session_lane,
+    resume_notes,
     session_offer,
     tool_offer,
+    untimed_result,
 )
 from turnstone.core.log import ctx_node_id, ctx_request_id, ctx_user_id, ctx_ws_id
 from turnstone.core.model_turn import ModelLane, ModelTurnResult, ToolOffer, model_turn
@@ -39,9 +42,10 @@ from turnstone.core.output_guard import ControllerText
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.providers import ModelCapabilities, StreamChunk, ToolCallDelta
 from turnstone.core.session import ChatSession
-from turnstone.core.tools import BUILTIN_TOOL_NAMES, TASK_AGENT_TOOLS
+from turnstone.core.tools import BUILTIN_TOOL_NAMES
 from turnstone.core.trajectory import Role, Turn, turn_from_dict
 from turnstone.core.workstream import WorkstreamKind
+from turnstone.prompts import build_operator_instruction_declaration
 
 # What a model reads when it calls a tool its request did not offer: the words for a name no
 # tool has, whatever the tool is. The names of the tools it was offered follow.
@@ -981,139 +985,89 @@ class TestAdvertisedIsDispatchable:
 
 
 # ---------------------------------------------------------------------------
-# The other loops hold their own offers
+# The eval's loop holds its own offer
 # ---------------------------------------------------------------------------
 
 
-def _agent_results(provider: MagicMock, request: int = 1) -> dict[str, str]:
-    """The tool results a task agent sent back to its model on *request*, by call id."""
-    messages = provider.create_streaming.call_args_list[request].kwargs["messages"]
-    return {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
-
-
-class TestTaskAgent:
-    def test_an_agent_is_held_to_its_own_offer_through_the_shared_path(self, tmp_db) -> None:
-        """The agent's request offered two tools. The session offers ``bash`` and ``memory``;
-        the agent's request did not, so the path the main loop uses refuses them and lists the
-        agent's tools."""
-        session = _session()
-        provider = arm_session(
-            session,
-            _reply(
-                _call("bash", {"command": "id"}),
-                _call("memory", {"action": "list"}),
-                _call("rm_everything"),
-                _call("read_file", {"path": "/x"}),
-            ),
-            _answer(),
-        )
-
-        with (
-            patch.object(session, "_exec_bash") as bash,
-            patch.object(session, "_exec_memory") as memory,
-            patch.object(
-                session, "_exec_read_file", return_value=("call-read_file", "contents")
-            ) as read_file,
-        ):
-            session._run_agent(
-                [Turn.system("task identity"), Turn.user("look it up")],
-                label="task",
-                tools=[_tool("read_file"), _tool("search")],
-                auto_tools={"read_file"},
-                parent_call_id="task-parent",
-                principal_id="user-a",
-            )
-
-        assert _sent(provider, 0) == {"read_file", "search"}
-        bash.assert_not_called()
-        memory.assert_not_called()
-        read_file.assert_called_once()
-        results = _agent_results(provider)
-        # A tool the session holds, one it holds and the agent lane does not, and a name no
-        # tool has: all three read alike.
-        listing = f"Other tools offered now: read_file, search. {EXACT_NAME}"
-        for name in ("bash", "memory", "rm_everything"):
-            assert results[f"call-{name}"] == f"Tool '{name}' {NOT_AVAILABLE} {listing}"
-        assert results["call-read_file"] == "contents"
-
-    def test_a_task_agent_reaches_exactly_the_tools_its_request_sent(self, tmp_db) -> None:
-        """Through ``_exec_task``, which builds the agent's envelope. One reply calls every
-        builtin: the calls that reach a preparer are the tools the agent's request sent, and
-        every other is refused, the session's own tools that the agent lane lacks among them.
-        With no search backend that includes ``web_search``; and it includes the tool that
-        starts an agent, which no agent is sent."""
-        with patch("turnstone.core.session.get_searxng_url", return_value=None):
-            session = _session()
-        reached: list[str] = []
-        ran: list[str] = []
-        ui_errors: list[str] = []
-        session.ui.on_error = ui_errors.append
-        table = _spied_table(session, reached, ran)
-        every_builtin = sorted(table)
-        provider = arm_session(
-            session, _reply(*(_call(name) for name in every_builtin)), _answer("done")
-        )
-
-        with (
-            patch.object(session, "_tool_preparers", return_value=table),
-            patch.object(session, "_evaluate_intent", return_value=None),
-        ):
-            session._exec_task({"call_id": "task-1", "prompt": "search the web"})
-
-        sent = _sent(provider, 0)
-        results = _agent_results(provider)
-        refused = {
-            call_id.removeprefix("call-")
-            for call_id, text in results.items()
-            if NOT_AVAILABLE in text
-        }
-        assert set(reached) == sent
-        assert set(ran) == sent
-        assert refused == set(every_builtin) - sent
-        assert {"web_search", "task_agent"} <= refused
-        # A call for another agent reads as any other refused call, and the operator is told.
-        assert results["call-task_agent"].startswith(f"Tool 'task_agent' {NOT_AVAILABLE}")
-        assert "Model called a tool that was not offered: 'task_agent'" in ui_errors
-        # Tools the session's own request sends, and the agent's does not.
-        assert (session_offer(session).names - sent) & refused
-
-    def test_an_agent_is_sent_its_mcp_tools_outright_and_no_search_tool(self, tmp_db) -> None:
-        """With tool search on, the session's own request holds MCP tools back behind the
-        search tool. An agent's request sends them all and has no search tool, so no call of
-        an agent's is answered with the hint to load a tool. That matters for the operator's
-        notice of the hint: a notice raised inside an agent is not shown on the web pane."""
-        session = _session(mcp_client=_mcp("mcp__docs__read", "mcp__docs__write"), tool_search="on")
-        provider = arm_session(session, _answer("done"))
-        own = session_offer(session)
-        assert "tool_search" in own.shown and "mcp__docs__write" not in own
-
-        session._exec_task({"call_id": "task-1", "prompt": "look it up"})
-
-        sent = _sent(provider, 0)
-        assert "tool_search" not in sent
-        assert {"mcp__docs__read", "mcp__docs__write"} <= sent
-
-    @pytest.mark.parametrize("holds_bash", [True, False], ids=["bash", "no-bash"])
-    def test_an_agent_of_a_persona_with_bash_is_sent_the_tools_that_come_with_it(
-        self, tmp_db, holds_bash: bool
-    ) -> None:
-        """An agent works within its session's persona, so its request follows the same set."""
-        companions = {"bash_output", "kill_shell"}
-        tools = ("read_file", "bash") if holds_bash else ("read_file",)
-        session = _session(persona_snapshot=_persona(*tools))
-        provider = arm_session(session, _answer("done"))
-
-        session._exec_task({"call_id": "task-1", "prompt": "look it up"})
-
-        assert _sent(provider, 0) & companions == (companions if holds_bash else set())
-
-    def test_no_agent_is_sent_the_tool_that_starts_an_agent(self) -> None:
-        """What keeps an agent from starting another is that the tool is in no agent's list:
-        the shared path then refuses it as it refuses any name the request did not send."""
-        assert "task_agent" not in {tool["function"]["name"] for tool in TASK_AGENT_TOOLS}
+def _calls_with_a_run_time(provider: MagicMock, words: str) -> set[str]:
+    """The calls whose results show how long they ran, in a second request that opens with
+    *words* and the time."""
+    messages = provider.create_streaming.call_args_list[1].kwargs["messages"]
+    opening = next(m["content"] for m in messages if m["role"] == "user")
+    said, _, note = opening.partition("\n\n[start system-reminder_")
+    assert said == words and "the current time is now" in note
+    results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    return {
+        call_id
+        for call_id, text in results.items()
+        if ", ran " in text[len(untimed_result(text)) :]
+    }
 
 
 class TestEvalHarness:
+    def test_the_headless_loop_tells_the_model_the_time(self, tmp_db) -> None:
+        """As the send path does, so that a score describes what production sends."""
+        from turnstone.eval.core import HeadlessSession
+
+        session = HeadlessSession(client=MagicMock(), model="eval-model")
+        try:
+            provider = arm_session(
+                session, _reply(_call("bash", {"command": "id"}), _call("rm_everything")), _answer()
+            )
+            with patch.object(session, "_exec_bash", return_value=("call-bash", "uid=1000")):
+                session.send_headless("go", max_turns=2)
+        finally:
+            session.close()
+        assert _calls_with_a_run_time(provider, "go") == {"call-bash"}
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [build_operator_instruction_declaration("0123456789abcdef"), "Answer in French."],
+        ids=["from-another-session", "from-a-file"],
+    )
+    def test_a_run_marks_operator_turns_as_its_prompt_declares(self, tmp_db, prompt: str) -> None:
+        """A prompt under test was not composed by the session that runs it.  A marker it does not
+        declare is one it tells the model to distrust.  Every run of a prompt sends the same one,
+        so a server can keep it cached."""
+        from turnstone.eval.core import HeadlessSession
+
+        session, other_run = (
+            HeadlessSession(client=MagicMock(), model="eval-model", system_prompt_override=prompt)
+            for _ in range(2)
+        )
+        assert session.system_messages == other_run.system_messages
+        other_run.close()
+        try:
+            provider = arm_session(session, _answer())
+            session.send_headless("go", max_turns=1)
+        finally:
+            session.close()
+        [request] = provider.create_streaming.call_args_list
+        system, user = request.kwargs["messages"][:2]
+        assert user["content"].split("\n")[0] == "go"
+        assert system["content"].startswith(prompt)
+        (declared,) = re.findall(r"`\[start system-reminder_(\w+)\]`", system["content"])
+        assert re.findall(r"\[start system-reminder_(\w+)\]", user["content"]) == [declared]
+
+    def test_a_task_agent_call_is_logged_and_starts_nothing(self, tmp_db) -> None:
+        """A case scores that the model delegates.  What a sub-agent would make of it isn't
+        scored, and the eval has nothing to run one on."""
+        from turnstone.eval.core import HeadlessSession
+
+        session = HeadlessSession(client=MagicMock(), model="eval-model")
+        try:
+            provider = arm_session(
+                session, _reply(_call("task_agent", {"prompt": "look"})), _answer()
+            )
+            with patch.object(session, "_evaluate_intent", return_value=None):
+                [entry] = session.send_headless("go", max_turns=2)
+        finally:
+            session.close()
+        assert "task_agent" in _sent(provider, 0)
+        assert (entry["tool"], entry["args"]) == ("task_agent", {"prompt": "look"})
+        assert entry["result"] == ("No sub-agents run in this evaluation. Do this part yourself.")
+        assert provider.create_streaming.call_count == 2
+
     @pytest.mark.parametrize(
         "backend", [None, "http://searxng.example.com"], ids=["no-backend", "backend"]
     )
@@ -1456,7 +1410,11 @@ _DISPATCH_INTERNALS = {
         ("core/session.py", "ChatSession._prepare_tool_for_principal"),
         ("core/session.py", "ChatSession._safe_prepare_tool"),
     },
-    "_prepare_tool_item": {("core/session.py", "ChatSession._prepare_tool")},
+    "_prepare_tool_item": {
+        ("core/session.py", "ChatSession._prepare_tool"),
+        # Asks its base class whether the call needs approval, and runs none.
+        ("eval/output_guard.py", "GuardEvalSession._prepare_tool_item"),
+    },
     "_tool_preparers": {
         ("core/session.py", "ChatSession._prepare_tool_item"),
         # Words a refusal: whether the refused name is a builtin.
@@ -1578,7 +1536,6 @@ class TestNoWayAround:
 
         assert {scope for scope, _offer in handed} >= {
             "ChatSession.send",
-            "ChatSession._run_agent_loop",
             "HeadlessSession._run_headless_loop",
         }
         assert [scope for scope, offer in handed if not _rides_a_result(scope, offer)] == []
@@ -1844,9 +1801,5 @@ class TestRecallPointer:
 
         _summary, resume = TestMemoryOff._drive_advised_compaction(session)
 
-        [nudge] = [
-            call.args[0]
-            for call in resume.call_args_list
-            if call.kwargs.get("source") == "compaction_resume"
-        ]
+        [nudge] = resume_notes(resume)
         assert nudge == (NUDGE_COMPACTION_RESUME if pointed else NUDGE_COMPACTION_RESUME_NO_RECALL)

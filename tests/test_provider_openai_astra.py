@@ -289,7 +289,7 @@ def test_tool_continuation_preserves_reasoning_and_inline_instructions(sdk_bound
 
 
 @pytest.mark.parametrize("replay_reasoning", [False, True])
-def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reasoning):
+def test_phased_replay_through_sdk(sdk_boundary, replay_reasoning):
     client, requests, outputs = sdk_boundary
     provider = create_provider("openai")
     registry = MagicMock()
@@ -350,16 +350,13 @@ def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reas
         ]
     )
     turns = [Turn.system("Base"), Turn.user("Find it")]
-    wire_id_map = {}
     first = model_turn(
         lane,
         turns,
-        mint=lambda original: f"agent::{original}",
-        wire_id_map=wire_id_map,
         prepare_wire=_prepare,
     )
     assert first.turn.text == "Checking. The answer.\n\nSources:\n- [Source](https://example.com)"
-    assert first.turn.tool_calls[0].id == "agent::call_test"
+    assert first.turn.tool_calls[0].id == "call_test"
     assert [b["phase"] for b in first.turn.native.blocks if b["type"] == "message"] == [
         "commentary",
         "final_answer",
@@ -367,12 +364,12 @@ def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reas
     turns.extend(
         [
             first.turn,
-            Turn.tool("agent::call_test", "Found"),
+            Turn.tool("call_test", "Found"),
             Turn.system("Use the result carefully", source="tool_advisory"),
         ]
     )
     before = copy.deepcopy(turns)
-    model_turn(lane, turns, wire_id_map=wire_id_map, prepare_wire=_prepare)
+    model_turn(lane, turns, prepare_wire=_prepare)
     assert turns == before
     items = requests[1]["input"]
     expected = [
@@ -392,6 +389,49 @@ def test_phased_replay_through_sdk_and_minted_tool_ids(sdk_boundary, replay_reas
     if not replay_reasoning:
         expected = [item for item in expected if item["type"] != "reasoning"]
     assert items == expected
+
+
+def test_a_reply_with_a_repeated_call_id_goes_back_as_it_was_written(sdk_boundary):
+    """Its text keeps the phase, and its call and the result have an id of their own."""
+    client, requests, outputs = sdk_boundary
+    provider = create_provider("openai")
+    lane = ModelLane(
+        provider,
+        client,
+        "gpt-6-astra",
+        alias="astra",
+        capabilities=provider.get_capabilities("gpt-6-astra"),
+    )
+    outputs.append(
+        [
+            {
+                "type": "message",
+                "id": "msg_test",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": "Checking.", "annotations": []}],
+            },
+            {
+                "type": "function_call",
+                "id": "fc_test",
+                "call_id": "call_0",
+                "name": "lookup",
+                "arguments": "{}",
+                "status": "completed",
+            },
+        ]
+    )
+    turns = [Turn.system("Base"), Turn.user("Find it")]
+    first = model_turn(lane, turns, taken_call_ids=lambda: {"call_0"}, prepare_wire=_prepare)
+    turns.extend([first.turn, Turn.tool(first.turn.tool_calls[0].id, "Found")])
+    model_turn(lane, turns, prepare_wire=_prepare)
+    assert requests[1]["input"] == [
+        {"type": "message", "role": "user", "content": "Find it"},
+        {"type": "message", "role": "assistant", "content": "Checking.", "phase": "commentary"},
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "Found"},
+    ]
 
 
 @pytest.mark.parametrize("role", ["system", "developer"])

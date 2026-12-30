@@ -498,13 +498,17 @@ def close_stale_orphans_on_connection(
     ``set_state`` moved out of the bulk-close set is neither closed nor
     reported. A row loaded by any live process carries a live owner lease, so
     the lease predicate protects it (PostgreSQL re-evaluates it against a
-    concurrent acquisition's committed version of each row the UPDATE locks),
+    concurrent acquisition's committed version of each row the statement locks),
     and the same statement fences out an expired lease. ``updated`` keeps the
     session's last real use (see the protocol docstring). The caller commits.
+
+    The rows come in no order, a conversation and its sub-agents among them. So on PostgreSQL
+    it never waits for a row that another transaction holds, or it and a delete, which locks
+    the conversation first, could wait for each other. The next pass closes what it skips.
     """
     dialect_name = conn.dialect.name
-    stmt = (
-        sa.update(workstreams)
+    stale = (
+        sa.select(workstreams.c.ws_id)
         .where(
             workstreams.c.kind == WorkstreamKind(kind).value,
             workstreams.c.state.in_(BULK_CLOSE_STATE_VALUES),
@@ -512,11 +516,21 @@ def close_stale_orphans_on_connection(
             unleased_predicate(dialect_name),
             unheld_since_predicate(dialect_name, cutoff),
         )
-        .values(state="closed", **fence_out_values())
-        .returning(workstreams.c.ws_id)
+        .with_for_update(skip_locked=True)
     )
     if exclude_ws_ids:
         # Nothing to exclude leaves out ``NOT IN ()`` and SQLAlchemy's
         # empty-collection warning.
-        stmt = stmt.where(~workstreams.c.ws_id.in_(exclude_ws_ids))
-    return [row[0] for row in conn.execute(stmt)]
+        stale = stale.where(~workstreams.c.ws_id.in_(exclude_ws_ids))
+    stmt = (
+        sa.update(workstreams)
+        .where(workstreams.c.ws_id.in_(stale))
+        .values(state="closed", **fence_out_values())
+        .returning(workstreams.c.ws_id, workstreams.c.parent_call_id)
+    )
+    closed = conn.execute(stmt).fetchall()
+    # A sub-agent's watches end with its run, and a crash cut that short. Nobody opens it again.
+    cut_short = [row.ws_id for row in closed if row.parent_call_id is not None]
+    if cut_short:
+        conn.execute(sa.delete(watches).where(watches.c.ws_id.in_(cut_short)))
+    return [row.ws_id for row in closed]

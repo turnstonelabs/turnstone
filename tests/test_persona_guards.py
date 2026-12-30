@@ -25,7 +25,6 @@ from turnstone.core.personas import PersonaSnapshot, snapshot_from_persona
 from turnstone.core.session import ChatSession
 from turnstone.core.storage import get_storage
 from turnstone.core.storage._utils import PERSONA_MUTABLE
-from turnstone.core.tools import TASK_AGENT_TOOLS
 from turnstone.core.trajectory import Turn, turn_from_dict
 from turnstone.core.workstream import WorkstreamKind
 
@@ -391,8 +390,8 @@ class TestMemoryOff:
         Mirrors ``test_cooperative_compaction.py``'s end-to-end recipe: the
         model pauses mid-task (latching ``_compaction_advised``), the turn is
         over-threshold, a real summary is produced via ``_utility_completion``,
-        and the loop hands a ``compaction_resume`` user turn back.  Returns the
-        ``_utility_completion`` and ``_append_user_turn`` spies so callers can
+        and the loop goes on from a ``compaction_resume`` note.  Returns the
+        ``_utility_completion`` and ``_append_system_turn`` spies so callers can
         assert the spill happened and which resume-nudge variant fired.
         """
         from types import SimpleNamespace
@@ -434,7 +433,9 @@ class TestMemoryOff:
             patch.object(session, "_emit_state"),
             patch.object(session, "_estimated_prompt_tokens", side_effect=est),
             patch.object(session, "_utility_completion", return_value=summary) as uc,
-            patch.object(session, "_append_user_turn", wraps=session._append_user_turn) as resume,
+            patch.object(
+                session, "_append_system_turn", wraps=session._append_system_turn
+            ) as resume,
         ):
             session.send("go")
         return uc, resume
@@ -445,7 +446,7 @@ class TestMemoryOff:
         # memory-off hides only the memory tool — recall stays visible, so an
         # actual compaction spills a summary AND the resume nudge points at
         # recall (NUDGE_COMPACTION_RESUME).
-        from tests._session_helpers import make_session
+        from tests._session_helpers import make_session, resume_notes
         from turnstone.core.metacognition import NUDGE_COMPACTION_RESUME
 
         session = make_session(
@@ -459,18 +460,14 @@ class TestMemoryOff:
         assert session._persona_tool_visible("recall")
         uc, resume = self._drive_advised_compaction(session)
         assert uc.call_count >= 1  # a real summary was produced (the spill)
-        resume_calls = [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
-        assert len(resume_calls) == 1
-        assert resume_calls[0].args[0] == NUDGE_COMPACTION_RESUME
+        assert resume_notes(resume) == [NUDGE_COMPACTION_RESUME]
 
     def test_real_compaction_recall_pointer_when_recall_hidden(
         self, tmp_db, mock_openai_client
     ) -> None:
         # scribe-shaped empty toolset hides recall — the spill still happens
         # but the resume nudge switches to the no-recall variant.
-        from tests._session_helpers import make_session
+        from tests._session_helpers import make_session, resume_notes
         from turnstone.core.metacognition import NUDGE_COMPACTION_RESUME_NO_RECALL
 
         session = make_session(
@@ -484,15 +481,11 @@ class TestMemoryOff:
         assert not session._persona_tool_visible("recall")
         uc, resume = self._drive_advised_compaction(session)
         assert uc.call_count >= 1
-        resume_calls = [
-            c for c in resume.call_args_list if c.kwargs.get("source") == "compaction_resume"
-        ]
-        assert len(resume_calls) == 1
-        assert resume_calls[0].args[0] == NUDGE_COMPACTION_RESUME_NO_RECALL
+        assert resume_notes(resume) == [NUDGE_COMPACTION_RESUME_NO_RECALL]
 
 
 # ---------------------------------------------------------------------------
-# Guard 5 — MCP-off is session-wide: no merge into _tools OR _task_tools,
+# Guard 5 — MCP-off is session-wide: no merge into _tools,
 # no listeners, refresh callback inert.
 # ---------------------------------------------------------------------------
 
@@ -511,9 +504,6 @@ class TestMcpOff:
         assert session._mcp_client is None
         names = {t["function"]["name"] for t in session._tools if "function" in t}
         assert "mcp_widget" not in names
-        task_names = {t["function"]["name"] for t in session._task_tools if "function" in t}
-        assert "mcp_widget" not in task_names
-        assert "memory" not in task_names
         mcp.add_listener.assert_not_called()
         mcp.add_resource_listener.assert_not_called()
         mcp.add_prompt_listener.assert_not_called()
@@ -521,16 +511,6 @@ class TestMcpOff:
         session._on_mcp_tools_changed()
         names_after = {t["function"]["name"] for t in session._tools if "function" in t}
         assert "mcp_widget" not in names_after
-        task_names_after = {t["function"]["name"] for t in session._task_tools if "function" in t}
-        assert "memory" not in task_names_after
-
-    def test_memory_off_does_not_touch_task_tools(self, tmp_db, mock_openai_client) -> None:
-        # The deliberate asymmetry with guard 5: memory-off shapes the
-        # persona's OWN hands; task agents keep their identity/envelope.
-        session = _session(mock_openai_client, persona_snapshot=_snap(memory=False))
-        assert [t["function"]["name"] for t in session._task_tools] == [
-            t["function"]["name"] for t in TASK_AGENT_TOOLS
-        ]
 
 
 # ---------------------------------------------------------------------------
@@ -872,7 +852,7 @@ class TestPolicyComposition:
     def test_db_policy_rides_on_top_of_override(self) -> None:
         from turnstone.prompts import ClientType, SessionContext, compose_system_message
 
-        ctx = SessionContext(current_datetime="2026-07-02T10:00", timezone="UTC", username="guard")
+        ctx = SessionContext(timezone="UTC", username="guard")
         policies = [
             {"name": "mandatory", "content": "ALWAYS-ON-POLICY", "enabled": True},
             {
@@ -1226,6 +1206,7 @@ class TestForkAdoptsStamp:
             session_factory=_session_factory,
         )
         mgr = SessionManager(adapter, storage=get_storage(), max_active=10, event_emitter=adapter)
+        adapter.attach(mgr)
         handler = make_create_handler(
             SessionEndpointConfig(
                 permission_gate=None,
@@ -1698,6 +1679,7 @@ class TestCreateStampsPersona:
             session_factory=_session_factory,
         )
         mgr = SessionManager(adapter, storage=get_storage(), max_active=10, event_emitter=adapter)
+        adapter.attach(mgr)
         handler = make_create_handler(
             SessionEndpointConfig(
                 permission_gate=None,
@@ -1984,6 +1966,146 @@ class TestPersonaDiscovery:
         item = session._prepare_spawn_workstream("c1", {"persona": "nope"})
         assert item.get("error")
         assert "Available for interactive: engineer (default), writer" in item["error"]
+
+
+def _mcp_catalog(*names: str) -> MagicMock:
+    client = MagicMock()
+    client.get_tools.return_value = [{"function": {"name": name}} for name in names]
+    client.resource_count_for_user.return_value = 0
+    client.prompt_count_for_user.return_value = 0
+    return client
+
+
+class TestHeldTools:
+    """What a session has itself: the card of a ``task_agent`` call names the tools beyond it."""
+
+    @pytest.mark.parametrize(
+        ("snapshot", "held", "lacking"),
+        [
+            (None, ["bash", "memory", "mcp__docs__read"], ["read_resource", "use_prompt"]),
+            (_snap(tools=frozenset({"bash"})), ["bash", "kill_shell"], ["read_file"]),
+            (_snap(tools=frozenset({"bash"})), [], ["mcp__docs__read"]),
+            # Its own tool search can load the rest of the catalog, but no builtin tool.
+            (_snap(tools=frozenset({"tool_search"})), ["mcp__docs__read"], ["bash"]),
+            (_snap(mcp=False), ["bash"], ["mcp__docs__read", "read_resource"]),
+            (_snap(memory=False), ["bash"], ["memory"]),
+        ],
+    )
+    def test_a_session_holds_what_it_is_offered_or_can_load(
+        self, tmp_db, mock_openai_client, snapshot, held, lacking
+    ) -> None:
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=snapshot,
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        names = session._held_tool_names()
+        assert names.issuperset(held)
+        assert names.isdisjoint([*lacking, "no_such_tool", ""])
+
+    def test_a_search_an_operator_revoked_loads_nothing(self, tmp_db, mock_openai_client) -> None:
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"tool_search"})),
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        session._revoked_tools = frozenset({"tool_search"})
+        assert "mcp__docs__read" not in session._held_tool_names()
+
+
+class TestTaskCardNamesAddedTools:
+    """The card of a ``task_agent`` call says what a named persona brings along."""
+
+    @staticmethod
+    def _card(session: ChatSession, **persona: Any) -> tuple[str, str]:
+        get_storage().create_persona(
+            {
+                "persona_id": "p-helper",
+                "name": "helper",
+                "base_prompt": "x",
+                "applies_to_kinds": ["interactive"],
+                **persona,
+            }
+        )
+        item = session._prepare_task("t1", {"prompt": "go", "persona": "helper"})
+        assert item["needs_approval"] is True, item
+        return item["header"], item["preview"]
+
+    def test_the_card_lists_what_the_conversation_lacks(self, tmp_db, mock_openai_client) -> None:
+        """In the header and in the preview: a channel or tree card shows only one of them."""
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"read_file", "task_agent"})),
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        header, preview = self._card(
+            session, tool_allowlist=["read_file", "bash", "write_file", "tool_search"]
+        )
+        # ``bash_output`` and ``kill_shell`` come with ``bash``, as every list of a set says.
+        added = "bash, write_file, mcp__docs__read"
+        assert header == f"\u2699 task_agent (autonomous agent, persona: helper, adds: {added})"
+        # A sub-agent can make the call, and the conversation above it may have them.
+        said = "Adds tools that the agent making this call doesn't have"
+        assert preview == f"    {said}: {added}\n    go"
+
+    @pytest.mark.parametrize(
+        "persona",
+        [{}, {"tool_allowlist": ["read_file"]}, {"mcp_enabled": False, "memory_enabled": False}],
+    )
+    def test_a_persona_that_adds_nothing_leaves_the_card_as_it_was(
+        self, tmp_db, mock_openai_client, persona
+    ) -> None:
+        session = _session(mock_openai_client, mcp_client=_mcp_catalog("mcp__docs__read"))
+        assert self._card(session, **persona) == (
+            "\u2699 task_agent (autonomous agent, persona: helper)",
+            "    go",
+        )
+
+    @pytest.mark.parametrize(
+        ("off", "left"),
+        [({"mcp_enabled": False}, "memory"), ({"memory_enabled": False}, "mcp__docs__read")],
+    )
+    def test_the_card_leaves_out_what_a_persona_switches_off(
+        self, tmp_db, mock_openai_client, off, left
+    ) -> None:
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"bash", "task_agent"})),
+            mcp_client=_mcp_catalog("mcp__docs__read"),
+        )
+        header, _preview = self._card(
+            session, tool_allowlist=["bash", "memory", "mcp__docs__read"], **off
+        )
+        assert header.endswith(f", adds: {left})")
+
+    @pytest.mark.parametrize(
+        ("persona", "added"),
+        [
+            ({}, "MCP tools"),
+            ({"tool_allowlist": ["bash", "mcp__docs__read"]}, "MCP tools"),
+            ({"tool_allowlist": ["read_resource"]}, "MCP tools"),
+            ({"tool_allowlist": ["bash"]}, ""),
+            ({"mcp_enabled": False}, ""),
+        ],
+    )
+    def test_mcp_tools_are_named_together_where_the_conversation_has_none(
+        self, tmp_db, mock_openai_client, persona, added
+    ) -> None:
+        """A session without MCP does not know the catalog."""
+        session = _session(mock_openai_client, persona_snapshot=_snap(mcp=False))
+        header, _preview = self._card(session, **persona)
+        assert header.endswith(f"adds: {added})" if added else "persona: helper)")
+
+    def test_a_long_list_is_cut_and_counted(self, tmp_db, mock_openai_client) -> None:
+        names = [f"mcp__docs__tool_{n:02d}" for n in range(40)]
+        session = _session(
+            mock_openai_client,
+            persona_snapshot=_snap(tools=frozenset({"task_agent"})),
+            mcp_client=_mcp_catalog(*names),
+        )
+        header, _preview = self._card(session, tool_allowlist=names)
+        assert header.count("mcp__docs__tool_") == 15
+        assert header.endswith("mcp__docs__tool_14, and 25 more)")
 
 
 class TestNudgeToolVisibility:

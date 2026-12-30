@@ -38,7 +38,9 @@ note right of CC
   Snapshot populates NodeSnapshot
   in-memory state. Reconciles
   against stale data (emits
-  ws_created/ws_closed diffs).
+  ws_created/ws_closed diffs),
+  then _fanout(node_updated)
+  if the record changed.
 end note
 
 loop real-time delta events
@@ -46,25 +48,29 @@ loop real-time delta events
     CC -> CC : Update NodeSnapshot\n_fanout(cluster_state)
 end
 
-alt health transition
-    NodeA --> CC : data: {"type":"health_changed",\n"circuit_state":"open"}
-    CC -> CC : Update node.health
+alt health change (backend transition or model reload)
+    NodeA --> CC : data: {"type":"health_changed",\n"status":"ok","backend":{...},\n"default_model":{...}}
+    CC -> CC : Update node.health\n_fanout(node_updated) if the record changed
 end
 
 alt periodic aggregate (every 10s)
     NodeA --> CC : data: {"type":"aggregate",\n"total_tokens":50000}
-    CC -> CC : Update node.aggregate
+    CC -> CC : Update node.aggregate\n(not forwarded)
 end
 
 deactivate CC
 deactivate NodeA
 
 alt SSE disconnect
-    CC -> CC : Mark node unreachable\nReconnect with backoff\n(1s → 30s cap)
+    CC -> CC : Mark node unreachable\n_fanout(node_updated) if the record changed\nReconnect with backoff\n(1s → 30s cap)
+end
+
+alt stream ends without an error
+    CC -> CC : Reconnect after the same\nbackoff pause
 end
 
 alt identity mismatch (409 or snapshot node_id differs)
-    CC -> CC : Mark node unreachable\nStop reconnecting to this URL
+    CC -> CC : Mark node unreachable\n_fanout(node_updated) if the record changed\n409: stop reconnecting to this URL\nsnapshot node_id differs: retry with backoff
 end
 
 == Browser SSE Stream ==
@@ -80,7 +86,7 @@ Server -> Browser : data: {"type":"snapshot",...}\n(full state as first SSE even
 
 loop continuous (incremental updates)
     CC -> Server : event via listener queue\n(from SSE manager thread)
-    Server -> Browser : data: {"type":"cluster_state",...}\n\n
+    Server -> Browser : data: {"type":"cluster_state",...}\ndata: {"type":"node_updated",...}\n\n
 end
 
 alt keepalive (sse-starlette ping=5)

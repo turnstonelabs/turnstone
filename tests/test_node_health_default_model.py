@@ -116,6 +116,7 @@ def test_the_health_endpoint_carries_the_summary() -> None:
 
     mgr = MagicMock()
     mgr.list_all.return_value = []
+    mgr.sub_agent_count = 0
     mgr.max_active = 10
     app = create_app(
         workstreams=mgr,
@@ -247,6 +248,7 @@ def test_each_aggregate_tick_sends_a_changed_summary() -> None:
     state = _state(_registry("a"), _Settings("added-not-synced"))
     mgr = MagicMock()
     mgr.list_all.return_value = []
+    mgr.sub_agent_count = 0
 
     _aggregate_emitter_thread(
         mgr,

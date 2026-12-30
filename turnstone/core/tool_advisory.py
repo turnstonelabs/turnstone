@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 # Priority constants
 PRIORITY_IMPORTANT: Final = "important"
 PRIORITY_NOTICE: Final = "notice"
+# A comment typed when approving the start of a sub-agent.  No prefix gives it.
+PRIORITY_APPROVAL: Final = "approval"
 
 
 def parse_priority(text: str) -> tuple[str, str]:
@@ -57,6 +59,15 @@ _USER_INTERJECTION_NOTICE_PREAMBLE: Final = (
 _USER_INTERJECTION_IMPORTANT_PREAMBLE: Final = (
     "The user sent a message while you were working. You MUST address this before continuing."
 )
+# A condition holds for all of the work.  "Address this" could end it with a text reply.
+_USER_INTERJECTION_APPROVAL_PREAMBLE: Final = (
+    "The user approved this task with a comment. Keep to it while you work."
+)
+_USER_INTERJECTION_PREAMBLES: Final = {
+    PRIORITY_NOTICE: _USER_INTERJECTION_NOTICE_PREAMBLE,
+    PRIORITY_IMPORTANT: _USER_INTERJECTION_IMPORTANT_PREAMBLE,
+    PRIORITY_APPROVAL: _USER_INTERJECTION_APPROVAL_PREAMBLE,
+}
 _USER_INTERJECTION_BODY_MARKER: Final = "\n\nUser message: "
 
 
@@ -92,14 +103,13 @@ def render_output_guard_text(meta: dict[str, Any]) -> str:
 # What a label may print as a tool's name: the characters registered names
 # use.  The advisory reaches the model with operator authority, so a name with
 # anything else (a newline in an MCP server's tool name, say) is left out, and
-# the label names the result by position alone.
-_LABEL_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# the label names the result by position alone.  The summarizer's blocks do the
+# same: their first line says which tool a result came from.
+LABEL_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 # Added to an output_guard advisory when the result was cut after the guard read
-# it: the task-agent guard reads past the clip so it can redact a credential
-# that straddles it, and the main loop cuts again a result that redaction made
-# longer than its share.  Either way a finding can concern text the model never
-# receives.
+# it: the loop cuts again a result that redaction made longer than its share, so
+# a finding can concern text the model never receives.
 OUTPUT_GUARD_CUT_NOTICE: Final = (
     "Part of this result was cut before you received it; the finding may concern that part."
 )
@@ -137,11 +147,11 @@ def output_guard_advisory(
 ) -> tuple[str, dict[str, Any]]:
     """Return an ``output_guard`` system turn's text and its structured *meta*.
 
-    Both loops build their advisory here, so one assessment reads the same in
-    either.  The meta is the source of truth: the text derives from it through
-    :func:`render_output_guard_text`, and the FE guard-finding card renders the
-    same meta, so the two cannot drift.  Cited lines (:func:`render_cited_lines`)
-    and :data:`OUTPUT_GUARD_CUT_NOTICE` follow the annotations.
+    The session and the output-guard eval build their advisory here, so one assessment reads the
+    same in either.  The meta is the source of truth: the text derives from it through
+    :func:`render_output_guard_text`, and the FE guard-finding card renders the same meta, so the
+    two cannot drift.  Cited lines (:func:`render_cited_lines`) and :data:`OUTPUT_GUARD_CUT_NOTICE`
+    follow the annotations.
 
     *received* is the result as the model receives it.  Checked here, once,
     against the text the guard returned (``assessment.returned_text``): a
@@ -177,7 +187,7 @@ def output_guard_advisory(
         "redacted": assessment.sanitized is not None,
     }
     if count > 1:
-        label_tool = tool if _LABEL_TOOL_NAME.fullmatch(tool) else ""
+        label_tool = tool if LABEL_TOOL_NAME.fullmatch(tool) else ""
         meta["result"] = {"index": index, "count": count, "tool": label_tool}
     return render_output_guard_text(meta), meta
 
@@ -186,15 +196,11 @@ def render_user_interjection(message: str, priority: str) -> str:
     """Frame a queued user *message* as user-authored operator context.
 
     Returns ``"{preamble}\\n\\nUser message: {message}"`` — the preamble varies
-    by *priority* (``important`` → must-address; otherwise → incorporate-if-
-    relevant).  Used by ``ChatSession._collect_advisories`` when turning a
+    by *priority* (``important`` → must-address; ``approval`` → keep to it;
+    otherwise → incorporate-if-relevant).  Used by ``ChatSession._collect_advisories`` when turning a
     drained queued message into a ``user_interjection`` system turn.
     """
-    preamble = (
-        _USER_INTERJECTION_IMPORTANT_PREAMBLE
-        if priority == PRIORITY_IMPORTANT
-        else _USER_INTERJECTION_NOTICE_PREAMBLE
-    )
+    preamble = _USER_INTERJECTION_PREAMBLES.get(priority, _USER_INTERJECTION_NOTICE_PREAMBLE)
     return f"{preamble}{_USER_INTERJECTION_BODY_MARKER}{message}"
 
 
@@ -225,6 +231,7 @@ SYSTEM_TURN_SOURCES: Final = frozenset(
         "denial",
         "completion",
         "compaction_pending",
+        "compaction_resume",
         "idle_children",
         "idle_tasks",
         "watch_triggered",
@@ -255,8 +262,9 @@ def make_system_turn(source: str, content: str, **meta: Any) -> dict[str, Any]:
     ``/history`` projection hand the frontend so it can rebuild per-kind rendering
     (the ``watch_triggered`` card).  Being a ``_``-prefixed key, ``_source_meta``
     is stripped before the LLM wire by ``sanitize_messages`` (and the Anthropic
-    native mid-conversation path copies only ``role`` + ``content``), so the
-    structured fields never reach the model.
+    native mid-conversation path copies only ``role`` + ``content``), so no
+    request holds the structured fields.  Only a compaction reads one for the
+    model: its summary quotes a ``user_interjection``'s ``message``.
 
     ``content`` is stored and — on the native mid-conversation-system path
     (any row with supports_mid_conversation_system) — sent verbatim, so

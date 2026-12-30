@@ -5,13 +5,12 @@ session at such a tool steers the model into a refused call. What keeps that fro
 
 - ``only_with_tool``: text in a tool's description that is said only beside another tool.
   Covered here: the pure helper (``drop_text_for_absent_tools``), the invariants its
-  metadata relies on, and the two places a request's tool list is finished, the session's own
-  request and an agent's.
+  metadata relies on, and the place where a request's tool list is finished.
 - Every mention of another tool in a tool definition is accounted for: it is marked
   ``only_with_tool``, or it names a tool that is never sent apart from this one, or it is on
   the reviewed list below with its reason. A new mention fails until its author decides.
 - No tool definition names a tool that its session kind is never sent.
-- The task agent's fixed text names no tool at all: what an agent holds depends on its
+- What a sub-agent's prompt says of its place names no tool at all: what it holds depends on its
   persona.
 
 What this does not cover: a tool whose name is also a plain word (search, memory, tasks) is
@@ -23,25 +22,23 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests._session_helpers import arm_session, make_registered_session, make_session
-from turnstone.core.personas import PersonaSnapshot, with_companion_tools
-from turnstone.core.providers import StreamChunk
-from turnstone.core.session import ChatSession
+from tests._session_helpers import make_session
+from turnstone import prompts
+from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.tools import (
     _META,
     BUILTIN_TOOL_NAMES,
     COORDINATOR_TOOLS,
     INTERACTIVE_TOOLS,
-    TASK_AGENT_TOOLS,
     TOOLS,
     apply_cwd_context,
     drop_text_for_absent_tools,
 )
-from turnstone.core.trajectory import Turn
 
 _BASH_FILE_SENTENCE = " For file creation use write_file instead."
 _EDIT_FILE_SENTENCE = " Prefer this over write_file for partial modifications."
@@ -49,7 +46,6 @@ _LISTS = {
     "union": TOOLS,
     "interactive": INTERACTIVE_TOOLS,
     "coordinator": COORDINATOR_TOOLS,
-    "task agent": TASK_AGENT_TOOLS,
 }
 
 
@@ -183,77 +179,6 @@ class TestASessionsRequest:
 
 
 # ---------------------------------------------------------------------------
-# An agent's request
-# ---------------------------------------------------------------------------
-
-
-def _answer(text: str = "done") -> list[StreamChunk]:
-    return [StreamChunk(content_delta=text, finish_reason="stop")]
-
-
-def _sent_tools(provider: Any) -> list[dict[str, Any]]:
-    """The tools the first request the provider saw was handed."""
-    return list(provider.create_streaming.call_args_list[0].kwargs["tools"] or [])
-
-
-def _agent_tools(session: ChatSession, item: dict[str, Any]) -> list[dict[str, Any]]:
-    """The tools the first request of a task agent started with *item* was handed."""
-    provider = arm_session(session, _answer())
-    session._exec_task({"call_id": "task-1", "prompt": "look it up", **item})
-    return _sent_tools(provider)
-
-
-class TestAnAgentsRequest:
-    def test_an_agent_that_holds_write_file_is_sent_the_sentence(self, tmp_db) -> None:
-        tools = _agent_tools(make_registered_session(), {})
-
-        assert "write_file" in _names(tools)
-        assert _BASH_FILE_SENTENCE in _desc(tools, "bash")
-
-    def test_an_agent_of_a_persona_without_write_file_is_not_pointed_at_it(self, tmp_db) -> None:
-        session = make_registered_session(persona_snapshot=_persona("read_file", "bash"))
-
-        tools = _agent_tools(session, {})
-
-        assert "bash" in _names(tools) and "write_file" not in _names(tools)
-        assert "write_file" not in _desc(tools, "bash")
-
-    def test_an_agent_given_a_narrower_persona_is_not_pointed_at_it(self, tmp_db) -> None:
-        """The session holds every tool; the agent was started under a persona that does not.
-        The set is built the way a persona's is, with the tools that come with ``bash``."""
-        persona_tools = with_companion_tools(frozenset({"read_file", "bash"}))
-
-        tools = _agent_tools(make_registered_session(), {"persona_tools": persona_tools})
-
-        assert "bash" in _names(tools) and "write_file" not in _names(tools)
-        assert "write_file" not in _desc(tools, "bash")
-
-    def test_any_list_an_agent_is_run_with_is_held_to_it(self, tmp_db) -> None:
-        """The text is removed in the agent loop itself, after its last gate, so a caller that
-        hands the loop its own list is covered without doing anything."""
-        session = make_registered_session()
-        provider = arm_session(session, _answer())
-        own_list = [
-            tool for tool in TASK_AGENT_TOOLS if tool["function"]["name"] in ("bash", "read_file")
-        ]
-
-        session._run_agent(
-            [Turn.system("task identity"), Turn.user("look it up")],
-            label="task",
-            tools=own_list,
-            auto_tools={"read_file"},
-            parent_call_id="task-parent",
-            principal_id="user-a",
-        )
-
-        assert _names(_sent_tools(provider)) == {"bash", "read_file"}
-        assert "write_file" not in _desc(_sent_tools(provider), "bash")
-        assert _BASH_FILE_SENTENCE in _desc(own_list, "bash")
-
-
-# ---------------------------------------------------------------------------
-# Reading a tool's name out of text
-# ---------------------------------------------------------------------------
 
 # Tool names that are no ordinary word, so a bare use of one means the tool. The others
 # (search, memory, tasks, skills, notify, watch, recall) are read as the tool only where they
@@ -315,7 +240,7 @@ class TestReadingAToolsNameOutOfText:
 
 
 class TestNoDefinitionNamesAToolItsKindIsNotSent:
-    @pytest.mark.parametrize("kind", ["interactive", "coordinator", "task agent"])
+    @pytest.mark.parametrize("kind", ["interactive", "coordinator"])
     def test_a_kinds_definitions_name_only_tools_of_that_kind(self, kind: str) -> None:
         """A session of one kind is never sent the other kind's tools, so text that points at
         one steers the model into a call that dispatch refuses.  A tool both kinds are sent
@@ -432,7 +357,7 @@ class TestEveryMentionOfAnotherToolIsAccountedFor:
 
 
 # ---------------------------------------------------------------------------
-# The task agent's fixed text
+# The sub-agent's fixed text
 # ---------------------------------------------------------------------------
 
 _ANY_TOOL_NAME = re.compile(
@@ -440,8 +365,7 @@ _ANY_TOOL_NAME = re.compile(
 )
 
 
-class TestTheTaskAgentsFixedText:
-    @pytest.mark.parametrize("text", ["_TASK_DEFAULT_IDENTITY", "_TASK_OPERATING_GUIDANCE"])
-    def test_it_names_no_tool(self, text: str) -> None:
-        """Every agent reads this text, whatever its persona lets it hold."""
-        assert _ANY_TOOL_NAME.findall(getattr(ChatSession, text)) == []
+def test_what_a_sub_agent_is_told_of_its_place_names_no_tool() -> None:
+    """Every sub-agent reads this text, whatever its persona lets it hold."""
+    text = (Path(prompts.__file__).parent / "env/sub_agent.md").read_text(encoding="utf-8")
+    assert _ANY_TOOL_NAME.findall(text) == []

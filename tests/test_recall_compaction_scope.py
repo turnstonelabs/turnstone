@@ -113,6 +113,21 @@ class TestLiveContextExclusion:
         _fill(st, "ws1")
         assert len(_hits(st)) == 4
 
+    def test_the_notes_around_a_compaction_are_never_found(self, storage_backend):
+        """They say the same words every time, so a few compactions would fill a page of results."""
+        st = storage_backend
+        _fill(st, "ws1")
+        for role, source in (
+            ("system", "compaction_pending"),
+            ("system", "compaction_resume"),
+            ("user", "compaction_resume"),  # as releases up to 1.9 stored it
+        ):
+            st.save_message("ws1", role, f"{NEEDLE} {source}", source=source)
+        st.save_message("ws1", "system", f"{NEEDLE} too", source="user_interjection")
+        found = {f"{NEEDLE} row{i} in ws1" for i in range(4)} | {f"{NEEDLE} too"}
+        assert _hits(st) == found
+        assert {row[3] for row in st.search_history_recent(50)} == found
+
     def test_composes_with_tenancy_scope(self, storage_backend):
         """Exclusion and the #745 private-project predicate BOTH drop rows in
         one query: a mid-conversation boundary leaves ws_mine rows 2-3 live
@@ -186,6 +201,19 @@ class TestRecallExecScope:
         other_line = next(line for line in output.splitlines() if "other detail" in line)
         assert "(earlier in this conversation, compacted)" in own_line
         assert "(earlier in this conversation, compacted)" not in other_line
+
+    def test_times_say_their_zone(self):
+        """Storage writes UTC and leaves that out.  An importer may have kept a zone."""
+        stored = ("2026-12-24T09:00:00", "2026-12-24T09:00:00Z", "2026-12-24T09:00:00+02:00", "?")
+        rows = [(at, "ws-other", "user", "quillfeather", None) for at in stored]
+        _, output = self._run_recall(make_session(ws_id="ws-self"), rows)
+        shown = [line.split(" ")[0] for line in output.splitlines() if "quillfeather" in line]
+        assert shown == [
+            "[2026-12-24T09:00:00Z",
+            "[2026-12-24T09:00:00Z",
+            "[2026-12-24T09:00:00+02:00",
+            "[?",
+        ]
 
     def test_long_history_hit_has_honest_exact_cap(self):
         session = make_session(user_id="owner")

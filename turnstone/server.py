@@ -93,6 +93,7 @@ from turnstone.core.session_manager import (
     STALE_CREATE_GRACE_SECONDS,
     STALE_CREATE_SWEEP_INTERVAL_SECONDS,
     SessionManager,
+    SubAgentFinishedError,
 )
 from turnstone.core.session_replay import (
     request_replay_project_name,
@@ -129,6 +130,7 @@ from turnstone.core.session_ui_base import (
     SessionUIBase,
     fire_judge_verdict_metric,
 )
+from turnstone.core.sub_agent_ui import SubAgentUI
 from turnstone.core.tools import TOOLS  # noqa: F401 — available for introspection
 from turnstone.core.trajectory import final_assistant_text
 from turnstone.core.web_helpers import RevalidatingStaticFiles
@@ -148,6 +150,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Receive, Scope, Send
 
     from turnstone.core.personas import PersonaSnapshot
+    from turnstone.core.sub_agents import SubAgentRunner
     from turnstone.core.workstream_lease import WorkstreamLease
 
 # ---------------------------------------------------------------------------
@@ -561,6 +564,30 @@ class WebUI(SessionUIBase):
     # interactive and coord share the same bookkeeping.
 
 
+class SubAgentWebUI(SubAgentUI, WebUI):
+    """The web UI of a running sub-agent, linked to the workstream above it."""
+
+    def _publish_global_state_snapshot(
+        self,
+        state: str,
+        payload: dict[str, Any],
+        *,
+        include_content: bool,
+    ) -> None:
+        """Nothing on the node's stream: the workstream above shows that this one waits."""
+
+
+def workstream_ui(ws: Workstream) -> WebUI:
+    """The web UI of *ws*, which for a sub-agent is one that shows in the workstream above it."""
+    kind_of_ui = SubAgentWebUI if ws.is_sub_agent else WebUI
+    return kind_of_ui(
+        ws_id=ws.id,
+        user_id=ws.user_id,
+        kind=ws.kind,
+        parent_ws_id=ws.parent_ws_id,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pure ASGI middleware (NOT BaseHTTPMiddleware — that breaks SSE streaming)
 # ---------------------------------------------------------------------------
@@ -731,6 +758,17 @@ def _interactive_tenant_check(
     return err
 
 
+def _resolve_open_target(ref: str) -> str | None:
+    """The workstream that *ref* opens: the one with this id, else the one with this name.
+
+    As on create. By name first, a chat called by the id of another got the visitors of that one.
+    """
+    from turnstone.core.memory import resolve_workstream
+    from turnstone.core.storage import get_storage
+
+    return ref if get_storage().get_workstream(ref) is not None else resolve_workstream(ref)
+
+
 def _audit_close_workstream(
     request: Request,
     ws_id: str,
@@ -862,7 +900,7 @@ def _interactive_events_replay(
         yield from pending_cards
         with ui._ws_lock:
             cached_verdicts = list(ui._llm_verdicts.values())
-        for v in cached_verdicts:
+        for v in (*cached_verdicts, *ui.sub_agent_question_verdicts()):
             yield {"type": "intent_verdict", **v}
 
 
@@ -999,7 +1037,8 @@ def make_watch_restore_fn(
     another process holds the workstream, a node requirement, capacity, a
     storage error or a history read that failed. A permanent failure raises
     :class:`WatchWorkstreamUnrestorable` so the runner ends the watch: a
-    corrupt persona stamp, an unowned or missing workstream, no stored turns.
+    corrupt persona stamp, an unowned or missing workstream, no stored turns,
+    a finished sub-agent.
 
     A workstream this restore loaded for the watch alone runs unattended: its
     tool batches are auto-approved until a client attaches or starts work
@@ -1032,6 +1071,9 @@ def make_watch_restore_fn(
             return None
         try:
             ws, loaded_now = manager.open_with_outcome(ws_id)
+        except SubAgentFinishedError as exc:
+            log.info("watch_restore: ws %s is a finished sub-agent", ws_id)
+            raise WatchWorkstreamUnrestorable(ws_id) from exc
         except Exception:
             # TRANSIENT: another process holds it, a node requirement, all
             # slots busy, a storage error or a history read that failed.
@@ -2235,6 +2277,15 @@ def _count_ws_states(wss: list[Workstream]) -> dict[str, int]:
     return counts
 
 
+def _sub_agent_load(mgr: SessionManager) -> dict[str, Any]:
+    """The sub-agents running here and the room for them, for ``/health`` and ``/metrics``.
+
+    They are in no list and no count of workstreams, so this is the one place that shows a node
+    at full load behind a few quiet chats.
+    """
+    return {"running": mgr.sub_agent_count, "max": mgr.max_active}
+
+
 def _health_summary(app_state: Any) -> dict[str, Any]:
     """The node's health verdict: degraded when its default model's backend is
     down, or when the default model isn't loaded, so every create relying on it
@@ -2278,6 +2329,7 @@ def _build_health_dict(app_state: Any) -> dict[str, Any]:
         "model": _metrics.model,
         "max_ws": mgr.max_active,
         "workstreams": {"total": len(wss), **states},
+        "sub_agents": _sub_agent_load(mgr),
         "backend": summary["backend"],
         "default_model": summary["default_model"],
     }
@@ -2336,6 +2388,7 @@ async def metrics_endpoint(request: Request) -> Response:
         total_workstreams=len(wss),
         workstream_metrics=ws_data,
         mcp_info=mcp_info,
+        sub_agents=_sub_agent_load(mgr),
     )
     return Response(content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -2349,7 +2402,9 @@ def _capture_cancel_forensics(session: Any, ui: Any, *, was_running: bool) -> di
     the dropped dict doesn't bloat the tool-result payload.
     """
     out: dict[str, Any] = {"was_running": was_running}
-    pending = getattr(ui, "_pending_approval", None)
+    # The oldest question it waits for, which can be a sub-agent's.
+    find_question = getattr(ui, "find_approval_cycle", None)
+    pending = find_question() if callable(find_question) else None
     if isinstance(pending, dict):
         tool_names: list[str] = []
         first_call_id = ""
@@ -2782,8 +2837,7 @@ async def _interactive_create_validate_request(
             storage=_rstorage,
         )
         source_project = str(_src_row.get("project_id") or "")
-        source_owner = str(_src_row.get("user_id") or "")
-        if not visibility.ws_visible(source_project, ws_owner=source_owner):
+        if not visibility.row_visible(_src_row):
             # Match the ordinary missing-row shape so a guessed id is not a
             # private-project existence oracle.
             return JSONResponse({"error": "Workstream not found"}, status_code=404)
@@ -3215,8 +3269,8 @@ async def _interactive_create_post_install(
                 # combined arm stamped idle unconditionally, clobbering the
                 # error row send had just written, so the coord's wait/inspect
                 # (which reads last_error only for state=="error") saw an empty
-                # "successful" turn ("no recent assistant output") and the real
-                # failure stayed invisible until a manual nudge re-ran it.
+                # "successful" turn and the real failure stayed invisible until
+                # a manual nudge re-ran it.
                 # ensure_error_recorded is a no-op when send already recorded
                 # the error in-line (no double state emit) and the recorder when
                 # a pre-try exception bypassed send's handler (so state=error
@@ -3704,7 +3758,11 @@ def _resolve_workstream_memory_scope_id(
     request: Request,
     scope_id: str,
 ) -> tuple[str, JSONResponse | None]:
-    """Bind REST workstream-memory access to the authenticated owner."""
+    """Bind REST workstream-memory access to the authenticated owner.
+
+    What a sub-agent saved belongs to its conversation, whoever's turn started it.
+    """
+    from turnstone.core.auth import conversation_row
     from turnstone.core.storage._registry import get_storage
 
     resolved = scope_id.strip()
@@ -3713,9 +3771,11 @@ def _resolve_workstream_memory_scope_id(
             {"error": "scope_id is required for workstream scope"},
             status_code=400,
         )
-    owner = get_storage().get_workstream_owner(resolved)
-    if owner is None:
+    storage = get_storage()
+    row = storage.get_workstream(resolved)
+    if row is None:
         return "", JSONResponse({"error": "Workstream not found"}, status_code=404)
+    owner = conversation_row(storage, row).get("user_id") or ""
     caller = _auth_user_id(request)
     if "service" not in _auth_scopes(request) and (not caller or owner != caller):
         return "", JSONResponse(
@@ -4778,7 +4838,7 @@ def _broadcast_agent_tool_schema_refresh(app_state: Any) -> None:
     if mgr is None:
         return
     try:
-        workstreams = mgr.list_all()
+        workstreams = mgr.list_all(include_sub_agents=True)
     except Exception:
         return
     for ws in workstreams:
@@ -4948,7 +5008,7 @@ def _reload_model_registry_locked(app_state: Any, *, from_timer: bool = False) -
     workstreams = getattr(app_state, "workstreams", None)
     if workstreams is not None:
         with contextlib.suppress(Exception):
-            for ws in workstreams.list_all():
+            for ws in workstreams.list_all(include_sub_agents=True):
                 session = getattr(ws, "session", None)
                 if session is not None:
                     session.set_model_mint_client(model_client)
@@ -5243,7 +5303,8 @@ def _aggregate_emitter_thread(
         total_tool_calls = 0
         active_count = 0
         try:
-            for ws in mgr.list_all():
+            wss = mgr.list_all()
+            for ws in wss:
                 ui = ws.ui
                 if hasattr(ui, "_ws_lock"):
                     with ui._ws_lock:  # type: ignore[union-attr]
@@ -5263,7 +5324,7 @@ def _aggregate_emitter_thread(
                         "total_tokens": total_tokens,
                         "total_tool_calls": total_tool_calls,
                         "active_count": active_count,
-                        "total_count": len(mgr.list_all()),
+                        "total_count": len(wss),
                     }
                 )
         except Exception:
@@ -5652,7 +5713,8 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None]:
     # the ordering before mcp_client.shutdown().
     mgr = WebUI._workstream_mgr
     if mgr is not None:
-        loaded = [(ws.id, ws.session) for ws in mgr.list_all() if ws.session is not None]
+        everything = mgr.list_all(include_sub_agents=True)
+        loaded = [(ws.id, ws.session) for ws in everything if ws.session is not None]
         for _ws_id, session in loaded:
             with contextlib.suppress(Exception):
                 session._background_shells.signal_all()
@@ -5820,7 +5882,6 @@ def create_app(
     from turnstone.core.memory import (
         get_workstream_display_names as _get_ws_display_names,
     )
-    from turnstone.core.memory import resolve_workstream as _resolve_workstream_alias
 
     interactive_endpoint_config = SessionEndpointConfig(
         permission_gate=None,  # interactive auth is enforced at the middleware layer
@@ -5834,7 +5895,7 @@ def create_app(
         spawn_metrics=_interactive_spawn_metrics,
         emit_message_queued=True,
         cancel_forensics=_capture_cancel_forensics,
-        open_resolve_alias=_resolve_workstream_alias,
+        open_resolve_alias=_resolve_open_target,
         open_post_load=_interactive_open_post_load,
         events_replay=_interactive_events_replay,
         # Pre-lift ``events_sse`` used the dedicated 200-thread
@@ -6489,6 +6550,7 @@ def main() -> None:
         persona_snapshot: PersonaSnapshot | None = None,
         fork_reservation_token: str = "",
         workstream_lease: WorkstreamLease | None = None,
+        sub_agents: SubAgentRunner | None = None,
     ) -> ChatSession:
         assert ui is not None
         # Resolve the effective alias once and use it consistently
@@ -6591,6 +6653,7 @@ def main() -> None:
             persona_snapshot=persona_snapshot,
             fork_reservation_token=fork_reservation_token,
             workstream_lease=workstream_lease,
+            sub_agents=sub_agents,
         )
 
     # Create WatchRunner (periodic command polling, server-level)
@@ -6600,12 +6663,7 @@ def main() -> None:
     # Create session manager first (watch restore_fn captures it).
     interactive_adapter = InteractiveAdapter(
         global_queue=global_queue,
-        ui_factory=lambda ws: WebUI(
-            ws_id=ws.id,
-            user_id=ws.user_id,
-            kind=ws.kind,
-            parent_ws_id=ws.parent_ws_id,
-        ),
+        ui_factory=workstream_ui,
         session_factory=session_factory,
     )
     from turnstone.core.state_writer import StateWriter

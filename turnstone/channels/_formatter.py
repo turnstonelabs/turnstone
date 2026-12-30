@@ -11,17 +11,28 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
+from turnstone.core.output_guard import redact_credentials
+from turnstone.ui.colors import PROSE_PREVIEWS, visible
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import httpx2
+
+
+def _has_text(chunk: str) -> bool:
+    """Whether *chunk* isn't blank and, if it ends inside a code block, holds some of the code."""
+    if chunk.count("```") % 2 != 0:
+        chunk = chunk.rpartition("```")[2].partition("\n")[2]
+    return bool(chunk.strip())
 
 
 def chunk_message(text: str, max_length: int = 2000) -> list[str]:
     """Split *text* into chunks that fit within *max_length*.
 
-    Respects code-block boundaries: if a fenced code block (````` ```)
-    spans a chunk boundary the current chunk is closed with ````` ``` ``
-    and the next chunk reopens it.  Prefers splitting at newline
-    boundaries, then word boundaries, then hard-splits.
+    Respects code-block boundaries: if a fenced code block (````` ```) spans a chunk boundary the
+    current chunk is closed with ````` ``` `` and the next chunk reopens it.  Prefers splitting at
+    newline boundaries, then word boundaries, then hard-splits.  Drops the line breaks at a split.
     """
     if len(text) <= max_length:
         return [text]
@@ -47,89 +58,164 @@ def chunk_message(text: str, max_length: int = 2000) -> list[str]:
 
     chunks = []
     remaining = text
-    in_code_block = False
+    # What reopens a code block in the next chunk.  Not a part of *remaining*, so that each round
+    # takes at least one character off it.
+    reopen = ""
 
     while remaining:
-        if len(remaining) <= max_length:
-            chunks.append(remaining)
+        if len(reopen) + len(remaining) <= max_length:
+            chunks.append(reopen + remaining)
             break
 
-        # Reserve space for a closing ``` if we're inside a code block.
-        limit = max_length - 4 if in_code_block else max_length
-        limit = max(limit, 1)
-
+        # Reserve space for a closing ``` in case the split falls inside a code block.
+        limit = max(max_length - len(reopen) - 4, 1)
         candidate = remaining[:limit]
 
-        # Prefer a newline boundary.
-        split_idx = candidate.rfind("\n")
-        if split_idx <= 0:
-            # Fall back to a word boundary.
-            split_idx = candidate.rfind(" ")
-        if split_idx <= 0:
-            # Hard split.
-            split_idx = limit
+        # Prefer a newline boundary, then a word boundary, but not one that leaves the chunk blank,
+        # which a chat refuses, or that parts an opening ``` from its code.
+        for boundary in ("\n", " "):
+            split_idx = candidate.rfind(boundary)
+            while split_idx > 0 and not _has_text(reopen + candidate[:split_idx]):
+                split_idx = candidate[:split_idx].rstrip().rfind(boundary)
+            if split_idx > 0:
+                break
+        else:
+            # Hard split, but not inside a ```.
+            split_idx = len(candidate.rstrip("`")) or limit
 
-        chunk = remaining[:split_idx]
+        chunk = reopen + remaining[:split_idx]
         remaining = remaining[split_idx:].lstrip("\n")
-
-        # Track code-block fences in this chunk.
-        fence_count = chunk.count("```")
-        block_open = in_code_block
-
-        if fence_count % 2 != 0:
-            in_code_block = not in_code_block
+        reopen = ""
 
         # If we end inside a code block, close it in this chunk and
-        # reopen in the next.
-        if in_code_block:
+        # reopen in the next, unless the block ends here anyway.
+        if chunk.count("```") % 2 != 0:
             chunk += "\n```"
-            remaining = "```\n" + remaining
-            in_code_block = False
-        elif block_open and fence_count % 2 != 0:
-            # We were inside a code block and the chunk closed it
-            # properly -- nothing extra needed.
-            pass
+            if remaining.lstrip().startswith("```"):
+                remaining = remaining.lstrip()[3:].lstrip("\n")
+            else:
+                reopen = "```\n"
 
         chunks.append(chunk)
 
     return chunks
 
 
-def format_approval_request(items: list[dict[str, Any]]) -> str:
+# Each backtick that follows two others gets a zero-width space before it, so no run of
+# backticks, however long, holds a fence delimiter.  Splicing each disjoint triple instead left
+# one in a run of five.
+_FENCE_RUN = re.compile(r"(?<=``)`")
+
+
+def break_fences(text: str) -> str:
+    """*text* with nothing left in it that could end the code block around it."""
+    return _FENCE_RUN.sub("\u200b`", text)
+
+
+def fenced(text: str) -> str:
+    """*text* as a Discord code block, where nothing in it renders."""
+    return f"```\n{break_fences(text)}\n```"
+
+
+def cut_to_fit(text: str, length: int, shown: Callable[[str], str]) -> str:
+    """*text* as *shown* puts it, in at most *length* characters, saying how many are missing."""
+    result, end = shown(text), len(text)
+    while len(result) > length and end:
+        end = min(end - 1, end * max(length - 50, 0) // len(result))
+        missing = f" \u2026 {len(text) - end:,} more characters in the web UI"
+        result = shown(text[:end]) + missing
+    return result
+
+
+# Beside the name of a call that ``redacted`` changed.
+REDACTION_NOTE = " (redacted)"
+# At the top of a question about such a call.  A rule can hide more than a secret, such as all of a
+# quoted value, and the call runs as it was written.
+REDACTION_WARNING = "\U0001f7e0 Approve runs the unredacted call."
+
+
+def asks(item: dict[str, Any]) -> bool:
+    """Whether a person decides about *item*: it waits for an approval and wasn't refused."""
+    return bool(item.get("needs_approval") and not item.get("error"))
+
+
+def redacted(item: dict[str, Any]) -> dict[str, Any]:
+    """*item* without the credentials in its texts: a chat's servers and its other members read a
+    question too."""
+    texts = {key: item[key] for key in ("approval_label", "header", "preview") if item.get(key)}
+    shown = {key: redact_credentials(str(text)) for key, text in texts.items()}
+    # A header is "tool: text", and a "password: ..." in the text counts from the text's start on.
+    tool, colon, text = shown.get("header", "").partition(": ")
+    if colon:
+        shown["header"] = tool + colon + redact_credentials(text)
+    return {**item, **shown}
+
+
+# A Discord embed's text takes 4,096 characters, and one Approve runs every call of a question.
+_QUESTION_LENGTH = 4000
+
+
+def format_approval_request(items: list[dict[str, Any]], asked_by: str = "") -> str:
     """Format tool-approval *items* into a human-readable message.
 
     Items use the server's SSE format: ``func_name``, ``preview``,
     ``approval_label``, ``header``.  Falls back to the nested
-    ``function.name`` format for compatibility.
+    ``function.name`` format for compatibility.  *asked_by* is the start of the
+    task of the sub-agent that asks, if one does.
     """
-    lines: list[str] = ["**Tool approval required:**"]
-    for item in items:
-        # Server SSE format: top-level func_name / preview
-        name = item.get("func_name") or item.get("approval_label", "")
-        if not name:
-            # Fallback: nested function.name (SDK / older format)
-            func = item.get("function", {})
-            name = func.get("name", "unknown")
-        preview = item.get("preview", "")
-        if not preview:
-            args = item.get("function", {}).get("arguments", "")
-            if isinstance(args, dict):
-                args = json.dumps(args, ensure_ascii=False)
-            preview = str(args)
-        preview = escape_inline(preview, max_length=200)
-        # The command shows as written, uncut: Discord would hide ``b`` in ``a || b || c`` as a
-        # spoiler, and the approver has to see the whole header.
-        header = escape_inline(str(item.get("header") or ""), max_length=None)
-        # The name sits in a code span, where a backslash escapes nothing, so no backtick of its
-        # own may end the span early (an unknown tool's name is whatever the model sent).
-        name = truncate(" ".join(str(name).splitlines()).replace("`", "'"), 100)
-        if header:
-            lines.append(f"\u2022 `{name}`: {header}")
-        elif preview:
-            lines.append(f"\u2022 `{name}`: {preview}")
-        else:
-            lines.append(f"\u2022 `{name}`")
-    return "\n".join(lines)
+    shown = [redacted(item) for item in items]
+    notes = [REDACTION_NOTE if new != old else "" for new, old in zip(shown, items, strict=True)]
+    head = ["**Tool approval required:**"]
+    length = _QUESTION_LENGTH
+    if any(note and asks(item) for note, item in zip(notes, items, strict=True)):
+        head.insert(0, REDACTION_WARNING)
+        length -= len(REDACTION_WARNING)
+    if asked_by:
+        head.append(f"Asked by a sub-agent: `{_code_span_name(asked_by)}`")
+        length -= len(head[-1])
+    entries = [_question_entry(*call, length) for call in zip(shown, notes, strict=True)]
+    if len("\n".join(entries)) > length:
+        share = max(length // len(items) - 1, 100)
+        entries = [_question_entry(*call, share) for call in zip(shown, notes, strict=True)]
+    left_out = 0
+    while len("\n".join(entries)) > length:
+        left_out += 1
+        entries[len(items) - left_out :] = [f"\u2026and {left_out} more, in the web UI"]
+    return "\n".join([*head, *entries])
+
+
+def _code_span_name(raw: str) -> str:
+    """*raw* for a code span: a backslash escapes nothing there, so no backtick of its own may end
+    the span early (an unknown tool's name is whatever the model sent)."""
+    return truncate(" ".join(visible(raw).splitlines()).replace("`", "'"), 100)
+
+
+def _question_entry(item: dict[str, Any], note: str, length: int) -> str:
+    """One call of a question, in about *length* characters: its name, and what decides about it."""
+    # Server SSE format: top-level func_name / preview
+    name = item.get("func_name") or item.get("approval_label", "")
+    if not name:
+        # Fallback: nested function.name (SDK / older format)
+        func = item.get("function", {})
+        name = func.get("name", "unknown")
+    preview = item.get("preview", "")
+    if not preview:
+        args = item.get("function", {}).get("arguments", "")
+        if isinstance(args, dict):
+            args = json.dumps(args, ensure_ascii=False)
+        preview = redact_credentials(str(args))
+    header = str(item.get("header") or "")
+    name = _code_span_name(name)
+    entry = f"\u2022 `{name}`{note}"
+    if not header:
+        return f"{entry}: {escape_inline(preview, max_length=200)}" if preview else entry
+    below = visible(preview, prose=name in PROSE_PREVIEWS) if asks(item) else ""
+    # The command shows as written: Discord would hide ``b`` in ``a || b || c`` as a spoiler.
+    room = (length - len(entry)) // (2 if below else 1)
+    entry += ": " + cut_to_fit(header, room, lambda text: escape_inline(text, max_length=None))
+    if below:
+        entry += "\n" + cut_to_fit(below, length - len(entry) - 1, fenced)
+    return entry
 
 
 def format_verdict(verdict: dict[str, Any]) -> str:
@@ -147,7 +233,7 @@ def format_verdict(verdict: dict[str, Any]) -> str:
     # The summary is model-authored: the judge's own words, or a heuristic template quoting
     # the call's arguments.  One escaped line behind a label it can't change, it can't add a
     # line, markup or a link to the card an approver acts on, or pass for the verdict line.
-    summary = escape_inline(str(verdict.get("intent_summary") or ""))
+    summary = escape_inline(redact_credentials(str(verdict.get("intent_summary") or "")))
     tier = verdict.get("tier", "")
 
     emoji_map = {
@@ -203,13 +289,13 @@ _INLINE_MARKUP = re.compile(r"[\\*_~`|<\[\]:@]")
 def escape_inline(text: str, max_length: int | None = 400) -> str:
     """*text* as one line of literal Discord text, cut to *max_length* characters before escaping.
 
-    Line breaks become spaces and the ends are trimmed; nothing else changes, so a command keeps
-    its spacing, and a URL shows as text rather than a link.  The cut comes first, so no escape is
-    cut in half; twice the default still fits a 1024-character embed field with room for the
-    verdict line.  ``None`` keeps the whole text.  Line starts need no escaping: the text never
-    begins one.
+    What a reader couldn't see is spelled out (``visible``), then line feeds become spaces and the
+    ends are trimmed; nothing else changes, so a command keeps its spacing, and a URL shows as text
+    rather than a link.  The cut comes first, so no escape is cut in half; twice the default still
+    fits a 1024-character embed field with room for the verdict line.  ``None`` keeps the whole
+    text.  Line starts need no escaping: the text never begins one.
     """
-    flat = " ".join(text.splitlines()).strip()
+    flat = " ".join(visible(text).splitlines()).strip()
     if max_length is not None:
         flat = truncate(flat, max_length)
     return _INLINE_MARKUP.sub(lambda m: "\\" + m.group(0), flat)

@@ -126,6 +126,7 @@ def fork_app(tmp_db: str) -> Iterator[tuple[TestClient, SessionManager, ModelReg
         model_validator=registry.has_alias,
         default_alias_reader=lambda: registry.default,
     )
+    adapter.attach(mgr)
     handler = make_create_handler(
         SessionEndpointConfig(
             permission_gate=None,
@@ -271,3 +272,31 @@ def test_a_fork_whose_model_is_out_only_for_now_holds_despite_its_request(
     assert ws.session.model_alias == "gone"
     stored = get_storage().load_workstream_config(ws_id)
     assert (stored["model_alias"], stored["reasoning_effort"]) == ("gone", "max")
+
+
+def test_a_copy_of_a_finished_sub_agent_is_an_ordinary_chat(
+    fork_app: tuple[TestClient, SessionManager, ModelRegistry],
+) -> None:
+    """Going on where a sub-agent stopped needs a copy, since it can't be opened again. The copy
+    is listed, closes and opens like any chat, and outlives the conversation."""
+    from tests._sub_agents import add_sub_agent
+
+    client, mgr, _registry = fork_app
+    storage = get_storage()
+    storage.register_workstream("chat", user_id="test-user")
+    add_sub_agent(storage, "sub", "chat", "c1", user_id="test-user", state="closed")
+    storage.save_message("sub", "user", "do the part")
+
+    resp = client.post("/v1/api/workstreams/new", json={"resume_ws": "sub"})
+
+    assert resp.status_code == 200, resp.text
+    copy = mgr.get(resp.json()["ws_id"])
+    assert copy is not None and copy.session is not None
+    assert (copy.is_sub_agent, copy.parent_ws_id) == (False, None)
+    assert [ws.id for ws in mgr.list_all()] == [copy.id]
+    assert [turn.text for turn in copy.session.messages] == ["do the part"]
+    assert mgr.close(copy.id)
+    assert storage.delete_workstream("chat")
+    reopened = mgr.open(copy.id)
+    assert reopened is not None and reopened.session is not None
+    assert [turn.text for turn in reopened.session.messages] == ["do the part"]

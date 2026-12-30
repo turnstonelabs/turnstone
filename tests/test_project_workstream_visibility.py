@@ -507,6 +507,25 @@ class TestClusterTenancyFilter:
         assert filt.event_visible({"type": "cluster_state", "ws_id": "w-priv"}) is False
         assert filt.event_visible({"type": "cluster_state", "ws_id": "w-vis"}) is True
 
+    def test_a_node_record_passes_without_a_storage_lookup(self) -> None:
+        # node_updated (#1667) carries node-level fields only, which every user who can open the
+        # stream already sees in the snapshot.
+        from turnstone.console.server import _ClusterTenancyFilter
+
+        vis = _ScriptedVis({"ph": False})
+        filt = _ClusterTenancyFilter(vis)
+        filt.filter_snapshot(self._snap())
+        calls_before = vis.calls
+        event = {
+            "type": "node_updated",
+            "node_id": "node-a",
+            "reachable": True,
+            "health": {"status": "ok"},
+        }
+        assert filt.event_touches_storage(event) is False
+        assert filt.event_visible(event) is True
+        assert vis.calls == calls_before
+
     def test_bypass_leaves_snapshot_untouched(self) -> None:
         from turnstone.console.server import _ClusterTenancyFilter
 

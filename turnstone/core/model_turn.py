@@ -60,7 +60,6 @@ from turnstone.core.deadline import DeadlineCancelledError
 from turnstone.core.history_decoration import attach_vllm_chat_reasoning_field
 from turnstone.core.log import get_logger
 from turnstone.core.lowering import (
-    restore_provider_tool_ids,
     sanitize_tool_call_arguments,
 )
 
@@ -109,6 +108,7 @@ from turnstone.core.providers._protocol import (
 from turnstone.core.providers._protocol import (
     serialized_tool_chars as serialized_tool_chars,
 )
+from turnstone.core.settings_registry import SETTINGS
 from turnstone.core.storage._utils import (
     _CLIENT_TOOL_CALL_BLOCK_TYPES,
     strip_orphan_client_tool_blocks,
@@ -414,6 +414,43 @@ def resolve_max_tokens_setting(cfg: Any | None, config_store: Any | None) -> int
     return max_tokens
 
 
+def resolve_output_budget(binding: ResolvedModelBinding, config_store: Any | None) -> int:
+    """The output cap of a model call that the framework makes: the model's own setting.
+
+    The cap counts a model's reasoning as well as its answer, so no fixed figure suits every
+    model: it cuts a thinking model off mid-thought and is arbitrary for one that does not think.
+    It follows the model's own setting instead (:func:`resolve_max_tokens_setting`): the alias's
+    ``max_tokens``, else the ``model.max_tokens`` setting, else, in a process without a settings
+    store, that setting's registered default.  The terminal client is such a process: its
+    ``--max-tokens`` reaches these calls as the ``max_tokens`` of the alias that it makes up
+    for its model.  The model's advertised maximum output bounds the result.  The operator
+    bounds the thinking itself with the effort setting on the alias.
+
+    The result is not fitted to the context window.  The output guard's judge fits it itself;
+    the other callers send it as it is, and an alias whose server refuses that needs a
+    ``max_tokens``.
+    """
+    return lane_output_budget(
+        binding.lane, resolve_max_tokens_setting(binding.config, config_store)
+    )
+
+
+def lane_output_budget(lane: ModelLane, setting: Any = None) -> int:
+    """The rule of :func:`resolve_output_budget` for one lane and one setting.
+
+    A lane without alias or settings store passes what its process has in place of
+    ``model.max_tokens``, such as a command's ``--max-tokens``, or nothing.
+    """
+    ceiling = require_lane_capabilities(lane).max_output_tokens
+    limit: int = setting if _counts(setting) else SETTINGS["model.max_tokens"].default
+    # An alias's capabilities are free-form: a maximum that is no positive number bounds nothing.
+    return min(limit, ceiling) if _counts(ceiling) else limit
+
+
+def _counts(value: Any) -> bool:
+    return isinstance(value, int) and value > 0
+
+
 def resolve_replay_reasoning_to_model(
     registry: ModelRegistry | None,
     alias: str,
@@ -495,8 +532,8 @@ class ModelLane:
     Binds the per-run-stable half of a call (provider, client, model,
     capabilities, extra_params) and carries *registry* so ``model_turn``
     can re-resolve the live per-call operator flags.  Frozen: a lane is a
-    binding, not a mutable session.  Build one per loop (a ``_run_agent``
-    invocation, a judge construction, a utility call site) — a model
+    binding, not a mutable session.  Build one per loop (a judge
+    construction, a utility call site) — a model
     switch or a registry rebind is just a different ``ModelLane``.
 
     *alias* is the registry alias used for config resolution, ``""`` when
@@ -807,11 +844,10 @@ def resolve_lane(
 ) -> ModelLane:
     """Build a :class:`ModelLane`, resolving what the caller didn't supply.
 
-    *capabilities* / *extra_params* accept pre-resolved values so callers
-    that already ran the resolution (the session's cached primary caps, an
-    agent run's per-alias resolution) don't pay for or drift from a second
-    pass.  ``...`` (the sentinel default) means "resolve for me" —
-    ``None`` is a valid resolved value for *extra_params*.
+    *capabilities* / *extra_params* accept pre-resolved values so callers that already ran the
+    resolution (the session's cached primary caps) don't pay for or drift from a second pass.
+    ``...`` (the sentinel default) means "resolve for me" — ``None`` is a valid resolved value for
+    *extra_params*.
 
     The lane sampling knobs resolve through the shared operator rungs
     (:func:`resolve_temperature_setting` / :func:`resolve_effort_setting`
@@ -915,6 +951,15 @@ def ensure_tool_call_ids(tool_calls: list[dict[str, Any]] | dict[int, dict[str, 
             tc["id"] = f"call_{uuid.uuid4().hex}"
 
 
+def _client_tool_blocks(provider_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The native blocks of the calls that run here, in the order of the ``tool_calls`` mirror."""
+    return [
+        b
+        for b in provider_blocks
+        if isinstance(b, dict) and b.get("type") in _CLIENT_TOOL_CALL_BLOCK_TYPES
+    ]
+
+
 def backfill_blank_native_tool_ids(
     provider_blocks: list[dict[str, Any]],
     mirror_calls: list[dict[str, Any]],
@@ -925,8 +970,7 @@ def backfill_blank_native_tool_ids(
 
     Pairing is positional: the native client tool blocks and the
     ``tool_calls`` mirror are built from the same response in the same
-    iteration on every lane (the #825 pairing invariant, the same 1:1
-    ordering the durable-subturn re-mint design relies on).  Only a BLANK
+    iteration on every lane (the #825 pairing invariant).  Only a BLANK
     id is ever written — a non-blank provider id may sit under a reasoning
     signature and is never rewritten, which inherently protects the
     signed-lane providers (Anthropic never emits blank ids; the observed
@@ -940,17 +984,60 @@ def backfill_blank_native_tool_ids(
     the total reasoning_text-only drop, which remains the safe fallback the
     #825 review converged on.
     """
-    client_blocks = [
-        b
-        for b in provider_blocks
-        if isinstance(b, dict) and b.get("type") in _CLIENT_TOOL_CALL_BLOCK_TYPES
-    ]
+    client_blocks = _client_tool_blocks(provider_blocks)
     if len(client_blocks) != len(mirror_calls):
         return False
     for block, tc in zip(client_blocks, mirror_calls, strict=True):
         if not block.get("id"):
             block["id"] = tc["id"]
     return all(b.get("id") for b in client_blocks)
+
+
+def renumber_repeated_calls(
+    mirror_calls: list[dict[str, Any]], provider_blocks: list[dict[str, Any]], taken: set[str]
+) -> bool:
+    """Give each call whose id is in *taken* an id of its own, for good, and add them all to it.
+
+    Some servers number the calls of every reply from the start (``call_0``), and a model that
+    writes its ids itself can write one twice.  Everything stored and shown about a call goes by
+    its id: a second ``call_0`` would get the verdict and the output of the first.
+
+    Every later request sends the new id, so the call's native block takes it as well, and a
+    conversation that is loaded again needs no record of the server's own.  It has the form of
+    the server's: some templates print the id into the prompt, where the model goes on from it
+    (``functions.bash:0``), and some refuse any but nine letters and digits.
+
+    Returns ``False`` when a call got a new id and its native block can't be told: that lane has
+    to go, as one with blank ids does.
+    """
+    given = [tc["id"] for tc in mirror_calls]
+    for tc in mirror_calls:
+        tc["id"] = _next_free_id(tc["id"], taken)
+        taken.add(tc["id"])
+    client_blocks = _client_tool_blocks(provider_blocks)
+    if not client_blocks or given == [tc["id"] for tc in mirror_calls]:
+        return True
+    if len(client_blocks) != len(mirror_calls):
+        return False
+    for block, tc in zip(client_blocks, mirror_calls, strict=True):
+        block["call_id" if block["type"] == "function_call" else "id"] = tc["id"]
+    return True
+
+
+def _next_free_id(call_id: str, taken: set[str]) -> str:
+    """*call_id*, or if that is *taken*, the next free one: the number at its end counts on.
+
+    An id without a number gives up its last character for one.  A longer number makes the id longer.
+    """
+    stem = call_id.rstrip("0123456789")
+    digits = call_id[len(stem) :]
+    if not digits:
+        stem, digits = stem[:-1], "0"
+    number = int(digits)
+    while call_id in taken:
+        number += 1
+        call_id = f"{stem}{number:0{len(digits)}d}"
+    return call_id
 
 
 def synth_reasoning_block(
@@ -1035,8 +1122,8 @@ def finalize_provider_blocks(
     design, and real-world blank-id servers are Chat-Completions locals
     whose reasoning IS that loose text.
 
-    The ONE builder every harness shares: the main-loop stream accumulator,
-    the sub-agent loop, and (via :func:`model_turn`) the judges finalize
+    The ONE builder every harness shares: the main-loop stream accumulator
+    and (via :func:`model_turn`) the judges finalize
     their captured blocks here, so native-lane assembly cannot drift.
     Returns a possibly-empty list; callers attach it only when non-empty.
     """
@@ -1105,10 +1192,10 @@ class ToolOffer:
 class ModelTurnResult:
     """One plant call's outcome.
 
-    *turn* is the canonical product — an assistant Turn with minted tool
+    *turn* is the canonical product — an assistant Turn with its tool
     ids and the finalized native lane, ready to append to the caller's
     trajectory.  *tool_calls* is the raw wire-shaped mirror (the same
-    post-mint dict objects) kept for execution dispatch, which consumes
+    dict objects) kept for execution dispatch, which consumes
     ``function.name`` / ``function.arguments`` dicts everywhere today.
     *finish_reason* / *usage* are transport facts, not trajectory content
     — which is why they ride the result, not the Turn.
@@ -1358,14 +1445,13 @@ def _ingest_completion(
     result: CompletionResult,
     lane: ModelLane,
     *,
-    mint: Callable[[str], str] | None,
-    wire_id_map: dict[str, str] | None,
     acting_principal_id: str,
     cfg: Any | None,
     wire_msgs: list[dict[str, Any]],
     request_metrics: ProviderRequestMetrics | None,
     tools: list[dict[str, Any]] | None,
     deferred_names: frozenset[str] | None = None,
+    taken_call_ids: Callable[[], set[str]] | None = None,
 ) -> ModelTurnResult:
     """Build the canonical turn from a completed provider attempt."""
     raw_calls: list[dict[str, Any]] = list(result.tool_calls or [])
@@ -1374,24 +1460,13 @@ def _ingest_completion(
     had_blank_ids = any(not tc.get("id") for tc in raw_calls)
     ensure_tool_call_ids(raw_calls)
     if had_blank_ids and backfill_blank_native_tool_ids(result.provider_blocks, raw_calls):
-        # The native client blocks now carry the manufactured ids — the
-        # mirror, the native lane, and (via the map-restored wire) the tool
-        # results agree again, so the lane can be kept: thought_signature
-        # survives on Google's blank-id compat responses instead of the
-        # turn degrading to loose reasoning text.
+        # The native client blocks now carry the manufactured ids — the mirror, the native lane,
+        # and the tool results agree again, so the lane can be kept: thought_signature survives on
+        # Google's blank-id compat responses instead of the turn degrading to loose reasoning text.
         had_blank_ids = False
-    if mint is not None:
-        if wire_id_map is None:
-            raise ModelLaneInvariantError("tool-call id minting requires an id recovery map")
-        for tc in raw_calls:
-            original_id = tc["id"]
-            minted = mint(original_id)
-            if minted != original_id:
-                tc["id"] = minted
-                # Recovery is by MAP ONLY — never string-split the mint
-                # (parent and original are provider-controlled strings
-                # that may themselves contain the delimiter).
-                wire_id_map[minted] = original_id
+    if raw_calls and taken_call_ids is not None:
+        paired = renumber_repeated_calls(raw_calls, result.provider_blocks, taken_call_ids())
+        had_blank_ids = had_blank_ids or not paired
 
     tool_calls = tuple(
         ToolCall(
@@ -1470,8 +1545,7 @@ def model_turn(
     max_tokens: int = 4096,
     temperature: float | None = None,
     reasoning_effort: str | None = None,
-    mint: Callable[[str], str] | None = None,
-    wire_id_map: dict[str, str] | None = None,
+    taken_call_ids: Callable[[], set[str]] | None = None,
     resolve_attachments: Callable[[list[str]], dict[str, Any]] | None = None,
     cancel_ref: list[Any] | None = None,
     backend_auth_token: str | None = None,
@@ -1491,10 +1565,7 @@ def model_turn(
     Lowering runs the standard seam passes on every call —
     ``dicts_from_turns`` → ``sanitize_tool_call_arguments`` (a local model
     can emit unterminated/non-object ``arguments`` that a strict renderer
-    400s on every replay) → ``restore_provider_tool_ids`` (map minted
-    ``::`` sub-tool ids back to provider originals so the native
-    ``tool_use`` block, the ``tool_calls`` mirror, and the ``tool_result``
-    agree on the wire) → the Phase 5 vLLM reasoning attach.  Re-lowering
+    400s on every replay) → the Phase 5 vLLM reasoning attach.  Re-lowering
     per call is deliberate: the passes are deterministic and copy-on-write,
     so a caller's retry loop just calls again.
 
@@ -1523,18 +1594,16 @@ def model_turn(
     materialized and caller-prepared wire immediately before capacity admission;
     a failure propagates without touching backend health or transport state.
 
-    *mint* rewrites each returned tool call's id (provider-original →
-    caller-scoped) before the Turn is built; the native blocks keep the
-    provider ids verbatim (they are never rewritten — they may sit under a
-    reasoning signature).  Every ``minted → original`` pair is recorded
-    into *wire_id_map*, which is therefore REQUIRED with *mint* (caller-
-    owned, threaded back in on the next call so the restore pass can undo
-    the mint on the wire — minted ids without the map are unrestorable and
-    would orphan every tool result).  Blank provider ids are
-    uuid-back-filled first, then :func:`backfill_blank_native_tool_ids`
+    Blank provider ids of the returned calls are uuid-back-filled, then
+    :func:`backfill_blank_native_tool_ids`
     repairs the native lane's blank ids pairwise; only when that repair
     can't pair does the finalize gate drop the lane to its
     ``reasoning_text`` synth (see :func:`finalize_provider_blocks`).
+
+    *taken_call_ids* gives the ids that the conversation's calls have had, and
+    is asked when a reply has calls.  A call that repeats one is renumbered for
+    good, its native block included, and the reply's ids join the set (see
+    :func:`renumber_repeated_calls`).
 
     *cancel_ref* is the abort seam: the provider appends the live SDK
     stream object (which has ``.close()``) before the first chunk, so a
@@ -1566,7 +1635,7 @@ def model_turn(
     *prepare_wire* is the caller's OWN deterministic lowering, called with
     the serving lane so per-lane capability posture is available, composed
     after the seam passes and before the Phase-5 attach: the main loop's
-    system-message prepend, sender labels, capability-sensitive
+    system-message prepend, times, sender labels, capability-sensitive
     system-turn fold, empty-user drop, and orphan repair live here, each a
     ``lowering.py``-composed pass.  It must be pure lowering — no learned
     selection, no provider calls, no side effects (the session's debug
@@ -1647,11 +1716,6 @@ def model_turn(
     effective owner credential principal; truly ownerless direct calls pass
     the empty string.
     """
-    if mint is not None and wire_id_map is None:
-        raise ValueError(
-            "model_turn: mint requires wire_id_map — minted ids are "
-            "unrestorable on the wire without the recovery map"
-        )
     _raise_if_aborted(cancel_ref, lane)
     # A lane no call may reach refuses here, before the admission hook,
     # attachment materialization, the capacity lease or a credential mint.
@@ -1660,10 +1724,7 @@ def model_turn(
     # registry hot-reload cannot hand the replay gate and the attach gate
     # different config generations within a single request.
     cfg = _get_config_or_none(lane.registry, lane.alias)
-    wire = restore_provider_tool_ids(
-        sanitize_tool_call_arguments(dicts_from_turns(list(turns))),
-        wire_id_map if wire_id_map is not None else {},
-    )
+    wire = sanitize_tool_call_arguments(dicts_from_turns(list(turns)))
     if admit_request is not None:
         try:
             admit_request(lane)
@@ -1836,14 +1897,13 @@ def model_turn(
                 completed = _ingest_completion(
                     result,
                     lane,
-                    mint=mint,
-                    wire_id_map=wire_id_map,
                     acting_principal_id=acting_principal_id,
                     cfg=cfg,
                     wire_msgs=dispatched_wire,
                     request_metrics=request_metrics[-1] if request_metrics else None,
                     tools=tools,
                     deferred_names=deferred_names,
+                    taken_call_ids=taken_call_ids,
                 )
             if not product_recovery:
                 return completed

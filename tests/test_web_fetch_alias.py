@@ -1,27 +1,23 @@
 """web_fetch reads pages with the model ``tools.web_fetch_alias`` names, else with its caller's.
 
-Empty means the model that called web_fetch: the session's, or a task agent's at the effort the
-agent's own turns use. A set alias reads with its own binding and settings, is refused before
-approval while it can't be used (it isn't loaded, or its client can't be built), and is never
-replaced by another model.
+Empty means the model that called web_fetch, the session's. A set alias reads with its own binding
+and settings, is refused before approval while it can't be used (it isn't loaded, or its client
+can't be built), and is never replaced by another model.
 """
 
 from __future__ import annotations
 
-import dataclasses
-import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests._session_helpers import make_session, scripted_chat_client
+from tests._session_helpers import make_session
 from turnstone.core.model_registry import (
     ModelClientConstructionError,
     ModelConfig,
     ModelRegistry,
 )
-from turnstone.core.model_turn import resolve_model_binding
 from turnstone.core.providers._protocol import CompletionResult
 from turnstone.core.trajectory import AttachmentRef, Turn
 
@@ -137,18 +133,6 @@ class TestEmptyReadsWithTheCaller:
         assert kw["lane"].temperature == 0.3
         assert kw["max_tokens"] == 512
 
-    def test_a_lane_handed_over_on_the_execution_copy_reads_instead(self, store: Any) -> None:
-        """A task agent hands its lane over; the page budget follows that lane's window."""
-        session = _session(store, max_tokens=16_384)
-        task_lane = resolve_model_binding(session._registry, "task", config_store=store).lane
-        caller = dataclasses.replace(task_lane, reasoning_effort="minimal")
-
-        _, utility, _ = _fetch(session, _caller_lane=caller)
-
-        kw = utility.call_args.kwargs
-        assert kw["lane"] is caller
-        assert kw["max_tokens"] == 32_768 // 4
-
     def test_the_cli_has_no_setting_to_read(self) -> None:
         session = make_session(registry=_registry(), model_alias="main", config_store=None)
 
@@ -189,15 +173,6 @@ class TestASetAliasReadsWithItsOwnBinding:
         assert lane.alias == "main"
         assert lane.reasoning_effort is None
         assert lane.temperature is None
-
-    def test_it_outranks_a_lane_handed_over_by_a_task_agent(self, store: Any) -> None:
-        store.set("tools.web_fetch_alias", "reader", changed_by="test")
-        session = _session(store)
-        caller = resolve_model_binding(session._registry, "task", config_store=store).lane
-
-        _, utility, _ = _fetch(session, _caller_lane=caller)
-
-        assert utility.call_args.kwargs["lane"].alias == "reader"
 
     def test_its_capabilities_pick_the_pdf_route(self, store: Any) -> None:
         """A native-PDF reader gets the document itself; the session's model has no PDF input."""
@@ -289,93 +264,3 @@ class TestASetAliasThatCantRun:
 
         utility.assert_not_called()
         assert answer == _CANT_BUILD
-
-
-class TestTaskAgents:
-    """A task agent's fetch goes through the same code; empty reads with the agent's model."""
-
-    @staticmethod
-    def _run_agent_fetch(session: Any, client: Any, **agent_kwargs: Any) -> MagicMock:
-        """Script *client* to call web_fetch once, run the agent, return the read's mock."""
-        client.chat.completions.create = scripted_chat_client(
-            {
-                "tool_calls": [
-                    {
-                        "id": "web-1",
-                        "name": "web_fetch",
-                        "arguments": json.dumps({"url": _URL, "question": _QUESTION}),
-                    }
-                ],
-                "finish_reason": "tool_calls",
-            },
-            {"content": "done"},
-        )
-        prepared = {
-            "call_id": "web-1",
-            "func_name": "web_fetch",
-            "needs_approval": False,
-            "execute": session._exec_web_fetch,
-            "url": _URL,
-            "question": _QUESTION,
-            "allow_private_origin": False,
-        }
-        with (
-            patch.object(session, "_prepare_tool", return_value=prepared),
-            patch("turnstone.core.session.fetch_with_ssrf_guard", return_value=_page()),
-            patch.object(
-                session,
-                "_utility_completion",
-                return_value=CompletionResult(content="Extracted answer."),
-            ) as utility,
-        ):
-            session._run_agent(
-                [Turn.user("fetch the page")],
-                label="task",
-                tools=[{"type": "function", "function": {"name": "web_fetch"}}],
-                auto_tools={"web_fetch"},
-                **agent_kwargs,
-            )
-        return utility
-
-    def test_empty_reads_with_the_task_model_at_the_task_effort(self, store: Any) -> None:
-        store.set("model.task_alias", "task", changed_by="test")
-        store.set("model.task_effort", "minimal", changed_by="test")
-        session = _session(store, reasoning_effort="high")
-
-        utility = self._run_agent_fetch(session, session._registry.get_client("task"))
-
-        utility.assert_called_once()
-        lane = utility.call_args.kwargs["lane"]
-        assert (lane.alias, lane.model) == ("task", "task-model")
-        assert lane.reasoning_effort == "minimal"
-
-    def test_empty_reads_at_the_task_aliass_own_effort_without_a_task_effort(
-        self, store: Any
-    ) -> None:
-        """The conversation's /reason effort stays on its own lane: it relays only there."""
-        store.set("model.task_alias", "task", changed_by="test")
-        session = _session(store, reasoning_effort="high")
-
-        utility = self._run_agent_fetch(session, session._registry.get_client("task"))
-
-        lane = utility.call_args.kwargs["lane"]
-        assert (lane.alias, lane.reasoning_effort) == ("task", "medium")
-
-    def test_empty_reads_with_the_session_model_an_agent_shares(self, store: Any) -> None:
-        store.set("model.task_effort", "minimal", changed_by="test")
-        session = _session(store, reasoning_effort="high")
-
-        utility = self._run_agent_fetch(session, session._primary_lane().client)
-
-        lane = utility.call_args.kwargs["lane"]
-        assert lane.alias == "main"
-        assert lane.reasoning_effort == "minimal"
-
-    def test_a_set_alias_reads_for_task_agents_too(self, store: Any) -> None:
-        store.set("model.task_alias", "task", changed_by="test")
-        store.set("tools.web_fetch_alias", "reader", changed_by="test")
-        session = _session(store)
-
-        utility = self._run_agent_fetch(session, session._registry.get_client("task"))
-
-        assert utility.call_args.kwargs["lane"].alias == "reader"

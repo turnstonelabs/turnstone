@@ -633,6 +633,73 @@ expect(!view.calls.slice(callsBeforeHide).includes('resetLiveState'),
     )
 
 
+def test_a_pane_off_the_screen_has_no_stream_until_both_it_and_the_tab_are_shown() -> None:
+    """A pane whose owner says that it isn't on the screen is as one in a hidden browser tab.  It
+    can say so before the first stream."""
+    _run(
+        r"""
+sync.setOnScreen(false);
+await firstPaint({messages: [], cursor: 3});
+expect(sources().length === 0 && sync.status === 'paused', 'loaded, without a stream', sync.status);
+sync.setOnScreen(true);
+const es = latest();
+es.open();
+await send(es, {type: 'state_change', state: 'idle'}, 6);
+sync.setOnScreen(false);
+expect(es.closeCalled && sync.status === 'paused', 'off the screen closes', sync.status);
+visibility.hide();
+sync.setOnScreen(true);
+await clock.advance(120000);
+expect(sources().length === 1, 'nothing opens in a hidden browser tab');
+sync.setOnScreen(false);
+visibility.show();
+await clock.advance(120000);
+expect(sources().length === 1, 'nor off the screen of a shown one');
+sync.setOnScreen(true);
+expect(sources().length === 2 && cursorOf(latest()) === '6', 'both shown: on at the cursor');
+sync.setOnScreen(true);
+expect(sources().length === 2, 'saying it again changes nothing');
+sync.destroy();
+sync.setOnScreen(false);
+sync.setOnScreen(true);
+expect(sources().length === 2 && sync.status === 'destroyed', 'nor does it for a pane that is gone');
+"""
+    )
+
+
+def test_who_comes_back_sees_at_once_what_the_replay_could_not_bring() -> None:
+    """Also in the middle of a reply: nobody was reading it.  Only that one connection: the next
+    envelope, as after a restart of the node, reaches every open page and waits as ever."""
+    _run(
+        r"""
+pinRandom(0.5);
+const es = await live({messages: [user('old')], cursor: 3});
+await send(es, {type: 'content', text: 'half a rep'}, 5);
+visibility.hide();
+visibility.show();
+latest().open();
+await flush();
+await send(latest(), {type: 'replay_truncated'});
+expect(network.pending('/history').length === 1 && sync.status === 'loading',
+  'it loads the history without waiting', sync.status);
+await network.reply('/history', {messages: [user('new')], cursor: 5009});
+expect(renders() === 2 && cursorOf(latest()) === '5009', 'and goes on from there', latest().url);
+latest().open();
+await flush();
+await send(latest(), {type: 'content', text: 'the next one'}, 5010);
+visibility.hide();
+visibility.show();
+latest().open();
+latest().drop();
+latest().open();
+await flush();
+await send(latest(), {type: 'replay_truncated'});
+await clock.advance(20000);
+expect(historyCount() === 2, 'the next one waits for the end of the reply', historyCount());
+"""
+    )
+
+
 def test_hide_without_a_stream_keeps_the_phase_and_show_outside_paused_opens_nothing() -> None:
     """While a reload holds the stream down, hide has nothing to close and show has nothing to
     resume: the reload's own connect decides."""

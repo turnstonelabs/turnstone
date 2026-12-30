@@ -778,6 +778,7 @@ class TestTranscribeCached:
                 "user-a",
                 binding.lane.alias,
                 binding.registry_generation,
+                0,  # a transcription endpoint takes no reply limit
                 "race",
             )
             with audio._transcript_lock:
@@ -795,7 +796,7 @@ class TestTranscribeCached:
         )
 
         assert result == "real from racer"
-        assert audio._transcript_cache[("user-a", "w", 0, "race")] == "real from racer"
+        assert audio._transcript_cache[("user-a", "w", 0, 0, "race")] == "real from racer"
 
     def test_pre_aborted_cache_hit_propagates_cancellation(self, monkeypatch):
         audio._clear_transcript_cache_for_test()
@@ -903,7 +904,60 @@ class TestOmniChatCall:
         )
         kwargs = client.chat.completions.with_streaming_response.create.call_args.kwargs
         assert kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
-        assert kwargs["max_tokens"] == audio._OMNI_STT_MAX_TOKENS
+        # The model's own limit: with no alias value and no store, the setting's default.  Code
+        # has no figure of its own for a transcript.
+        assert kwargs["max_tokens"] == 32_768
+
+    OMNI = {"supports_audio_input": True}
+
+    @pytest.mark.parametrize("entry", ["transcribe", "transcribe_stream", "transcribe_cached"])
+    def test_every_entry_reads_the_models_setting_from_the_store(self, monkeypatch, entry):
+        monkeypatch.setattr(audio, "_to_wav_16k_mono", lambda data, **kwargs: data)
+        audio._clear_transcript_cache_for_test()
+        client = MagicMock()
+        manager, _response = _response_manager(
+            parsed=MagicMock(choices=[MagicMock(message=MagicMock(content="hi"))])
+        )
+        client.chat.completions.with_streaming_response.create.return_value = manager
+        client.chat.completions.create.return_value = iter([_stream_chunk("hi")])
+        kw = {
+            "registry": _FakeRegistry("omni", _Cfg("gemma-omni", self.OMNI), client),
+            "alias": "omni",
+            "data": b"webmbytes",
+            "config_store": _FakeConfigStore(**{"model.max_tokens": 600}),
+        }
+        if entry == "transcribe":
+            audio.transcribe(filename="a.webm", **kw)
+        elif entry == "transcribe_stream":
+            assert list(audio.transcribe_stream(**kw)) == ["hi"]
+        else:
+            assert audio.transcribe_cached(content_hash="h-store", filename="a.webm", **kw) == "hi"
+        create = (
+            client.chat.completions.create
+            if entry == "transcribe_stream"
+            else client.chat.completions.with_streaming_response.create
+        )
+        assert create.call_args.kwargs["max_tokens"] == 600
+
+    def test_a_chat_models_transcript_is_memoized_under_its_limit(self, monkeypatch):
+        """The limit can cut a transcript and follows a setting that is no part of the registry
+        generation, so a transcript made under one limit isn't served under another."""
+        audio._clear_transcript_cache_for_test()
+        made: list[int] = []
+
+        def fake(binding, **kwargs):
+            made.append(1)
+            return audio.TranscriptionResult(
+                transcript=f"take {len(made)}", model_alias="o", model="m"
+            )
+
+        monkeypatch.setattr(audio, "_transcribe_binding", fake)
+        reg = _FakeRegistry("omni", _Cfg("gemma-omni", self.OMNI), MagicMock())
+        kw = dict(registry=reg, alias="omni", content_hash="h", data=b"x", filename="a.webm")
+        small, large = (_FakeConfigStore(**{"model.max_tokens": n}) for n in (300, 32_768))
+        assert audio.transcribe_cached(config_store=small, **kw) == "take 1"
+        assert audio.transcribe_cached(config_store=small, **kw) == "take 1"
+        assert audio.transcribe_cached(config_store=large, **kw) == "take 2"
 
 
 class TestTranscode:

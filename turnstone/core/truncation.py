@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import io
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -53,6 +53,8 @@ class TruncationResult:
     embedded none (nothing was omitted, or an already-cut rendering was
     reported against its true size), so a consumer that transforms the
     rendering can still find the cut and re-project the edges around it.
+    ``head_chars`` of the source stand in front of it and ``tail_chars``
+    behind it.
     """
 
     text: str
@@ -60,10 +62,15 @@ class TruncationResult:
     limit_chars: int
     omitted_chars: int
     marker: str = ""
+    head_chars: int = 0
 
     @property
     def retained_chars(self) -> int:
         return self.original_chars - self.omitted_chars
+
+    @property
+    def tail_chars(self) -> int:
+        return self.retained_chars - self.head_chars
 
     @property
     def truncated(self) -> bool:
@@ -176,6 +183,15 @@ def source_chars(text: str) -> int:
     return len(text)
 
 
+def source_edges(text: str) -> tuple[str, str]:
+    """The two texts a cut of ``text`` takes its head and its tail from: the
+    retained edges of its source when it carries one, otherwise all of it."""
+
+    if isinstance(text, ProjectedText):
+        return text.source.prefix, text.source.suffix
+    return text, text
+
+
 def _split_retained(
     retained: int,
     *,
@@ -278,7 +294,12 @@ def truncate_edges(
     head = prefix[:head_chars]
     tail = suffix[len(suffix) - tail_chars :] if tail_chars else ""
     return TruncationResult(
-        head + marker + tail, original, limit, original - head_chars - tail_chars, marker
+        head + marker + tail,
+        original,
+        limit,
+        original - head_chars - tail_chars,
+        marker,
+        head_chars,
     )
 
 
@@ -464,3 +485,19 @@ class BoundedTextBuffer:
             head_fraction=head_fraction,
             marker_factory=marker_factory,
         )
+
+
+def share_room[K](sizes: Mapping[K, int], room: int) -> dict[K, int]:
+    """Split ``room`` between entries of the given ``sizes``, fairly.
+
+    Smallest first, each entry takes what it needs or an even share of the room still left,
+    whichever is less, so entries under an even share take all they need and the larger ones split
+    the rest evenly.
+    """
+    shares: dict[K, int] = {}
+    room = max(0, room)
+    order = sorted(sizes, key=sizes.__getitem__)
+    for left, key in zip(range(len(order), 0, -1), order, strict=True):
+        shares[key] = min(sizes[key], room // left)
+        room -= shares[key]
+    return shares

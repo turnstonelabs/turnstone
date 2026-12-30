@@ -229,6 +229,7 @@ def test_build_session_forwards_all_kwargs_to_session_factory() -> None:
         return _StubSession()
 
     adapter, _ = _make_adapter(session_factory=_sf)
+    adapter.attach(MagicMock())
     ws = _make_ws()
     adapter.build_session(
         ws, skill="coder", model="gpt-5", client_type="web", judge_model="gpt-4.1"

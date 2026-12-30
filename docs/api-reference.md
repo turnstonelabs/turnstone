@@ -355,8 +355,9 @@ isn't loaded and its record can't be read.
 
 `skip_permissions` reflects the workstream's blanket auto-approve state. It is
 `true` if the server was started with `--skip-permissions` or the workstream was
-created with blanket approval. "Approve + Always" now remembers only the tool
-names from the resolved cycle and does not flip this field.
+created with blanket approval, and for a sub-agent also if that holds for a
+workstream above it. "Approve + Always" now remembers only the tool names from
+the resolved cycle and does not flip this field.
 
 2. **REST history bootstrap** -- the SSE stream does not carry the full
    transcript. Before opening a pane's initial event stream, fetch
@@ -420,12 +421,13 @@ Each message in the `messages` array has:
 | `attachments` | array (optional) | Accepted attachment metadata: `attachment_id`, `kind`, `filename`, and `mime_type` |
 | `sender` | string (optional) | Authenticated participant attributed to an accepted user row |
 | `client_send_ids` | string[] (optional) | Optimistic-send correlation tokens carried by an accepted user row; never idempotency keys |
-| `tool_call_id` | string (tool only) | Provider correlation id for the corresponding assistant call; ids may be reused across turns |
+| `tool_call_id` | string (tool only) | Id of the corresponding assistant call, unique within the workstream: one that the model server repeats is renumbered. Calls saved by 1.9.5 or earlier may repeat ids |
 | `tool_name` | string (tool only) | Function name for the tool result |
 | `event_id` | integer (optional) | Accepted SSE row identity used for replay deduplication |
 | `is_error` | bool (tool only) | Final error disposition |
 | `effect_status` | string (optional) | Persisted effect disposition when known |
 | `preview` | object (optional) | Content-addressed preview descriptor; does not contain preview bytes |
+| `agent_ws_id` | string (tool only, optional) | The sub-agent that ran for this `task_agent` call. Its steps are in its own `/history`. Tell sub-agents apart by this id, never by the call's, which can repeat |
 | `reasoning`  | string (optional) | Concatenated reasoning / chain-of-thought text on assistant turns whose `provider_data` carried reasoning-bearing blocks (Anthropic `thinking`, OpenAI Responses `reasoning`, or synthetic `reasoning_text` from local-model servers). Present only when the active model's `surface_persisted_reasoning` flag is True. |
 
 Each entry in `tool_calls`:
@@ -567,13 +569,30 @@ auto-reconnect re-replays).
 | `content`    | string | Joined assistant content text accumulated this turn        |
 | `reasoning`  | string | Joined reasoning / chain-of-thought text accumulated       |
 
+**Events of a sub-agent.** While a `task_agent` call runs, the steps and
+questions of its sub-agent also appear on the stream of the workstream above it:
+`tool_pending`, `tool_info`, `approve_request`, `approval_resolved`,
+`intent_verdict`, `output_warning`, `tool_output_chunk`, `tool_result`,
+`agent_context` and `compaction`. There they carry `agent_ws_id`, the
+sub-agent's workstream id. `parent_call_id` names the call that it runs for: on
+each item where the event has `items`, on the event itself otherwise, and not at
+all on `approval_resolved`, which goes by its `cycle_id`. In a question from a
+sub-agent of the sub-agent, each item also has `step_call_id`: the id, in this
+stream, of the `task_agent` call that runs the one who asks. A question also has
+`asked_by`, the start of the asking sub-agent's task. An `output_warning` about
+what a sub-agent of the sub-agent has read comes as well, with the id of the
+`task_agent` call that runs that one as its `call_id`. The accepted
+`tool_result` of the call itself has `agent_ws_id` and no `parent_call_id`. What
+the sub-agent writes is only on its own stream.
+
 **`agent_context`** -- latest prompt usage for one running `task_agent`, sent
-after each of that agent's model turns when the provider reports usage. The
-parent call ID targets the existing task-agent card; clients should replace the
-prior reading for that parent rather than append a new badge. No event is sent
-when usage is unavailable. A matching `tool_result` (`call_id` equals
-`parent_call_id`) is the terminal signal: discard the reading then. Fresh and
-truncated recovery rebuild the active set from the synthetic readings they
+once with 0 tokens when its sub-agent starts, as the first event that names it,
+and then after each of that agent's model turns when the provider reports usage.
+The parent call ID targets the existing task-agent card; clients should replace
+the prior reading for that parent rather than append a new badge. No further
+event is sent when usage is unavailable. A matching `tool_result` (`call_id`
+equals `parent_call_id`) is the terminal signal: discard the reading then. Fresh
+and truncated recovery rebuild the active set from the synthetic readings they
 include, so an omitted parent is no longer active; completed readings are not
 persisted in conversation history.
 
@@ -581,6 +600,7 @@ persisted in conversation history.
 {
   "type": "agent_context",
   "parent_call_id": "call_task_abc123",
+  "agent_ws_id": "e5f6a7b8",
   "prompt_tokens": 41000,
   "context_window": 128000
 }
@@ -589,6 +609,7 @@ persisted in conversation history.
 | Field             | Type   | Description                                      |
 |-------------------|--------|--------------------------------------------------|
 | `parent_call_id`  | string | Parent `task_agent` call whose card owns the badge |
+| `agent_ws_id`     | string (optional) | The sub-agent that the reading is of |
 | `prompt_tokens`   | int    | Prompt tokens used by the agent's latest model turn |
 | `context_window`  | int    | Resolved context window for the agent's model lane |
 
@@ -615,7 +636,7 @@ action required).
 
 **`approve_request`** -- one or more tool calls that require user approval. The
 client must respond via `POST /v1/api/workstreams/{ws_id}/approve`. Parallel
-task agents can leave several approval rounds pending on one workstream at the
+sub-agents can leave several approval rounds pending on one workstream at the
 same time, so clients should echo the event's `cycle_id` (or one member
 `call_id`) when resolving it.
 
@@ -717,19 +738,19 @@ Each item in `items` (shared by `tool_info` and `approve_request`):
 
 **`compaction`** -- context-compaction lifecycle. `target` is
 `"workstream"` for manual `/compact` and foreground auto-compaction, or
-`"task_agent"` for a delegated agent's transient model context. Task-agent
-events also carry `parent_call_id`, which keys the existing task card. A
-missing `target` means `"workstream"`. `phase: "start"` opens the operation
-(`trigger` is `"manual"` or `"auto"`; auto adds `where` — e.g. `"mid-turn"`
-— and, when the percentage threshold actually fired, `pct`; the
-context-overflow retry path compacts without a `pct` since no threshold was
-evaluated).
+`"task_agent"` for that of a sub-agent, on the stream of the workstream above
+it. Task-agent events also carry `parent_call_id`, which keys the existing task
+card, and the sub-agent's `agent_ws_id`. A missing `target` means
+`"workstream"`. `phase: "start"` opens the operation (`trigger` is `"manual"` or
+`"auto"`; auto adds `where` — e.g. `"mid-turn"` — and, when the percentage
+threshold actually fired, `pct`; the context-overflow retry path compacts
+without a `pct` since no threshold was evaluated).
 `phase: "progress"` reports chunked summarization (`part`/`total`/`depth`,
 where depth 0 summarizes transcript batches and deeper levels merge partial
 summaries), or `warning: "summary_truncated"`. `phase: "end"` settles it: `ok: true`
 carries `before_tokens`/`after_tokens`; workstream ends also carry the produced
-`summary`, while task-agent ends deliberately omit it because that summary is
-private transient model context;
+`summary`, while task-agent ends omit it, because it is the sub-agent's own text
+and in its own history;
 `ok: false` carries a `reason`
 (`"not_enough_messages"` / `"irreducible"` / `"empty_summary"` /
 `"cancelled"` / `"error"`) and a human-readable `message`. A workstream
@@ -743,10 +764,11 @@ is true rather than reconstructing policy from `reason`, `trigger`, and
 Every end (ok or failed) carries `trigger`, and every event carries
 `compaction_id` — an
 opaque session-local integer correlating the start/progress/end of one
-compaction attempt. It is independent of the send generation, so concurrent
-task agents and repeated compactions in one turn receive distinct IDs (a client
-that force-stopped one compaction can use it to ignore stragglers from the
-abandoned run). End events also carry `superseded`: `true` marks
+compaction attempt. It is independent of the send generation, so repeated
+compactions in one turn receive distinct IDs (a client that force-stopped one
+compaction can use it to ignore stragglers from the abandoned run). It counts
+within one session, so two sub-agents can compact under the same number: tell
+their compactions apart by `agent_ws_id` and `compaction_id` together. End events also carry `superseded`: `true` marks
 a force-abandoned compaction retiring after a successor generation took
 over (an OK end's result card still stands: the history swap happened).
 Superseded start/progress events are never emitted.
@@ -756,11 +778,9 @@ successful **workstream** end is also persisted: the summary replays from
 `/history` as a
 `role: "system"`, `source: "compaction"` entry whose `meta` carries
 `{watermark, before_tokens, after_tokens, trigger}` and whose `event_id`
-matches the end event's id (dedup across repaint + replay). Task-agent
-compaction is nested progress only: fresh/truncated SSE recovery includes its
+matches the end event's id (dedup across repaint + replay). Above a sub-agent
+its compaction is nested progress only: fresh/truncated SSE recovery includes its
 latest active lifecycle edge, and the matching parent `tool_result` retires it.
-Its summary is used only as the task's next private model context: it is absent
-from the workstream transcript, persistence, task recall, and every event.
 
 ```json
 {"type": "compaction", "target": "workstream", "phase": "start", "compaction_id": 7, "trigger": "auto", "where": "mid-turn", "pct": 80}
@@ -768,9 +788,10 @@ from the workstream transcript, persistence, task recall, and every event.
 {"type": "compaction", "target": "workstream", "phase": "end", "ok": true, "compaction_id": 7, "trigger": "auto",
  "before_tokens": 128400, "after_tokens": 9200, "summary": "## Decisions\n..."}
 {"type": "compaction", "target": "task_agent", "parent_call_id": "call_task_abc123",
- "phase": "start", "compaction_id": 8, "trigger": "auto", "where": "mid-turn", "pct": 80}
+ "agent_ws_id": "e5f6a7b8", "phase": "start", "compaction_id": 8, "trigger": "auto",
+ "where": "mid-turn", "pct": 80}
 {"type": "compaction", "target": "task_agent", "parent_call_id": "call_task_abc123",
- "phase": "end", "ok": true, "compaction_id": 8, "trigger": "auto",
+ "agent_ws_id": "e5f6a7b8", "phase": "end", "ok": true, "compaction_id": 8, "trigger": "auto",
  "before_tokens": 115000, "after_tokens": 18000}
 ```
 
@@ -901,8 +922,8 @@ approval cycle, the current `state_change`, an optional
 `in_progress_snapshot` with partial content/reasoning, and the latest
 `agent_context` reading and active targeted `compaction` edge for each running
 task agent. A matching `tool_result` ends both transient states. Conversation
-history stays on the REST `/history` endpoint; completed task-agent readings
-and compactions are not retained.
+history stays on the REST `/history` endpoint. A completed task-agent reading is
+not retained, and a completed compaction is in the sub-agent's own history only.
 
 ---
 
@@ -1492,7 +1513,7 @@ An absent or malformed JSON body returns `400`.
 |-------------------|---------------|---------|----------------------------------------------------------------|
 | `name`            | string        | auto    | Workstream display name                                        |
 | `model`           | string        | default | Model alias from the registry. On a fork, used only when the source's model isn't loaded (see Fork behavior) |
-| `auto_approve`    | bool          | false   | Auto-approve all tool calls for this workstream                |
+| `auto_approve`    | bool          | false   | Auto-approve all tool calls for this workstream and its sub-agents |
 | `auto_approve_tools` | string/array | `""` | Tool names to auto-approve even when `auto_approve` is false; accepts comma-separated text or an array |
 | `user_id`         | string        | `""`  | Owner override honored only for a trusted `console` service identity carrying the `service` scope; ordinary callers remain bound to their authenticated identity |
 | `resume_ws`       | string        | `""`    | Source workstream ID or alias to fork atomically into this new ID |
@@ -1870,11 +1891,12 @@ masked as `404`; a workstream record that can't be read answers `503`.
 
 ### `POST /v1/api/workstreams/{ws_id}/delete`
 
-Permanently delete a saved workstream and all its messages from storage.
+Permanently delete a saved workstream and all its messages from storage, and end its watches.
 
 Requires `write` scope and project access. Deleting a coordinator also requires `admin.coordinator`,
 including through the node endpoint or a console routing proxy. Authorization and deletion use the
-same persisted incarnation snapshot.
+same persisted incarnation snapshot. A sub-agent goes with its conversation, and can also be deleted
+by itself. If it still works, the call that started it returns an error.
 
 **Path parameters:**
 
@@ -1902,6 +1924,12 @@ Load a saved workstream into memory with its original `ws_id`. If the
 workstream is already loaded, returns immediately with `already_loaded: true`.
 An internal `creating` reservation is not openable and returns the ordinary
 not-found shape until publication completes.
+
+A sub-agent can be opened only while it works. Afterwards the answer is `409`
+with `code: "sub_agent_finished"`, here and from `GET .../{ws_id}`. Its history
+stays readable through `GET .../{ws_id}/history`. To go on from there, fork it:
+`POST /v1/api/workstreams/new` with its id as `resume_ws` makes an ordinary
+workstream of it.
 
 A workstream whose saved model isn't loaded opens held: it keeps and saves its
 own model, and each message is recorded and then refused with an error naming
@@ -2044,7 +2072,8 @@ List active watches on this server node. Optionally filter by workstream.
 Requires `read` scope. A watch is listed only when the caller passes its
 workstream's access check, the one the workstream routes use: a workstream in a
 private project is reachable by its creator, the project's owner and members,
-and service callers. With `ws_id`, the route answers that check's error: `403`
+and service callers. A sub-agent counts as made by whoever made its
+conversation. With `ws_id`, the route answers that check's error: `403`
 for a private project's workstream (also when its project can't be read), `404`
 for an unknown workstream, `503` when the workstream can't be read. Without
 `ws_id`, the list leaves out the watches whose workstream fails the check,
@@ -2868,13 +2897,15 @@ server that skips verification, and as `false` on the edit that turns it off.
 Each server's `status` maps a node id (and `console`, for the console's own connection) to that
 connection's state. `has_error` is true while the last connect failed, and `error` says why.
 `skipped_tools` lists the tools the server lists but its catalog leaves out, because their input
-schema is not valid JSON Schema: models are not offered them. Each is a `{name, reason}` object
-whose `reason` names the schema field that is wrong and what is wrong with it, never the field's
-value, for example `inputSchema.properties.Offset.type is not one of ['array', 'boolean',
-'integer', 'null', 'number', 'object', 'string'] (2 more errors)`. A server from a node's
-configuration file has no row: it is listed with `source: "config"` and the transport its nodes
-report, and with placeholders for its other settings, such as an empty `command` and `url` and a
-`tls_skip_verify` of `false`.
+schema is not valid JSON Schema or a question about a call couldn't show their name: models are
+not offered them. Each is a `{name, reason}` object whose `reason` names the schema field that is
+wrong and what is wrong with it, never the field's value, for example
+`inputSchema.properties.Offset.type is not one of ['array', 'boolean', 'integer', 'null', 'number',
+'object', 'string'] (2 more errors)`, or says what is wrong with the name, for example `name has a
+line break or a character that can't be seen`. A server from a node's configuration file has no
+row: it is listed with `source: "config"` and the transport its nodes report, and with
+placeholders for its other settings, such as an empty `command` and `url` and a `tls_skip_verify`
+of `false`.
 
 #### Test connection
 
@@ -3149,6 +3180,10 @@ load-balancer health checks and Kubernetes liveness probes.
     "evaluation": 0,
     "error": 0
   },
+  "sub_agents": {
+    "running": 3,
+    "max": 50
+  },
   "backend": {
     "status": "up",
     "circuit_state": "closed"
@@ -3173,6 +3208,8 @@ load-balancer health checks and Kubernetes liveness probes.
 | `workstreams.running` | integer | Workstreams executing tools |
 | `workstreams.attention` | integer | Workstreams blocked on approval or plan review |
 | `workstreams.error` | integer | Workstreams in error state |
+| `sub_agents.running` | integer | Sub-agents running on this node. `workstreams` doesn't count them |
+| `sub_agents.max` | integer | Sub-agents this node runs at most (`server.max_workstreams`, counted apart from workstreams) |
 | `backend.status` | string | `"up"` or `"down"` — LLM backend reachability |
 | `backend.circuit_state` | string | `"closed"`, `"open"`, or `"half_open"` |
 | `default_model.alias` | string | The model alias a workstream that names none runs on (`""` when none is set) |
@@ -3206,6 +3243,8 @@ scrape_configs:
 | `turnstone_uptime_seconds` | gauge | — | Seconds since server start |
 | `turnstone_workstreams_active_total` | gauge | — | Number of active workstreams |
 | `turnstone_workstreams_by_state` | gauge | `state` | Workstream count per state (`idle`, `thinking`, `running`, `attention`, `evaluation`, `error`) |
+| `turnstone_sub_agents_running` | gauge | — | Sub-agents running on this node; the workstream metrics don't count them |
+| `turnstone_sub_agents_max` | gauge | — | Sub-agents this node runs at most |
 | `turnstone_http_requests_total` | counter | `method`, `endpoint`, `status_code` | Total HTTP requests handled |
 | `turnstone_http_request_duration_seconds` | histogram | `method`, `endpoint` | Request latency distribution (11 buckets: 5ms–10s) |
 | `turnstone_messages_sent_total` | counter | — | User messages dispatched to the AI |

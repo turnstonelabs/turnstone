@@ -285,16 +285,18 @@ page's root, document.body, stays), where E7's is the detached pane element.
 
 Scenario A (storm): the page connects, POSTs ``/send`` on stream-open (so
 the listener is registered first), the node runs a 4-parallel-bash
-``seq 1 500`` storm plus a task_agent whose sub-tools are small bashes;
-the page asserts the final DOM has the expected top-level tool rows, the
-task_agent card nests its sub-tool rows (NO child escaped to the top
-level), and a second one-turn task_agent leaves no empty finished card. Both
-agents report >80% prompt usage so the page can latch the real context badge,
+``seq 1 500`` storm plus a sub-agent that runs small bashes and has a
+sub-agent of its own; the page asserts the final DOM has the expected top-level
+tool rows, the card of the ``task_agent`` call nests its sub-tool rows (NO child
+escaped to the top level, and what runs two levels down shows in neither), and a
+second sub-agent, which answers at once, has a card that leads to itself. Both
+sub-agents report >80% prompt usage so the page can latch the real context badge,
 its warning style, and its accessible label before terminal cleanup. The runner
 reloads during a paced sub-tool and proves the new pane repaints the synthetic
-snapshot before another model call; the final agent recycles the prior call id
-and has its parent event delayed in-browser to exercise context-before-parent
-relinking. The composer must settle idle. Stamps ``RECOVERY-READY-STORM-<n>``.
+snapshot before another model call; the second sub-agent's call recycles the
+prior call id and has its parent event delayed in-browser to exercise
+context-before-parent relinking. The composer must settle idle. Stamps
+``RECOVERY-READY-STORM-<n>``.
 
 Scenario B (hide mid-turn -> restart -> show): the runner hides the tab
 the moment the first streamed line paints (freezing the pane's cursor at
@@ -1005,19 +1007,22 @@ PAGE_HTML = r"""<!doctype html>
         const nested = pane.messagesEl.querySelectorAll(
           ".conv-agent .conv-row[data-call-id]"
         ).length;
-        const visibleAgentCards = pane.messagesEl.querySelectorAll(
-          ".conv-agent:not([hidden])"
-        ).length;
-        const hiddenContextCards = pane.messagesEl.querySelectorAll(
-          '.conv-agent[data-context-only="true"][hidden]'
-        ).length;
+        // The sub-agent that each card on show leads to.
+        const agents = Array.from(
+          pane.messagesEl.querySelectorAll(".conv-agent:not([hidden])"),
+          (card) => card.dataset.agentWsId || "",
+        );
+        // What runs two levels down has its place in the tab of the sub-agent between.
+        const twoDown = (pane.messagesEl.textContent || "").includes(
+          "two-levels-down",
+        );
         return {
           topLevel,
           escapedChildren,
           agentCard: !!agentCard,
           nested,
-          visibleAgentCards,
-          hiddenContextCards,
+          agents,
+          twoDown,
         };
       }
 
@@ -1149,9 +1154,11 @@ PAGE_HTML = r"""<!doctype html>
           if (
             c.topLevel >= expectRows &&
             c.agentCard &&
-            c.nested >= 2 &&
-            c.visibleAgentCards === 1 &&
-            c.hiddenContextCards >= 1 &&
+            c.nested === 3 &&
+            c.agents.length === 2 &&
+            c.agents.every(Boolean) &&
+            c.agents[0] !== c.agents[1] &&
+            !c.twoDown &&
             window.__reuseContextBeforeParent &&
             window.__reuseRelinked &&
             contextReady &&
@@ -1160,7 +1167,7 @@ PAGE_HTML = r"""<!doctype html>
             document.title = c.escapedChildren
               ? "RECOVERY-FAILED-escaped-" + c.escapedChildren
               : "RECOVERY-READY-STORM-" + c.topLevel + "-nested-" + c.nested +
-                "-context-warning1-resume1-reuse1-empty0";
+                "-context-warning1-resume1-reuse1-agents2";
             return;
           }
           if (Date.now() > deadline) {
@@ -1168,7 +1175,8 @@ PAGE_HTML = r"""<!doctype html>
               "RECOVERY-FAILED-STORM-top" + c.topLevel + "-agent" + (c.agentCard ? 1 : 0) +
               "-nested" + c.nested + "-escaped" + c.escapedChildren +
               "-busy" + (pane.busy ? 1 : 0) +
-              "-visible" + c.visibleAgentCards + "-hiddenctx" + c.hiddenContextCards +
+              "-agents[" + c.agents.map((id) => id.slice(0, 8)) + "]" +
+              "-twodown" + (c.twoDown ? 1 : 0) +
               "-ctxseen" + (context.seen ? 1 : 0) + "-ctxwarn" + (context.warning ? 1 : 0) +
               "-ctxowner" + (context.contextOnly ? 1 : 0) +
               "-ctxresume" + (context.resumeSeen ? 1 : 0) +
@@ -2338,12 +2346,13 @@ def _poll_title(cdp: CDP, timeout: float) -> str:
 
 
 def _storm_scripts() -> tuple[Any, ...]:
-    """A bash storm plus task agents with and without nested sub-tools.
+    """A bash storm plus sub-agents with and without tools of their own.
 
-    Both agents report warning-level prompt usage. The nested agent therefore
-    cooperatively compacts and resumes before finishing. The browser proves
-    live and refresh-restored context badges, accessibility, nested routing,
-    recycled-id relinking, and context-only terminal cleanup.
+    Both sub-agents report warning-level prompt usage. The first therefore
+    cooperatively compacts and resumes before finishing, and it hands a part on
+    to a sub-agent of its own. The browser proves live and refresh-restored
+    context badges, accessibility, nested routing over two levels, and
+    recycled-id relinking.
     """
     from tests._sse_recovery_server import final_text_script, parallel_bash_script
 
@@ -2377,9 +2386,25 @@ def _storm_scripts() -> tuple[Any, ...]:
                 ),
             },
             {"id": "s_b", "name": "bash", "arguments": json.dumps({"command": ": b; seq 1 20"})},
+            {
+                "id": "s_c",
+                "name": "task_agent",
+                "arguments": json.dumps({"prompt": "one part of it"}),
+            },
         ],
         finish_reason="tool_calls",
         prompt_tokens=27_000,
+    )
+    # The one that the sub-agent starts, done long before the paced loop beside it.
+    part = dict(
+        tool_calls=[
+            {
+                "id": "s_a",
+                "name": "bash",
+                "arguments": json.dumps({"command": "echo two-levels-down"}),
+            }
+        ],
+        finish_reason="tool_calls",
     )
     no_step_task = dict(
         tool_calls=[
@@ -2393,18 +2418,20 @@ def _storm_scripts() -> tuple[Any, ...]:
         ],
         finish_reason="tool_calls",
     )
-    # Turn 1: the 4-bash storm; turn 2: a task_agent with 2 small sub-bashes;
-    # turn 3: a one-model-turn task_agent with no sub-tool rows.
+    # Turn 1: the 4-bash storm; turn 2: a task_agent with 2 small sub-bashes and
+    # a task_agent of its own; turn 3: a one-model-turn task_agent with no tools.
     return (
         storm,
         final_text_script("storm done"),
         task,
         sub,
+        part,
+        final_text_script("the part is done"),
         {**final_text_script("sub done"), "prompt_tokens": 27_000},
         # The warning-level no-tool response above cooperatively winds down.
-        # Supply the private summary call and the resumed agent completion
-        # before the parent harness continues.
-        final_text_script("task compaction summary"),
+        # Supply the summary call and the resumed sub-agent's completion before
+        # the parent harness continues.
+        final_text_script("sub-agent compaction summary"),
         final_text_script("sub done after compaction"),
         final_text_script("all done"),
         no_step_task,
@@ -2438,7 +2465,7 @@ def run_storm(chrome: str) -> str:
             return "RECOVERY-FAILED-STORM-context-live0"
 
         # A brand-new Pane must repaint from the server's active-context
-        # snapshot. The paced first sub-tool keeps the agent between model
+        # snapshot. The paced first sub-tool keeps the sub-agent between model
         # calls while the navigation completes; the call-count assertion below
         # proves the observed badge cannot be the next live model reading.
         resume_url = url + "&agent_resume=1"
@@ -2452,12 +2479,12 @@ def run_storm(chrome: str) -> str:
         ):
             return "RECOVERY-FAILED-STORM-context-resume0"
         calls_at_resume = node.model_call_count(ws_id)
-        if calls_at_resume != 4:
+        if calls_at_resume > 6:
             return f"RECOVERY-FAILED-STORM-context-resume-late-calls{calls_at_resume}"
 
         node.wait_turn(ws_id, timeout=40)
         calls_after_nested = node.model_call_count(ws_id)
-        if calls_after_nested != 8:
+        if calls_after_nested != 10:
             return f"RECOVERY-FAILED-STORM-context-compaction-calls{calls_after_nested}"
         if not _poll_until(
             lambda: cdp.evaluate("!!window.__pane && !window.__pane.busy"),
@@ -4485,8 +4512,8 @@ def run_coord_heal_midturn(chrome: str) -> str:
     replayed after the render, so nothing paints into a transcript the render is about to wipe.
     G3's double-failure prologue leaves the latch stuck.  A server-origin idle edge starts the
     seedless backstop refetch and ``delay_history`` holds its /history.  While it is in flight the
-    recovery server publishes a real ``tool_pending`` envelope through
-    ``SessionUIBase.on_agent_step``; it is not persisted, so the /history response cannot carry
+    recovery server publishes a ``tool_pending`` envelope as
+    ``SessionUIBase`` serializes one; it is not persisted, so the /history response cannot carry
     it and only the stream can paint its shell.  This avoids using ``/send`` as a trigger; a send
     would project a live ``user_turn`` and start model activity inside the measured window.
 
@@ -5653,7 +5680,7 @@ CONTROLS: tuple[Control, ...] = (
     Control(
         scenario="storm",
         removes="sub-agent child steps are never routed into their task card",
-        expected=r"RECOVERY-FAILED-STORM-top6-agent1-nested0-escaped2-.*",
+        expected=r"RECOVERY-FAILED-STORM-top6-agent1-nested0-escaped3-.*",
         origin="added with the controls table",
         edit=SourceEdit(
             _I,

@@ -106,7 +106,10 @@ more than 90 seconds without data on this route, or a long clip ends in an HTML
 human approval decision. The default `0` disables passive timeout denial: the
 workstream waits until an authorized user approves or rejects the request, or
 until the workstream is cancelled or closed. Set `3600` to restore the previous
-one-hour behavior.
+one-hour behavior. When the time is up, the call doesn't run, and the model
+reads that nobody answered. A sub-agent's question waits by the same rule, and
+the sub-agent keeps its place on the node meanwhile (see
+[task_agent](tools.md#task_agent)).
 
 The value is captured when each approval batch begins. A hot reload therefore
 affects the next approval without changing the deadline of a request already
@@ -132,6 +135,42 @@ Resolution order for sampling parameters:
 When a per-model override is `NULL` (empty in the UI), the global default is
 used. Switching models via `/model <alias>` re-resolves sampling parameters
 from the new model's overrides or global defaults.
+
+The same `max_tokens` is the reply limit of the calls that the framework makes
+on a model by itself: titles, the approval judge and the output guard's judge,
+image and audio perception, speech-to-text through a chat model, and
+`turnstone-doctor` on Anthropic models. The limit counts the model's reasoning
+as well as its answer, so no call has a smaller one of its own. It never
+exceeds the model's maximum output (the alias's
+`capabilities.max_output_tokens` when it sets one). For a model that the
+capability table doesn't list, that maximum is taken to be 64,000 tokens: set
+`capabilities.max_output_tokens` on its alias when the model allows more.
+
+The terminal client has no stored settings. Its `--max-tokens` (or
+`max_tokens` under `[model]` in `config.toml`) stands in for
+`model.max_tokens`: it is the limit of the session's turns and of its title,
+and of the judges on every model that sets no `max_tokens` of its own, whether
+it is defined under `[models.*]` or made up for `--model`. `/model` to such a
+model sets the turns to it too.
+
+A model that only serves one of these roles needs a `max_tokens` on its alias
+when its server accepts less than `model.max_tokens`: a hosted model with a
+smaller maximum output, or a local model whose context window is not much
+larger than the limit.
+
+The alias is also what bounds the size of a perception result. A description
+of an image, a PDF or audio is as long as the perception model's limit allows,
+and it enters every later request of the conversation, while the context
+budget counts a fixed estimate for it: 1,000 tokens for an image, about 16,000
+characters for audio or a document. Give the perception alias a `max_tokens`
+to keep descriptions short (4,096 was the fixed figure).
+
+The same holds for speech-to-text through a chat model: the alias's
+`max_tokens` is what ends a decode that runs away on noise or silence (1,024
+was the fixed figure). Without one, such a decode lasts as long as the default
+limit allows. A dictation is then ended by the server's 25-second deadline,
+with an error or a cut stream; an attachment's transcript arrives whole, so
+one that outlasts the client's timeout fails and is sent again.
 
 ### Per-model concurrency
 
@@ -357,26 +396,35 @@ provider-side mechanics (Anthropic `thinking`, OpenAI Responses
 `reasoning` + `include=["reasoning.encrypted_content"]`, synthetic
 `reasoning_text` for Chat Completions / vLLM / llama.cpp / Gemini-compat).
 
-### Task agent overrides
+### Sub-agents
 
-`task_agent` sub-sessions resolve independently from the conversation model
-so operators can pick a cheaper/faster model for autonomous loops:
+A `task_agent` call starts a sub-agent, a workstream of its own. Its model is
+resolved apart from the conversation's, so operators can pick a cheaper or
+faster one for such work:
 
 | Setting | Purpose |
 |---------|---------|
-| `model.task_alias` | Alias used for `task_agent` sub-sessions. Falls back to `[model].task_model` in config.toml, then `[model].agent_model`, then the session's active model. When the alias isn't loaded, `task_agent` refuses the call before asking for approval instead of using another model. |
+| `model.task_alias` | Alias used for sub-agents. Falls back to `[model].task_model` in config.toml, then `[model].agent_model`, then the session's active model. When the alias isn't loaded, `task_agent` refuses the call before asking for approval instead of using another model. |
 | `model.task_effort` | Reasoning effort for `task_agent`. Empty string means "inherit from the session". |
+| `tools.agent_max_turns` | How many rounds of tool calls a sub-agent may take, `-1` (the default) for no limit. One that wants more ends there as unfinished, and the model that started it reads what it did up to then. |
 
-Both are live-editable from the Settings tab and take effect on the
-next sub-agent invocation — no restart required.
+All are live-editable from the Settings tab and take effect on the next
+sub-agent invocation — no restart required.
+
+A conversation's sub-agents can start their own, and those can't start any, so
+one conversation can have 4 + 16 of them at work. A node runs at most
+`server.max_workstreams` sub-agents at a time, counted apart from its other
+workstreams. A call without room fails at once with a message to the model;
+nothing waits and no other workstream makes room. With a low
+`server.max_workstreams`, a turn that starts many at once gets refusals: with 3,
+the fourth call fails. `/health` and the metrics show how many are running.
 
 ### web_fetch model
 
 `tools.web_fetch_alias` (Models → Roles → Web fetch) names the model that reads
 what `web_fetch` fetches and answers the question asked about it, in
-conversations and task agents alike. When it's empty, the model that called
-`web_fetch` reads the page: the session's model, or the task agent's model at
-the effort its own turns use. A set alias reads with its own sampling settings
+conversations and sub-agents alike. When it's empty, the model that called
+`web_fetch` reads the page. A set alias reads with its own sampling settings
 and `max_tokens`, even when it is the session's alias. While it can't be used
 (it isn't loaded, or its client can't be built), `web_fetch` refuses the call
 before asking for approval and never reads with another model instead. That

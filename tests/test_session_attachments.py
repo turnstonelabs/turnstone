@@ -80,11 +80,12 @@ def _assert_plain_text_turn(d: dict) -> None:
     genuine user turn with a wire-invisible ``_sender`` attribution key (a
     leading-underscore side channel, stripped by ``sanitize_messages`` before
     the model call), deterministically the owner id here — assert its exact
-    value so the shape stays pinned, not merely tolerated."""
+    value so the shape stays pinned, not merely tolerated.  ``_time`` is the
+    stored time that a request renders into the text; the content never holds it."""
     assert d["role"] == "user"
     assert d["content"] == "hello"  # plain string, not a multipart list
     assert "_attachments_meta" not in d
-    assert set(d) == {"role", "content", "_sender"}
+    assert set(d) == {"role", "content", "_sender", "_time"}
     assert d["_sender"] == "u1"  # owner fallback via _mcp_effective_user_id
 
 
@@ -842,6 +843,16 @@ class TestPerceptionFallback:
         assert "image attachment 'i.png'" in part["text"]
         prov.create_streaming.assert_called_once()
 
+    def test_the_perception_call_takes_its_models_own_reply_limit(self, tmp_db, mock_openai_client):
+        """The limit counts the model's reasoning as well as its description, so it is the
+        ``model.max_tokens`` setting here (the alias sets none), not a figure of the session's."""
+        s = _make_session(mock_openai_client)
+        prov = self._with_perception(s, perc_caps=ModelCapabilities(supports_vision=True))
+        own = {"perception.model_alias": "omni", "model.max_tokens": 12_345}
+        s._config_store.get = lambda k, *a: own.get(k, "")
+        s._wire_content_part(self._att("image", PNG_1x1, "i.png", "image/png"), ModelCapabilities())
+        assert prov.create_streaming.call_args.kwargs["max_tokens"] == 12_345
+
     @pytest.mark.parametrize(
         ("content", "fn", "mime"),
         [(b"<html>404</html>", "chart.png", "image/png"), (None, "scan.tiff", "image/tiff")],
@@ -889,8 +900,12 @@ class TestPerceptionFallback:
 
         assert "DESCRIPTION" in part["text"]
         assert auth.call_args.kwargs["principal_id"] == "user-a"
+        from turnstone.core.model_turn import resolve_output_budget
+
+        limit = resolve_output_budget(binding, s._config_store)
         assert (
             perception.describe_peek(
+                max_tokens=limit,
                 principal_id="user-a",
                 binding=binding,
                 content_hash="aP",
@@ -899,6 +914,7 @@ class TestPerceptionFallback:
         )
         assert (
             perception.describe_peek(
+                max_tokens=limit,
                 principal_id="user-b",
                 binding=binding,
                 content_hash="aP",

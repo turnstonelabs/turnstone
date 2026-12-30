@@ -39,6 +39,9 @@ turnstone/
     session_manager.py Workstream lifecycle, deferred create, state publication
     session_ui_base.py Shared SSE state, concurrent approval cycles, verdict bookkeeping
     trajectory.py     Canonical provider-neutral Turn trajectory and effect metadata
+    child_report.py   What a child workstream answered or did, read from its stored rows
+    sub_agents.py     Runs a task_agent call as a workstream of its own, and waits for it
+    sub_agent_ui.py   Shows a sub-agent's steps and questions in the workstream above it
     model_turn.py     ModelLane binding + the single lower/sample/re-ingest boundary
     model_backend_auth.py Per-call static/dynamic model-backend credential policy
     model_oauth.py    Model token mints, alias cache keys, memoization, and refusal causes
@@ -245,7 +248,8 @@ Phase 4: GUARD + ATOMIC FOLD
     generation commit; durable tool rows retain typed effect metadata
 ```
 
-Parallel task agents can reach independent approval gates at the same time.
+Several sub-agents can wait for an approval at the same time, each at the gate of
+its own session, and a workstream shows what the ones below it ask.
 `SessionUIBase` therefore stores an insertion-ordered registry of
 `ApprovalCycle` objects rather than one global pending event. A targeted click
 can resolve only its cycle. Each prepared batch also carries one frozen Smart
@@ -258,13 +262,13 @@ cycles alone. Late judge verdicts are matched by both call ID and
 judge-generation identity; stale verdicts remain audit-only and cannot
 smart-approve a reused call ID.
 
-Task-agent gates move the workstream state through `publish_gate_state` as
-the main loop's gate does, but as counted holds: each gate holds `evaluation`
-or `attention` while it waits, the workstream shows the strongest open hold
-(`attention` over `evaluation`), and it returns to `running` when the last one
-closes, so one card resolving never clears a sibling's. Holds belong to the
-tool batch running the task agents and exist only while it executes, and every
-change commits under the generation lock, fenced to the batch's generation.
+A sub-agent that waits shows in the state of the workstreams above it, as a
+counted hold: each holds `evaluation` or `attention` there while it waits, the
+workstream shows the strongest open hold (`attention` over `evaluation`), and it
+returns to `running` when the last one closes, so one answer never clears a
+sibling's. Holds belong to the tool batch running the sub-agents and exist only
+while it executes, and every change commits under the generation lock, fenced to
+the batch's generation.
 
 ### State Transitions
 
@@ -294,8 +298,9 @@ The engine emits state changes via `_emit_state()` which calls
   (or "error"  --->  exception or KeyboardInterrupt)
 
   cancel() may be called from any state. Cooperative Stop sets the current
-  generation's event, closes registered model streams, wakes retry backoff,
-  aborts child model scopes, and denies that operation's approval cycles.
+  generation's event, closes registered model streams, wakes retry backoff and
+  a blocked wait_for_workstream, aborts child model scopes, and denies that
+  operation's approval cycles.
 
   Force Stop also releases the wedged worker slot so a successor can claim a
   new generation. The abandoned daemon thread may still unwind. Generation and
@@ -521,7 +526,7 @@ class SessionManager:
         self, max_age_seconds: float = 2 * 60 * 60
     ) -> list[str]: ...  # hard-delete crash-abandoned hidden reservations
     def get(self, ws_id: str) -> Workstream | None: ...
-    def list_all(self) -> list[Workstream]: ...
+    def list_all(self, *, include_sub_agents: bool = False) -> list[Workstream]: ...
     def switch(self, ws_id: str) -> Workstream | None: ...
     def switch_by_index(self, index: int) -> Workstream | None: ...
     def set_state(self, ws_id, state, error_msg=""): ...
@@ -793,6 +798,14 @@ before that claim makes the candidate ineligible. The
 `turnstone_workstreams_evicted_total` counter increments only after a successful
 claim; if no safe candidate remains, creation fails at capacity.
 
+**Room for sub-agents:** A sub-agent is a workstream whose row names the call that
+started it (`parent_call_id`). Sub-agents count apart from all others, up to
+`max_workstreams` of them. One evicts nobody and is never evicted: when no place
+is free, the call that asks for it fails at once. They are in no list or count,
+and only their own `recall` finds their messages. They are deleted with their
+conversation, and can't be opened again once they have finished. `/health` and
+`/metrics` show how many run.
+
 ### CLI Workstreams
 
 - `/ws list` -- show all workstreams with state indicators
@@ -876,8 +889,7 @@ turnstone metadata keys:
 |-------------|------|---------|
 | `interactive` | `bool` | Explicitly include a shared tool on the interactive surface |
 | `coordinator` | `bool` | Include the tool on the coordinator surface; without `interactive`, exclude it from interactive sessions |
-| `task_agent` | `bool` | Include this tool when running as a task sub-agent |
-| `auto_approve` | `bool` | Supply the tool-level automatic-approval default; prepare-time policy may refine it per action |
+| `task_agent` | `bool` | Include this tool in the set that the output-guard eval gives its agent. A sub-agent has its persona's tools |
 | `primary_key` | `str` | Fallback argument name for bare-string JSON recovery |
 | `kind_variants` | `object` | Override descriptions or parameter schemas for a workstream kind |
 | `cwd_note` / `workspace_note` | `str` | Append a session-specific path note without mutating the shared schema constants |
@@ -898,8 +910,6 @@ Example (`read_file.json`):
     },
     "required": ["path"]
   },
-  "task_agent": true,
-  "auto_approve": true,
   "primary_key": "path"
 }
 ```
@@ -910,8 +920,6 @@ from each schema and builds:
 - `TOOLS` -- list of `{"type": "function", "function": {...}}` dicts for the API
 - `INTERACTIVE_TOOLS` / `COORDINATOR_TOOLS` -- kind-filtered schemas with
   applicable variants already overlaid
-- `TASK_AGENT_TOOLS` -- subset with `task_agent: true`
-- `TASK_AUTO_TOOLS` -- set of tool names with `auto_approve: true`
 - `PRIMARY_KEY_MAP` -- `{name: primary_key}` for JSON fallback recovery
 - `merge_mcp_tools(builtin, mcp_tools)` -- merges built-in + MCP tools at session init
 
@@ -926,15 +934,16 @@ immutable bases:
 - `COORDINATOR_TOOLS` focuses on spawning, inspecting, messaging, waiting for,
   cancelling, and closing workstreams, plus cluster visibility and the shared
   memory/skills surfaces.
-- `TASK_AGENT_TOOLS` is the explicit metadata-selected subset suitable inside
-  a delegated loop. It cannot recursively expose `task_agent`.
+
+A sub-agent starts from `INTERACTIVE_TOOLS` too, and has those of its persona.
 
 Kind variants narrow descriptions and enums before a session sees them. MCP
-tools are then appended to the applicable session/task-agent base, and dynamic
+tools are then appended to the session's base, and dynamic
 tool search may expose only the relevant subset to the model. Approval is
 decided from the prepared action, not merely its verb: for example, `skills`
-has read, activation, and write actions with different policy gates. The JSON
-schemas in `turnstone/tools/` are the authoritative catalog.
+has read, activation, and write actions with different policy gates. A
+sub-agent's calls are decided the same way. The JSON schemas in `turnstone/tools/`
+are the authoritative catalog.
 
 The tool name uses the `_agent` suffix — bare `task` collides with
 chat-template channels on some local models.
@@ -954,34 +963,43 @@ The prepare method validates inputs and builds the preview. The item dict
 carries the validated data and a reference to the execute function. This
 separation allows the UI to show previews before any side effects occur.
 
-### Agent Tools
+### Sub-agents
 
-`task_agent` invokes `_run_agent()`, which runs a multi-turn loop with a
-subset of tools and its own system prompt. The sub-agent runs independently,
-then returns the final content as the tool result.
+A `task_agent` call starts an interactive workstream on the parent's own
+`SessionManager` and waits for it (`core/sub_agents.py`). The steps, on the
+thread of the call:
 
-- **task_agent**: uses `self._task_tools` (`TASK_AGENT_TOOLS` + MCP tools)
-- **Turn limit**: controlled by `agent_max_turns` (default: `-1`, unlimited).
-  When a limit is set and reached, the agent is forced to synthesize a final
-  response without tools. When unlimited, the loop only exits when the model
-  stops calling tools or hits `finish_reason: "length"`.
-- **Retry**: each API call in the agent loop uses the same retry+backoff logic
-  as the main loop's per-lane ladder (`_model_turn_with_retry`).
-- **Context compaction**: the task lane resolves its own context window and
-  applies the same soft warning, hard ceiling, recursive summarizer, and
-  compact-and-retry overflow backstop as the foreground. The immutable
-  system/skill/delegation prefix is reattached verbatim; only the autonomous
-  suffix is summarized. The replaceable model context is separate from a
-  purpose-built execution journal: it keeps the exact unresolved call batch,
-  aggregate effect dispositions across a bounded tool-name set, and the latest
-  100 clipped recall steps with bounded, digest-disambiguated identifiers.
-  Resolved raw provider blocks and large tool payloads can therefore be released
-  after compaction without erasing cancellation evidence. Successful replacement
-  clears that task's file-read set and adds a resume nudge requiring exact files
-  to be read again.
-- **Finish reason handling**: `finish_reason: "length"` stops the agent early
-  and returns whatever content was generated. `finish_reason: "content_filter"`
-  returns a placeholder.
+1. `_prepare_task` freezes what is approved: the persona's snapshot, and the
+   skill's id, version and text.
+2. `_exec_sub_agent` registers for Stop, so a Stop, a close and a Ctrl-C reach
+   the call from here on.
+3. `SubAgentRunner.start` creates the workstream, hands over what
+   `_sub_agent_task` collected (`become_sub_agent`), links its UI to the parent's
+   (`core/sub_agent_ui.py`), and starts its one turn on a worker of its own.
+4. The call waits (`SubAgentRun.wait`) for one event, which the end of the run
+   and Stop both set.
+5. It reads what the sub-agent did from its stored rows
+   (`core/child_report.py`), however it ended.
+
+The sub-agent's worker closes its workstream before it gives up its slot, so a
+command left running can't wake it for a turn that nobody reads. By then
+everything is saved, and it has answered what somebody wrote to it. A message
+after that is refused like one to a closed workstream
+(`ChatSession.close_queue`). A forced Stop is the exception: it gives up the
+slot first and saves the last rows afterwards. The waiting side then closes the
+sub-agent, which waits for those rows, and reads them after that. It waits until
+that close is over or somebody presses Stop, and for what a stopped sub-agent
+saves last at most 0.3 seconds, less on deeper levels. A row that is missing
+then counts as UNKNOWN. Somebody can also close a sub-agent by itself while its
+thread hangs. The waiting side looks for that once a second.
+
+Each level starts, stops and closes only its own sub-agents, and they do the
+same. A conversation gets its runner from the host's `InteractiveAdapter`, and a
+sub-agent from the one that starts it. There are two levels: a session on the
+last one has no runner, and so isn't offered `task_agent`. The general eval hands
+in a stub that starts none. `turnstone-eval --output-guard subagent` makes its
+session a sub-agent's with `become_sub_agent`, without a runner, and sends it the
+task itself.
 
 ### MCP Tool Integration
 
@@ -1024,7 +1042,7 @@ adds, removes, or reconnects servers as needed.
 
 When tools change, `_rebuild_tools()` creates new `_tools`/`_tool_map` objects
 (copy-on-write for thread safety) and notifies listener callbacks. Each `ChatSession`
-rebuilds its `_tools` and `_task_tools` lists and reconstructs `ToolSearchManager`
+rebuilds its `_tools` list and reconstructs `ToolSearchManager`
 (preserving expanded tools).
 
 **Tool naming:** `mcp__{server}__{tool}` — double underscore delimiter, validated
@@ -1038,7 +1056,11 @@ from a healthy connection do not trip the breaker, and neither does a result
 that does not match the protocol's schema or that the client refuses (a 2026-07-28
 request for input). One malformed entry fails its whole
 catalog list, so the connect publishes nothing and the server's status names
-the entry and the field. A static server also withdraws the tools, resources
+the entry and the field. The SDK stops checking each list or map at its first
+malformed item, the catalog list and those inside an entry alike, so the status
+counts only the errors reported for that entry and the page's own fields, and a
+fix can reveal another error in the same entry or the next malformed entry. A
+static server also withdraws the tools, resources
 and prompts kept from its last good connect (syncing its prompt templates), and
 is retried every 5 min rather than on the health loop's reconnect backoff. When
 the cooldown expires (half-open), the next operation attempt triggers automatic
@@ -1229,7 +1251,8 @@ Responses API. These lanes keep using the existing folded operator reminders.
 **AnthropicProvider** (`_anthropic.py`): translates the lowered provider-neutral wire dicts into
 Anthropic content blocks. Leading `system`/`developer` messages go to the `system` parameter; on
 rows with `supports_mid_conversation_system`, later operator turns stay inline as `system` messages
-placed where the API accepts them, while other rows have already had them folded. Consecutive
+placed where the API accepts them (what the user sent while tools ran becomes a user turn if their
+next message follows it), while other rows have already had them folded. Consecutive
 `tool` results are grouped into user-role content blocks (`image_url` parts become Anthropic
 `image` sources), and function-calling tool schemas become `input_schema`. The capability row
 picks manual or adaptive thinking; on rows with `supports_effort`, the requested effort is sent as
@@ -1606,7 +1629,9 @@ matches gets the default row, which thinks adaptively: a model that
 takes a thinking budget needs a name its own row matches, such as
 its Anthropic id, or `thinking_mode` set to `manual` in the
 definition's capabilities, plus `supports_effort` set to `false`
-unless the model accepts `output_config` effort.
+unless the model accepts `output_config` effort. When the models
+load, the registry logs one warning per name that has no row of its
+own, including a newer release that runs on an older model's row.
 
 Verified quirks of vLLM's Anthropic endpoint:
 
@@ -1652,9 +1677,9 @@ rows are never modified).
 6. `_primary_model_turn()` runs each turn on the session's own lane; a model
    that fails is never retried on another (`[model].fallback` was removed in
    #1359)
-7. `_run_agent()` resolves the task model (the `model.task_alias` setting,
-   else `[model].task_model`, else `[model].agent_model`) for task sub-agents,
-   allowing a cheaper model for autonomous loops
+7. A sub-agent runs on the model that its call names, else on the task model
+   (the `model.task_alias` setting, else `[model].task_model`, else
+   `[model].agent_model`), which can be a cheaper one, else on its caller's
 
 **Per-workstream selection:** `POST /v1/api/workstreams/new` accepts an optional
 `"model"` field; without one the workstream runs on the default alias. A
@@ -1679,7 +1704,7 @@ those settings names, unless it is the last enabled model.
 ### Tool Output Truncation
 
 `turnstone.core.truncation` provides the policy-free truncation primitive used
-across tool results, judge projections, compaction blocks, task-agent/recall
+across tool results, judge projections, compaction blocks, recall
 clips, skill guidance, web extraction/search snippets, reasoning display, and
 watch output. It returns both the bounded text and explicit source-coverage
 metadata (`original_chars`, `retained_chars`, `omitted_chars`); callers never
@@ -1707,8 +1732,7 @@ an estimate of that cap up front, so the ladder degrades to a tier the fold
 admits whole instead of the fold head/tail-clipping what the formatter kept on
 purpose. The estimate is made before siblings in the batch and a mid-turn
 compaction can move the cap, so it sizes what an executor produces and never
-replaces the fold's own decision; inside a task agent it is the agent's own
-clip, and an estimate too small to carry a counted marker predicts compaction,
+replaces the fold's own decision, and an estimate too small to carry a counted marker predicts compaction,
 so a ladder keeps its own budget there. A `bash_output` read is bounded the
 same way: it returns whole lines up to the estimate and leaves the rest unread
 for the next call, so a delta the fold has to cut, consuming its elided middle,
@@ -1718,7 +1742,7 @@ times what it can return, so each call is bounded and still advances the
 cursor. A `bash_output` result the fold must admit at an exhausted allowance
 takes the guaranteed floor rather than the drop notice, because its delta was
 consumed in producing it and could never be re-read. When a `bash_output`
-delta is cut nonetheless, by the fold or by a task agent's clip, its marker
+delta is cut nonetheless, its marker
 also says that the consumed output cannot be re-read, unless the cap is too
 tight to carry both the notice and some source text. The allowance is measured
 after the existing prompt, response reserve, and safety margin; parallel
@@ -1753,13 +1777,13 @@ is a different evidence transformation, not replay of the TOOL row.
 
 Streaming producers do not allocate their complete output before applying this
 policy. Foreground `bash` and `diff_file` retain half the session cap at each
-edge, and never less than a task agent's guard window, in a bounded
-prefix/suffix buffer, so the fold still cuts once at every size while a capture
-never holds more than a fold on that session could show: below the retention
-the executor hands over the
-complete output, and above it the retained edges together with the true
-character count, from which the fold renders once, so its marker reports
-omission against the real output rather than against an earlier rendering. The
+edge, in a bounded
+prefix/suffix buffer, so the fold still cuts once at every size: below the
+retention the executor hands over the complete output, and above it the retained
+edges together with the true character count, from which the fold renders once,
+so its marker reports omission against the real output rather than against an
+earlier rendering. The buffer holds a margin more at each edge, where the fold
+finds the rest of a credential that its cut runs through. The
 shell drains read both pipes in 64K-character chunks. Foreground bash captures
 stdout and stderr separately and presents stdout followed by the stderr lines,
 each prefixed once with `[stderr]`, joining the two captures as edges rather
@@ -1771,11 +1795,24 @@ that follow it; the fold's marker then counts against that bounded record. The
 truncation marker is visible to the
 model, so omitted content cannot impersonate complete evidence.
 
+A cut can run through a credential, and no rule of the output guard matches the
+piece that is left. So the fold looks at each cut with the guard's own rules and
+puts the redaction marker in place of such a piece (`redact_at_cuts`). The guard
+and its judge then read exactly what the model gets, and the text carries the
+finding to them (`CutText`). Some rules take all text up to a quote, a space, an
+`@` or a key's END line, however far away that is. At a cut, narrower ones stand
+in for them (`_RULES_AT_A_CUT`), so that ordinary text stays. A child's message
+inside a `wait_for_workstream` result ends with the marker, without the name in
+front of the credential and with a space behind it (`redact_at_end`): the guard
+reads that JSON as text, where a value on a message's last line would run on
+into the next child's.
+
 Two more rules keep the cap honest end to end. Secret redaction can lengthen a
 cut result past its cap, so such a result is cut again at the drain's limit
 before folding: the guarded rendering is split at the drain's marker and its
 two edges re-render as edges, so the second cut never runs into the first
-marker, and the omitted count still includes the middle the drain removed. A
+marker, no redaction marker is cut in two, and the omitted count still includes
+the middle the drain removed. A
 `wait_for_workstream` result the drain fitted and admitted whole is fitted again
 at the drain's limit, so its messages absorb what redaction added; one whose
 guarded JSON no longer parses is cut at that limit like any result. A result
@@ -1785,18 +1822,10 @@ guard produced is what the model sees, and the pre-send hard-compaction guard
 remains the backstop for a batch that grew past its allowance. The drain keeps
 only its renderings across the guard, so an executor's complete result is
 released once rendered rather than held across the guard's judge round trips.
-The output guard scans a bounded window of a task-agent child result that
-reaches past the child's clip, so a credential straddling the clip boundary is
-seen whole and redacted while a tool server never controls how much text the
-guard scans; a capture's window is rendered from its source in the head mode
-the clip uses, so the text the agent receives is a prefix of the text the guard
-scanned. The window is itself clipped with the result's true size before the
-guard runs, so a redaction that shrinks it below the clip still leaves the
-result marked as cut, and the recall projection of the step carries that same
-size. Because the guard reads past the clip, a finding on a result the clip
-then cuts may concern text the agent never receives, and the agent's advisory
-says so. Provider tool names are normalized before any of these policies are
-looked up.
+
+A sub-agent's results pass here like any conversation's.
+
+Provider tool names are normalized before any of these policies are looked up.
 
 #### Surface-specific policies
 
@@ -1806,9 +1835,10 @@ is not forced into one shape where doing so would discard semantics:
 | Surface | Policy | Why |
 |---|---|---|
 | tool results, including `bash`, `bash_output`, and `diff_file` | shared exact-cap head + tail; 20% of the batch's remaining input allowance in automatic mode | preserves setup and terminal disposition without letting one result crowd out its siblings or the model's turn; a result also rides the event stream as one bounded server-sent event |
-| task-agent/recall clips, skill guidance, watch/reasoning display | shared exact-cap head; a task agent's cut `bash_output` delta carries the consumed notice | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
+| recall clips, skill guidance, watch/reasoning display | shared exact-cap head | these consumers operate on an ordered prefix and need an honest cutoff; watch polls compare by their head at the cap, so consecutive polls with the same head compare equal whatever the marker says |
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
-| compaction blocks | shared exact-cap 2/3 head + 1/3 tail | preserves more opening context while retaining the conclusion |
+| judge conversation | shared exact-cap head + tail: the user's messages share their room, one tool result or notice has a fixed share of the judge's budget, a call of the assistant's is cut only without room | the judge rules on what the user said, so a cut there holds its approval, while a large result must not push out the turn |
+| compaction blocks | shared exact-cap 2/3 head + 1/3 tail; an earlier compaction's summary is read whole, with what was added to it, up to half of what one request of the summarizer holds | preserves more opening context while retaining the conclusion; an earlier summary is all there is left of what came before it |
 | `search`, `inspect_workstream` | bespoke degradation ladder sized to the fold's cap, then the fold's cut as a backstop | generic head/tail would silently drop middle files or middle messages the formatter deliberately kept |
 | `wait_for_workstream` | the executor returns the result whole and admission fits it to the cap the fold applies, after any mid-turn compaction, the batch's earlier results and the structural floor: as many children's messages as fit stay whole, status texts first and then the smallest, and the rest share what is left, each cut from the end and marked `truncated` with `message_chars`; fitted again after redaction lengthens it, with the fold's cut the backstop for a result too wide even with every message cut to nothing | a head/tail cut of the JSON would drop children's entries (their ids and states) along with their text, an estimate made when the wait returns can't see the compaction or the siblings that move the cap, and keeping the smallest whole cuts the fewest messages, so the fewest need a follow-up read |
 | `web_search` snippets and `web_fetch` text | shared exact-cap head within surface-specific result/document budgets | search snippets and top-heavy pages are ordered prefixes; the web document share still scales with the pinned lane |
@@ -1858,7 +1888,22 @@ from `turnstone.core.trajectory`. It is flat and role-discriminated: portable
 text and content-addressed `AttachmentRef` values form `content`; assistant
 turns may carry byte-exact `ToolCall` arguments; tool turns link back by call
 ID; and provenance, SSE cursors, effect records, and display-only facts live in
-wire-invisible `TurnMeta`.
+wire-invisible `TurnMeta`. Lowering tells the model two of its facts in words:
+who sent a message in a shared workstream, and the time.
+
+**Time.** The clock is read once, when a user message or a tool result enters
+the conversation, and the time is stored with that turn. A message sent while
+tools run goes in with their results as an operator turn, which stores none; the
+operator turn that the loop goes on from after a compaction stores one, and the
+notices that woke the agent store the time of the wake.
+Lowering (`add_times`) renders it: a tool result closes with when it was
+received and how long the call ran, and the first message, or one that comes ten
+minutes or more after the last time the model was given, is followed by an
+operator turn with the current time. A turn's rendering depends only on the
+turns before it, so nothing already sent changes. The system prompt holds the
+time the workstream started and the names of the server's time zone, never the
+current time, which would change the cached prefix.
+`turnstone/core/turn_clock.py` has the wording.
 
 `ProviderNative` is the one opaque lane for reasoning and server-side tool
 blocks that cannot be normalized safely. It replays only to its producing
@@ -1928,6 +1973,7 @@ workstreams
   state       TEXT NOT NULL           -- creating | live states | closed/deleted
   kind        TEXT NOT NULL           -- interactive | coordinator
   parent_ws_id, project_id, persona, skill_id, skill_version
+  parent_call_id    TEXT              -- the parent's call that started this sub-agent
   created, updated
   lease_holder      TEXT              -- owner-lease holder (manager instance + boot)
   lease_node_id     TEXT              -- holder's node; routing hint
@@ -1948,7 +1994,7 @@ conversations
   event_id      BIGINT               -- per-workstream SSE resume cursor
   is_error      BOOLEAN
   attachments   TEXT                 -- ordered content-addressed refs
-  meta          TEXT                 -- source/effect/preview/model provenance
+  meta          TEXT                 -- source/effect/preview/time/early finish/model provenance
   commit_key    TEXT                 -- nullable idempotent live-row identity
 
   UNIQUE (ws_id, commit_key) WHERE commit_key IS NOT NULL
@@ -2085,7 +2131,10 @@ calls `load_message_turns(checkpointed=True)` and adopts canonical Turns:
 snapshot — see `docs/personas.md`) are persisted to the
 `workstream_config` table on creation and whenever changed via slash
 commands. `rehydrate()` restores these values, with or without stored turns, so
-reopened workstreams behave identically to the original.
+reopened workstreams behave identically to the original. The time the workstream
+started (`started_at`) is saved with them, and a fork keeps its source's. An
+import has none, nor has one saved before starts were recorded, and its prompt
+leaves it out.
 
 **A model that isn't loaded holds the session (#1359):** a reopened workstream
 whose saved model isn't loaded is built on the default as a stand-in, and its
@@ -2148,6 +2197,7 @@ reservations, which belong to the crash-recovery path above. It removes:
 - Unnamed workstreams (`alias IS NULL`) whose conversation last changed more than
   `retention_days` days ago (default 90)
 
+A sub-agent is in neither category: it goes when its conversation does.
 Named (aliased) workstreams are never pruned by either category, nor is a row
 with a live owner lease or one last held within the category's window (the
 grace, or `retention_days`), whether its lease expired then (a holder whose
@@ -2164,7 +2214,7 @@ runs, grace-gated).
 Every model call streams (#831). Product callers opt into one completion recovery policy through
 `model_turn(product_recovery=True)`; `ModelLane` retains provider configuration and request posture.
 
-- **Shared response recovery** — conversations, task agents, summaries, utilities, both judges,
+- **Shared response recovery** — conversations, summaries, utilities, both judges,
   and perception share at most two reissues per logical model call. Ordinary empty stops,
   including reasoning-only output, share this allowance with transient stream deaths and, for
   every product caller except the conversation loop, with transient HTTP-200 JSON error bodies
@@ -2224,14 +2274,12 @@ Every model call streams (#831). Product callers opt into one completion recover
   to this finish reason. An empty nullable Chat refusal field alone does not;
   explicit filter finishes and Responses refusal events retain their meaning.
 
-Agent sub-sessions (`_run_agent()`) check `finish_reason` on each
-drained turn and stop the agent early on `"length"` or
-`"content_filter"`.
+A sub-agent whose last reply ended in one of these two ways hasn't finished: the
+`task_agent` call reports an error and quotes the text.
 
 `CompactionEngine.summarize_once()` also checks the summary call's
 `finish_reason`; on `"length"` it emits a `summary_truncated` warning through
-the owner's compaction-progress callback for both foreground and task-agent
-compaction.
+the owner's compaction-progress callback.
 
 ### State Emission on Errors
 
@@ -2275,7 +2323,9 @@ compaction.
   `popstate` listener restores the correct tab or shows the dashboard,
   guarded by `_historyNavigation = true` to prevent re-entrant pushState.
 - **Pane focus**: `mousedown` and `focusin` events on pane containers update
-  `focusedPaneId`. Approval shortcuts (y/n/a) apply to the focused pane.
+  `focusedPaneId`. Approval shortcuts (y/n/a) work on the buttons of a
+  question; Enter and Escape answer it from an empty input line too, unless a
+  sub-agent asks.
   `Ctrl+Alt+Arrow` cycles focus between panes.
 
 ### Eval Resilience
@@ -2312,7 +2362,9 @@ degraded ──(any success)─────────────────�
   `turnstone_backend_up` metric. A backend transition sends the event; a
   reload, or the 10-second aggregate tick, sends it when the summary changed,
   so a path that changes it without saying so reaches the console within a
-  tick. The console stores the node's verdict instead of deriving its own.
+  tick. The console stores the node's verdict instead of deriving its own,
+  and sends open pages the node's record as a `node_updated` event when its
+  health, reachability or version changes.
 
 ### Rate Limiting
 
@@ -2594,25 +2646,26 @@ Main thread                     Other threads, background workstream
              (replays the buffer)
 ```
 
-The REPL runs each turn inline on the main thread, so the workstream in front
-is the one running a turn; the CLI starts none in a background workstream (it
-wires no wake or watch runner). Other threads can still reach a background
-workstream's `WorkstreamTerminalUI`: the judge's daemon finishes its batch
-after the approval resolves, so a verdict can land after the user has switched
-away, and it waits in `_output_buffer` until the user switches back.
+The REPL runs each turn inline on the main thread, so the workstream in front is
+the one running a turn, beside its sub-agents, which have threads of their own;
+the CLI starts none in a background workstream (it wires no wake or watch
+runner). Other threads can still reach a background workstream's
+`WorkstreamTerminalUI`: the judge's daemon finishes its batch after the approval
+resolves, so a verdict can land after the user has switched away, and it waits
+in `_output_buffer` until the user switches back.
 
 A parallel batch's calls run on a thread pool, and Ctrl-C reaches only the main
 thread, which waits on that pool. Leaving the pool waits for every call still
 running, so on the first Ctrl-C `_execute_tools` stops the batch as Stop does
-(`cancel()`): commands are killed, task agents stop, a web fetch's model step
+(`cancel()`): commands are killed, sub-agents stop, a web fetch's model step
 aborts, every intent judge still running in the workstream stops, and the calls
 the pool never started are recorded as not run. A call that cannot stop
 part-way (an MCP call, a web search, a page still downloading) runs until it
 returns or times out, which is why a second Ctrl-C can end the pool's wait
 early; a call of the stopped batch that starts or registers after that is
-refused, since the batch's approval witness reads aborted for good. An approval
-prompt already open on a task agent's thread still takes the next line typed,
-and the gate does not use it.
+refused, since the batch's approval witness reads aborted for good. A sub-agent
+asks on its own thread. A prompt that is open there when the Ctrl-C comes ends,
+and leaves the next line to the prompt that follows.
 
 No CLI flow makes a gate wait in the background today. A gate reached there
 still runs tool policies and auto-approve first: a call they settle runs at
@@ -2690,28 +2743,42 @@ summarizing the selected trajectory into a structured summary. Manual
 the send generation that triggered it. Both use the same cancellation,
 publication, and FIFO durability fences as a model turn.
 
-Foreground and task-agent compaction share the lifecycle-agnostic policy,
-provider-calibrated estimator, input packing, retry, and recursive summarizer
-in `turnstone/core/compaction.py`; their lifecycle owners remain separate.
-Foreground owns a durable conversation swap and checkpoint. A task agent owns
-only its private replaceable model context beside the bounded execution journal
-described above.
+The policy, the provider-calibrated token arithmetic, input packing, retry, and
+the recursive summarizer are in `turnstone/core/compaction.py`; the lifecycle,
+with its durable conversation swap and checkpoint, is the session's. A sub-agent
+compacts its own conversation, and each compaction of its run quotes its task, as
+what another agent wrote, and what a person has said to it.
 
 Each compaction pins one `ModelLane` for the complete operation. Blocks are
 packed to an estimated window budget; a real provider overflow recursively
 subdivides the batch and merges partial summaries rather than silently dropping
-the newest messages. The summary preserves:
+the newest messages. A block takes at most half of a request, so that each merge
+has fewer summaries than the one before. A longer one, in practice an earlier or
+a partial summary, keeps its head and tail. When one of several requests comes
+back empty, the compaction ends without a summary and the history stays. The
+summary preserves:
 
 - Decisions made (architecture, libraries, approaches)
 - Files read, created, or modified
 - Exact identifiers, paths, and code snippets
 - Important tool results
+- When things happened whose age can matter later
 - Open tasks
 - User preferences
 
+The compaction replaces the turns that hold the times. So the summarizer reads
+each message as a block that opens with who it came from and, where a time is
+stored, when it came. The block's further lines are indented under that one. A
+notice that woke the agent has the time of the wake.
+
 Tool-call tails needed by an in-flight batch can be preserved verbatim. Auto
-compaction can also carry the last real user request and a bounded verbatim
-wind-down. Coordinator compaction appends exact task/child handle mappings from
+compaction can also carry the user's last message with the time it came, what
+they added to it while the model worked (messages sent while tools ran, comments
+typed with approvals, refused calls), and a bounded verbatim wind-down. The
+summary's turn holds what it quotes, in memory only, so every compaction of a run
+quotes all of it again. The model's answer settles it: a compaction right behind
+the answer quotes nothing, unless the message that was answered is still in the
+history. Coordinator compaction appends exact task/child handle mappings from
 storage instead of asking the summarizer to transcribe opaque IDs.
 
 The final swap is one generation commit:
@@ -2730,6 +2797,18 @@ after that boundary; `/history`, export, search, and audit retain the full
 transcript and omit or explicitly project checkpoint markers as appropriate.
 A malformed checkpoint falls back to full reconstruction rather than risking
 message loss.
+
+In three places the loop goes on by itself after a compaction that preserved
+nothing: the model had stopped to let it run, a batch of tool results filled the
+context, or the request overflowed. The next request would then end on the
+summary, an assistant turn, which newer Claude models refuse, and hold no
+current time. So a stored operator turn (`source="compaction_resume"`) with the
+time follows. It says what happened and orders nothing: an order to carry on
+would still be in force when the user has stopped the work. A message that waits
+in the queue goes behind it like one sent while tools ran. The note is not a
+user turn: the intent judge, retry, rewind, titles and the next summary never
+take it for the user's words. History search leaves it out, as it does the
+notice before a compaction and the marker.
 
 Cancellation or generation supersession before the final commit leaves both
 the live trajectory and checkpoint untouched. Typed `compaction` lifecycle
@@ -2907,16 +2986,16 @@ implemented in `turnstone/core/judge.py`:
    `intent_verdict` SSE event.
 
 The main judge is session-scoped (`IntentJudge`) and lazy-initialized on first
-approval; each evaluation carries its own cancellation/generation identity.
-Task-agent tool calls use the same intent pipeline in independent
-`agent_gate` generations, so parallel siblings do not supersede each other's
-judge work. Each human-gated batch is joined to its own `ApprovalCycle`, and a
-late verdict must match that cycle's call ID and judge identity before it can
-reach Smart Approvals. Superseded verdicts remain durable audit facts but are
-withheld from live decision caches. Server and console behavior comes from the
-database-backed `judge.*` settings; the interactive CLI reads its flags and
-`config.toml` `[judge]` values. Self-consistency, cross-model, and
-cross-provider bindings all use the same `ModelLane` / backend-auth seam.
+approval; each evaluation carries its own cancellation/generation identity. A
+sub-agent's calls are judged in its own session, so parallel siblings do not
+supersede each other's judge work. Each human-gated batch is joined to its own
+`ApprovalCycle`, and a late verdict must match that cycle's call ID and judge
+identity before it can reach Smart Approvals. Superseded verdicts remain durable
+audit facts but are withheld from live decision caches. Server and console
+behavior comes from the database-backed `judge.*` settings; the interactive CLI
+reads its flags and `config.toml` `[judge]` values. Self-consistency,
+cross-model, and cross-provider bindings all use the same `ModelLane` /
+backend-auth seam.
 Verdicts persist in `intent_verdicts` with the exact user or automatic
 decision, enabling calibration.
 The console exposes `GET /v1/api/admin/verdicts` for audit queries

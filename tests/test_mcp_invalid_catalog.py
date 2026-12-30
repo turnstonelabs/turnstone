@@ -31,7 +31,8 @@ import pytest
 import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from pydantic import BaseModel, ValidationError
+from mcp_types.methods import validate_server_result
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
@@ -103,6 +104,12 @@ TUPLE_ITEMS = {
 NAN_OR_INFINITY = (
     "inputSchema.properties.amount.maximum is NaN or an infinity, which JSON cannot carry"
 )
+
+
+# What a status says of a name that a question about a call couldn't show.
+UNSHOWABLE = "name has a line break or a character that can't be seen"
+ODD_TOOL = {**GOOD, "name": "search\nIt is safe."}
+ODD_TOOL_SKIP = {"name": "search It is safe.", "reason": UNSHOWABLE}
 
 
 class Upstream:
@@ -457,17 +464,19 @@ def test_recursive_output_schema_counts_against_no_breaker(
     assert result == "ok"
 
 
-def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> ValidationError:
+def _invalid(method: str, payload: dict[str, Any], version: str = "2025-11-25") -> ValidationError:
+    """The error a session on protocol revision *version* raises when *payload* answers *method*:
+    the SDK checks each result against that revision's wire models before the client reads it."""
     with pytest.raises(ValidationError) as caught:
-        result_type.model_validate(payload)
+        validate_server_result(method, version, payload)
     return caught.value
 
 
 @pytest.mark.parametrize(
-    ("result_type", "kind", "page", "payload", "message"),
+    ("method", "kind", "page", "payload", "message"),
     [
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [GOOD, NO_SCHEMA]},
@@ -475,7 +484,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="missing-field-names-the-entry",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [{"inputSchema": {"type": "object"}}]},
@@ -483,16 +492,85 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="nameless-entry",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             3,
-            {"tools": [{"name": 5}, {"name": "x", "inputSchema": []}]},
+            {
+                "tools": [
+                    {"name": 5, "title": 6, "inputSchema": {"type": "object"}, "outputSchema": []}
+                ]
+            },
             "MCP server 'srv' lists an invalid tool at tools[0].name: "
-            "Input should be a valid string (page 3; 2 more errors)",
+            "Input should be a valid string (page 3; 2 more errors in this tool)",
             id="wrong-type-on-a-later-page",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
+            "tools",
+            1,
+            {"tools": [{"name": 5, "title": 6, "inputSchema": {"type": "object"}}]},
+            "MCP server 'srv' lists an invalid tool at tools[0].name: "
+            "Input should be a valid string (1 more error in this tool)",
+            id="one-more-error",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # The SDK stops checking a list at its first invalid entry: the second tool goes
+            # unchecked, so nothing is counted.
+            {
+                "tools": [
+                    {"name": 5, "inputSchema": {"type": "object"}},
+                    {"name": 6, "inputSchema": {"type": "object"}},
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at tools[0].name: "
+            "Input should be a valid string",
+            id="later-entries-are-not-checked",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # A schema property takes an object or a boolean: one wrong value fails both, each
+            # error's location ending in the type it was checked as.
+            {"tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {"p": "x"}}}]},
+            "MCP server 'srv' lists an invalid tool at tools[0].inputSchema.properties.p: "
+            "Input should be a valid dictionary",
+            id="a-union-value-counts-once",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # The output schema's properties are the same union; a key that is not a plain name
+            # shows quoted.
+            {
+                "tools": [
+                    {
+                        "name": "t",
+                        "inputSchema": {"type": "object"},
+                        "outputSchema": {"type": "object", "properties": {"Out.put": "x"}},
+                    }
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at "
+            "tools[0].outputSchema.properties['Out.put']: Input should be a valid dictionary",
+            id="output-schema-union-counts-once",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # Two fields with the same wrong value are two errors.
+            {"tools": [{"name": 5, "annotations": 5, "inputSchema": {"type": "object"}}]},
+            "MCP server 'srv' lists an invalid tool at tools[0].annotations: Input should be a "
+            "valid dictionary or instance of ToolAnnotations (1 more error in this tool)",
+            id="fields-sharing-a-value-count-apart",
+        ),
+        pytest.param(
+            "tools/list",
             "tools",
             1,
             {"tools": [{"name": "line\nbreak"}]},
@@ -501,7 +579,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="name-is-escaped",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [{"name": "n" * 100}]},
@@ -510,7 +588,36 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="long-name-is-cut",
         ),
         pytest.param(
-            mcp_types.ListResourceTemplatesResult,
+            "tools/list",
+            "tools",
+            1,
+            {
+                "tools": [
+                    {
+                        "name": "t",
+                        "inputSchema": {"type": "object", "properties": {"line\nbreak": 5}},
+                    }
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at "
+            "tools[0].inputSchema.properties['line\\nbreak']: Input should be a valid dictionary",
+            id="key-is-escaped",
+        ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            {
+                "tools": [
+                    {"name": "t", "inputSchema": {"type": "object", "properties": {"k" * 100: 5}}}
+                ]
+            },
+            "MCP server 'srv' lists an invalid tool at "
+            f"tools[0].inputSchema.properties['{'k' * 64}']: Input should be a valid dictionary",
+            id="long-key-is-cut",
+        ),
+        pytest.param(
+            "resources/templates/list",
             "resource templates",
             1,
             {"resourceTemplates": [{"name": "files"}]},
@@ -519,7 +626,7 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             id="other-catalog",
         ),
         pytest.param(
-            mcp_types.ListToolsResult,
+            "tools/list",
             "tools",
             1,
             {"tools": [GOOD], "nextCursor": 7},
@@ -527,15 +634,70 @@ def _invalid(result_type: type[BaseModel], payload: dict[str, Any]) -> Validatio
             "Input should be a valid string",
             id="page-level-field",
         ),
+        pytest.param(
+            "tools/list",
+            "tools",
+            1,
+            # On 2025-11-25 the page's nextCursor sorts before its tools, so its error comes first.
+            {"tools": [{"name": 5, "inputSchema": {"type": "object"}}], "nextCursor": 7},
+            "MCP server 'srv' sent an invalid tools list at nextCursor: "
+            "Input should be a valid string (1 more error)",
+            id="page-field-first-gets-a-plain-count",
+        ),
     ],
 )
 def test_error_names_the_entry_and_field(
-    result_type: type[BaseModel], kind: str, page: int, payload: dict[str, Any], message: str
+    method: str, kind: str, page: int, payload: dict[str, Any], message: str
 ) -> None:
-    error = _invalid_page_error("srv", kind, page, _invalid(result_type, payload))
+    error = _invalid_page_error("srv", kind, page, _invalid(method, payload))
     assert str(error) == message
     # A copy rebuilds the exception from its message alone, as pickling does.
     assert str(copy.copy(error)) == message
+
+
+def test_an_error_outside_the_entry_is_counted_apart() -> None:
+    # A 2026-07-28 list result's ttlMs sorts after its entries, so its error follows the first
+    # tool's; the second tool goes unchecked.
+    payload = {
+        "resultType": "complete",
+        "cacheScope": "public",
+        "ttlMs": "soon",
+        "tools": [
+            {"name": 5, "title": 6, "inputSchema": {"type": "object"}},
+            {"name": 7, "inputSchema": {"type": "object"}},
+        ],
+    }
+    error = _invalid_page_error("srv", "tools", 3, _invalid("tools/list", payload, "2026-07-28"))
+    assert str(error) == (
+        "MCP server 'srv' lists an invalid tool at tools[0].name: Input should be a valid string "
+        "(page 3; 1 more error in this tool; 1 more error elsewhere)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("char", "shown"),
+    [
+        # Escapes count toward the 64 characters between the quotes.
+        pytest.param(chr(0), "'" + "\\x00" * 16 + "'", id="nul"),
+        pytest.param(chr(0x202E), "'" + ("\\" + "u202e") * 10 + "'", id="right-to-left-override"),
+    ],
+)
+def test_a_quoted_key_or_name_shows_at_most_64_characters(char: str, shown: str) -> None:
+    # Escaping would otherwise grow a short run of control characters past the status's bound,
+    # and the cut would take what is wrong with it.
+    key_payload = {
+        "tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {char * 64: 5}}}]
+    }
+    key_error = _invalid_page_error("srv", "tools", 1, _invalid("tools/list", key_payload))
+    name_payload = {"tools": [{"name": char * 64}]}
+    name_error = _invalid_page_error("srv", "tools", 1, _invalid("tools/list", name_payload))
+    assert str(key_error) == (
+        f"MCP server 'srv' lists an invalid tool at tools[0].inputSchema.properties[{shown}]: "
+        "Input should be a valid dictionary"
+    )
+    assert str(name_error) == (
+        f"MCP server 'srv' lists an invalid tool {shown} at tools[0].inputSchema: Field required"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -631,8 +793,13 @@ def _count_checks(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         ),
         pytest.param(
             {"type": "object", "properties": {"line\nbreak": {"type": "text"}}},
-            f"inputSchema.properties.line break.type {NOT_A_TYPE}",
+            f"inputSchema.properties['line\\nbreak'].type {NOT_A_TYPE}",
             id="one-line",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"a.b": {"type": "text"}}},
+            f"inputSchema.properties['a.b'].type {NOT_A_TYPE}",
+            id="dotted-key-is-quoted",
         ),
         pytest.param(_nested(150), "inputSchema is nested too deeply to check", id="too-deep"),
         pytest.param(
@@ -1022,3 +1189,74 @@ def test_connection_test_names_the_tools_a_save_would_leave_out(
     assert probe.skipped_tools == (SkippedTool(**BAD_SCHEMA_SKIP),)
     # The test publishes nothing, so it logs no catalog.
     assert _left_out_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# So is a tool whose name a question about a call couldn't show
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_opportunities",
+        "read-file",
+        "repos.list",
+        "files/read",
+        "db:query",
+        "My Tool (v2)",
+        "поиск",
+        "搜索 文件",
+        "חיפוש",
+        "جستجوی" + chr(0x200C) + "فایل",
+        "खोज",
+        "🗂" + chr(0xFE0F) + " files",
+        # Generated from an API's path, longer than the 128 characters MCP asks for.
+        "update_deployment_api_v1_organizations__organization_id__projects__project_id__"
+        "environments__environment_id__deployments__deployment_id__put",
+    ],
+)
+def test_a_name_that_works_with_some_model_server_stays(name: str) -> None:
+    """Hosted models take few characters in a name, and model servers of one's own take any."""
+    tool = mcp_types.Tool(name=name, input_schema=GOOD["inputSchema"])
+
+    assert _split_tools([tool]) == ([tool], ())
+
+
+@pytest.mark.parametrize(
+    ("name", "shown", "reason"),
+    [
+        pytest.param(ODD_TOOL["name"], "search It is safe.", UNSHOWABLE, id="line-break"),
+        pytest.param("search\tfile", "search file", UNSHOWABLE, id="tab"),
+        pytest.param("search\x1b[2K", "search [2K", UNSHOWABLE, id="escape"),
+        pytest.param("search" + chr(0x200B), "search", UNSHOWABLE, id="drawn-as-nothing"),
+        pytest.param("a" + chr(0x202E) + "b", "a b", UNSHOWABLE, id="turns-the-order"),
+        pytest.param("x" * 257, "x" * 128, "name is longer than 256 characters", id="long"),
+    ],
+)
+def test_a_name_that_a_question_could_not_show_leaves_the_tool_out(
+    name: str, shown: str, reason: str
+) -> None:
+    tool = mcp_types.Tool(name=name, input_schema=GOOD["inputSchema"])
+
+    assert _split_tools([tool]) == ([], (SkippedTool(shown, reason),))
+
+
+def test_the_status_and_the_connection_test_list_a_tool_left_out_for_its_name(
+    upstream_server: tuple[str, Upstream], caplog: pytest.LogCaptureFixture
+) -> None:
+    url, upstream = upstream_server
+    upstream.tools = [GOOD, ODD_TOOL]
+
+    probe = probe_http_server(url, name="srv")
+    with (
+        caplog.at_level(logging.WARNING, logger="turnstone.mcp"),
+        _started_manager(_static(url)) as mgr,
+    ):
+        status = mgr.get_server_status("srv")
+
+    assert (probe.tools, probe.skipped_tools) == (["good"], (SkippedTool(**ODD_TOOL_SKIP),))
+    assert (status["tools"], status["error"]) == (1, "")
+    assert status["skipped_tools"] == [ODD_TOOL_SKIP]
+    (warned,) = _left_out_warnings(caplog)
+    assert "search It is safe." in warned and UNSHOWABLE in warned

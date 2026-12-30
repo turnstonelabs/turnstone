@@ -82,9 +82,9 @@ export function formatCount(n) {
 // test_app_js.test_operator_nudge_labels_use_shared_helper guards.
 //
 // Two ways a source reaches this label:
-//   * uncarded kinds (compaction_pending / background_shell_exit /
-//     participant_joined) have no dispatch branch at all, so they reach
-//     it on EVERY render;
+//   * uncarded kinds (compaction_pending / compaction_resume /
+//     background_shell_exit / participant_joined) have no dispatch branch
+//     at all, so they reach it on EVERY render;
 //   * carded kinds reach it when a replayed turn's persisted
 //     `_source_meta` is absent or unparseable, because every card
 //     dispatch is guarded on the turn carrying `meta`.
@@ -108,6 +108,7 @@ const OPERATOR_SOURCE_LABELS = {
   output_guard: "output guard",
   user_interjection: "queued message",
   compaction_pending: "context budget",
+  compaction_resume: "context budget",
   background_shell_exit: "background shell",
   participant_joined: "participant",
   memory_pointer: "memory pointer",

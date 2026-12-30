@@ -2997,74 +2997,8 @@ def test_tool_pending_precedes_smart_approval_gate() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sub-agent step tagging (task_agent child events nest under the parent card)
+# What a running task_agent call shows on its card
 # ---------------------------------------------------------------------------
-
-
-class TestAgentChildTagging:
-    """``note_agent_child`` makes ``_enqueue`` stamp ``parent_call_id`` on a
-    sub-tool's events so the UI can nest a task agent's steps under its card.
-    Keyed on the immutable child call_id (correct under the parent's parallel
-    tool pool); cleared when the task agent finishes."""
-
-    def test_registered_child_event_is_stamped(self) -> None:
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.note_agent_child("child-1", "task-A")
-        ui._enqueue({"type": "tool_result", "call_id": "child-1", "name": "bash", "output": "ok"})
-        assert lq.get_nowait()["parent_call_id"] == "task-A"
-
-    def test_unregistered_call_id_is_not_stamped(self) -> None:
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.note_agent_child("child-1", "task-A")
-        ui._enqueue({"type": "tool_result", "call_id": "other", "name": "x", "output": "y"})
-        assert "parent_call_id" not in lq.get_nowait()
-
-    def test_no_registry_no_stamp(self) -> None:
-        """Empty registry short-circuits — events pass through untouched."""
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui._enqueue({"type": "tool_result", "call_id": "child-1", "name": "x", "output": "y"})
-        assert "parent_call_id" not in lq.get_nowait()
-
-    def test_items_payload_is_stamped_per_entry(self) -> None:
-        """approve_request / tool_pending carry an ``items`` list; each child
-        entry is tagged independently, leaving non-child entries alone."""
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.note_agent_child("child-1", "task-A")
-        ui._enqueue(
-            {
-                "type": "tool_pending",
-                "items": [
-                    {"call_id": "child-1", "func_name": "bash"},
-                    {"call_id": "top-level", "func_name": "search"},
-                ],
-            }
-        )
-        items = lq.get_nowait()["items"]
-        assert items[0]["parent_call_id"] == "task-A"
-        assert "parent_call_id" not in items[1]
-
-    def test_clear_agent_children_stops_stamping(self) -> None:
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.note_agent_child("child-1", "task-A")
-        ui.clear_agent_children("task-A")
-        ui._enqueue({"type": "tool_result", "call_id": "child-1", "name": "x", "output": "y"})
-        assert "parent_call_id" not in lq.get_nowait()
-
-    def test_clear_is_scoped_to_one_parent(self) -> None:
-        """Two task agents in flight: clearing one leaves the other's children
-        tagged — the parallel-pool invariant."""
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.note_agent_child("child-A", "task-A")
-        ui.note_agent_child("child-B", "task-B")
-        ui.clear_agent_children("task-A")
-        ui._enqueue({"type": "tool_result", "call_id": "child-B", "name": "x", "output": "y"})
-        assert lq.get_nowait()["parent_call_id"] == "task-B"
 
 
 class TestAgentContextSnapshots:
@@ -3246,35 +3180,6 @@ class TestAgentCompactionSnapshots:
         assert end["superseded"] is False
         assert ui._snapshot_agent_compactions() == []
 
-    def test_agent_scope_allows_targeted_event_but_still_drops_workstream_event(self) -> None:
-        ui = _make_ui()
-        listener = ui._register_listener()
-        ui.begin_agent_scope()
-        try:
-            ui.on_compaction(
-                {
-                    "phase": "start",
-                    "trigger": "auto",
-                    "target": "task_agent",
-                    "parent_call_id": "task-A",
-                    "compaction_id": 1,
-                    "_generation": 2,
-                }
-            )
-            ui.on_compaction(
-                {
-                    "phase": "start",
-                    "trigger": "auto",
-                    "target": "workstream",
-                    "compaction_id": 2,
-                }
-            )
-        finally:
-            ui.end_agent_scope()
-
-        assert listener.get_nowait()["target"] == "task_agent"
-        assert listener.empty()
-
     def test_generation_cleanup_cannot_remove_successor_snapshot(self) -> None:
         ui = _make_ui()
         for generation, compaction_id in ((4, 1), (5, 2)):
@@ -3295,153 +3200,6 @@ class TestAgentCompactionSnapshots:
         assert ui._snapshot_agent_compactions()[0]["compaction_id"] == 2
         ui.clear_agent_transients("reused", generation=5)
         assert ui._snapshot_agent_compactions() == []
-
-
-class TestAgentScopeInfoSuppression:
-    """While a task agent runs, its ``on_info`` progress chatter ("[task done] N
-    chars", a tool's "fetched N chars") carries no call_id, so it can't nest
-    under the task card.  The web pane drops it for the duration rather than let
-    it escape to the top level; the per-thread contextvar keeps it correct under
-    the parent's parallel task pool (siblings in other threads aren't suppressed)."""
-
-    @pytest.fixture(autouse=True)
-    def _reset_scope(self):
-        # The scope depth is a module-level contextvar that persists across tests
-        # in the same thread; reset it around each so an unbalanced test (or a
-        # leak from elsewhere) can't bleed suppression into another test.
-        from turnstone.core.session_ui_base import _agent_scope_var
-
-        token = _agent_scope_var.set(0)
-        yield
-        _agent_scope_var.reset(token)
-
-    def test_on_info_suppressed_within_scope(self) -> None:
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.begin_agent_scope()
-        ui.on_info("fetched 5663 chars, extracting...")
-        ui.end_agent_scope()
-        assert lq.empty()
-
-    def test_on_info_passes_through_outside_scope(self) -> None:
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.on_info("top-level status")
-        assert lq.get_nowait() == {
-            "type": "info",
-            "message": "top-level status",
-            "ws_id": "ws-1",
-            "_event_id": 1,
-        }
-
-    def test_nested_scopes_need_matching_exits(self) -> None:
-        """Parallel task agents: info stays suppressed until the LAST one
-        leaves (the depth returns to zero)."""
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.begin_agent_scope()
-        ui.begin_agent_scope()
-        ui.end_agent_scope()
-        ui.on_info("still inside a sibling task agent")
-        assert lq.empty()
-        ui.end_agent_scope()
-        ui.on_info("now top-level again")
-        assert lq.get_nowait()["message"] == "now top-level again"
-
-    def test_end_scope_floored_at_zero(self) -> None:
-        """An unmatched ``end_agent_scope`` can't drive the depth negative and
-        wedge suppression off."""
-        ui = _make_ui()
-        lq = ui._register_listener()
-        ui.end_agent_scope()
-        ui.begin_agent_scope()
-        ui.on_info("suppressed")
-        assert lq.empty()
-
-
-class TestAgentTrajectoryStash:
-    """The recall store retains a finished task agent's projected sub-trajectory
-    keyed by call_id, LRU-bounded.  A miss is the honest "not retained" signal —
-    /history then renders the flat parent record, never a fabricated 0-step card."""
-
-    def test_stash_and_get_roundtrip(self) -> None:
-        ui = _make_ui()
-        steps = [
-            {"id": "t1::c1", "name": "search", "arguments": "{}", "output": "ok", "is_error": False}
-        ]
-        ui.stash_agent_trajectory("t1", steps)
-        assert ui.get_agent_trajectory("t1") == steps
-
-    def test_missing_returns_none(self) -> None:
-        assert _make_ui().get_agent_trajectory("nope") is None
-
-    def test_empty_call_id_ignored(self) -> None:
-        ui = _make_ui()
-        ui.stash_agent_trajectory("", [{"id": "x"}])
-        assert ui.get_agent_trajectory("") is None
-
-    def test_restash_updates_value(self) -> None:
-        ui = _make_ui()
-        ui.stash_agent_trajectory("k", [{"id": "v1"}])
-        ui.stash_agent_trajectory("k", [{"id": "v2"}])
-        assert ui.get_agent_trajectory("k") == [{"id": "v2"}]
-
-    def test_lru_evicts_oldest(self) -> None:
-        from turnstone.core.session_ui_base import _AGENT_TRAJECTORY_CAP
-
-        ui = _make_ui()
-        for i in range(_AGENT_TRAJECTORY_CAP + 3):
-            ui.stash_agent_trajectory(f"t{i}", [{"id": f"t{i}"}])
-        # The three oldest fell out → honest None; the newest is retained.
-        assert ui.get_agent_trajectory("t0") is None
-        assert ui.get_agent_trajectory("t2") is None
-        assert ui.get_agent_trajectory(f"t{_AGENT_TRAJECTORY_CAP + 2}") is not None
-
-    @staticmethod
-    def _steps(arguments: str) -> list[dict[str, Any]]:
-        return [{"id": "c", "name": "write_file", "arguments": arguments, "output": "ok"}]
-
-    def test_size_budget_evicts_the_oldest_first(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Steps keep whole arguments, so the store is bounded by its total UTF-8 text."""
-        monkeypatch.setattr("turnstone.core.session_ui_base._AGENT_TRAJECTORY_BUDGET_BYTES", 100)
-        ui = _make_ui()
-        # 40 bytes each: "c" + "write_file" + 27 bytes of arguments + "ok".
-        for call_id in ("a", "b", "c"):
-            ui.stash_agent_trajectory(call_id, self._steps("x" * 27))
-        assert ui.get_agent_trajectory("a") is None
-        assert ui.get_agent_trajectory("b") is not None
-        assert ui.get_agent_trajectory("c") is not None
-        assert ui._agent_trajectory_bytes == 80
-
-    def test_size_counts_utf8_bytes_and_restash_replaces_its_share(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("turnstone.core.session_ui_base._AGENT_TRAJECTORY_BUDGET_BYTES", 100)
-        ui = _make_ui()
-        ui.stash_agent_trajectory("a", self._steps("é" * 30))  # 60 bytes of arguments
-        assert ui._agent_trajectory_bytes == 13 + 60
-        ui.stash_agent_trajectory("a", self._steps("x"))
-        assert ui._agent_trajectory_bytes == 14
-        ui.stash_agent_trajectory("b", self._steps("x" * 70))
-        assert ui.get_agent_trajectory("a") is not None, "a smaller restash freed its old share"
-
-    def test_one_larger_than_the_budget_is_not_retained(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("turnstone.core.session_ui_base._AGENT_TRAJECTORY_BUDGET_BYTES", 100)
-        ui = _make_ui()
-        ui.stash_agent_trajectory("small", self._steps("x"))
-        ui.stash_agent_trajectory("small", self._steps("x" * 200))
-        ui.stash_agent_trajectory("huge", self._steps("x" * 200))
-        # Not retained is the honest unknown: the card renders the flat parent row.
-        assert ui.get_agent_trajectory("small") is None
-        assert ui.get_agent_trajectory("huge") is None
-        assert ui._agent_trajectory_bytes == 0
-
-    def test_the_budget_is_sixteen_mebibytes(self) -> None:
-        from turnstone.core.session_ui_base import _AGENT_TRAJECTORY_BUDGET_BYTES
-
-        assert _AGENT_TRAJECTORY_BUDGET_BYTES == 16 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -3548,7 +3306,8 @@ def test_hard_delete_terminal_barrier_wakes_unbounded_approval() -> None:
 
 
 def test_finite_approval_timeout_uses_captured_batch_value() -> None:
-    """A positive setting retains passive denial and its exact audit text."""
+    """A positive setting refuses the call when the time is up.  The model reads that nobody
+    answered: told that the user denied it, it told people what they had refused."""
     ui = _make_ui()
     item = _pending_item("finite-timeout")
     item["_approval_wait_seconds"] = 0.01
@@ -3559,7 +3318,9 @@ def test_finite_approval_timeout_uses_captured_batch_value() -> None:
     assert approved is False
     assert feedback == "Approval timed out after 0.01s"
     assert item["denied"] is True
-    assert item["denial_msg"] == "Denied by user: Approval timed out after 0.01s"
+    assert item["denial_msg"] == (
+        "Blocked: nobody answered the approval request within 0.01s, so this call did not run."
+    )
     assert ui._recent_decisions["finite-timeout"] == ("timeout", None)
 
 

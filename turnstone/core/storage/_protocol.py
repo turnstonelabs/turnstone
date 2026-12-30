@@ -75,6 +75,18 @@ class ConversationCommitWorkstreamGoneError(RuntimeError):
     """
 
 
+class SubAgentParentGoneError(RuntimeError):
+    """The conversation that starts a sub-agent was deleted before the sub-agent's row went in.
+
+    :meth:`StorageBackend.register_workstream` raises it and inserts nothing. It can't answer
+    ``False``, which means that the id is taken: ``create`` would draw another id and try again
+    without end.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("The conversation that started this sub-agent no longer exists.")
+
+
 @dataclass(frozen=True, slots=True)
 class LeaseFence:
     """Proof of one owner-lease acquisition, presented by every fenced write.
@@ -467,8 +479,9 @@ class StorageBackend(Protocol):
 
         ``meta`` is pre-serialized role-specific conversation metadata
         (operator context, tool disposition/preview plus the tool turn's acting
-        principal, shared-workstream sender, or accepted-assistant model
-        provenance); opaque to storage and NULL when a row has no metadata.
+        principal, shared-workstream sender, the time of a user or tool turn, or
+        accepted-assistant model provenance); opaque to storage and NULL when a
+        row has no metadata.
 
         ``commit_key`` is a caller-generated, non-empty idempotency identity scoped to
         ``ws_id``.  The first save inserts the row; subsequent saves with the
@@ -565,6 +578,7 @@ class StorageBackend(Protocol):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
         """Load messages for a workstream and reconstruct OpenAI message format.
 
@@ -588,6 +602,8 @@ class StorageBackend(Protocol):
         Attachments are resolved to inline content parts (the materialized
         bytes a display/export consumer needs); :meth:`load_message_turns` is
         the unresolved, by-reference counterpart for resume.
+        ``attachments=False`` leaves them in the store, for a caller that
+        reads only the text and the calls of a record that can be long.
 
         ``include_compaction`` (default False) surfaces persisted compaction
         checkpoint markers as in-place ``role="system"`` display rows
@@ -663,6 +679,14 @@ class StorageBackend(Protocol):
         a compaction-bounded view: the participant set drives shared-workstream
         framing and the one-time join note, so it must survive compaction
         narrowing the resumable ``[summary] + [tail]`` slice.
+        """
+        ...
+
+    def list_tool_call_ids(self, ws_id: str) -> set[str]:
+        """Every id under which something about a tool call of a workstream is stored.
+
+        The calls of the whole persisted history, as ``/history`` shows it, and the ids of
+        verdicts and output-guard findings, which stay when a rewind deletes their call.
         """
         ...
 
@@ -801,6 +825,9 @@ class StorageBackend(Protocol):
         N rows total and ``keep_count`` < N, the last N - keep_count rows
         are deleted, and ``updated`` is stamped because the conversation
         changed.  Returns the number of rows deleted.
+
+        The sub-agents that the deleted calls started are deleted in the same
+        transaction, with every level below them.
         """
         ...
 
@@ -813,8 +840,9 @@ class StorageBackend(Protocol):
         count and latest compaction floor inside that transaction, and never
         deletes rows backing the latest compaction marker.  Attachment
         refcounts are released for exactly the rows deleted, and ``updated``
-        is stamped when any were.  Missing workstreams and storage failures
-        raise; a negative count is invalid.
+        is stamped when any were.  Sub-agents go with their calls, as in
+        :meth:`delete_messages_after`.  Missing workstreams and storage
+        failures raise; a negative count is invalid.
         """
         ...
 
@@ -881,13 +909,17 @@ class StorageBackend(Protocol):
         writer reservation) used by keyed conversation commits. Rows with a live owner lease are
         never candidates, nor rows last held within the category's age window: one whose lease
         expired then (a holder that stopped renewing may still have it open) or was released
-        then. Deletion releases all attachment references transactionally. Returns
-        ``(orphans, stale)``.
+        then. Deletion releases all attachment references transactionally. A sub-agent goes with
+        its conversation, and only the conversation is counted.
+        Returns ``(orphans, stale)``.
         """
         ...
 
     def resolve_workstream(self, alias_or_id: str) -> str | None:
-        """Resolve an alias or ws_id (or prefix) to a full ws_id."""
+        """Resolve an alias or ws_id (or prefix) to a full ws_id.
+
+        A prefix names no sub-agent, so one can't make the prefix of a chat ambiguous.
+        """
         ...
 
     # -- Workstream config -----------------------------------------------------
@@ -1270,6 +1302,7 @@ class StorageBackend(Protocol):
         persona: str | None = None,
         fork_reservation_token: str = "",
         required_node_id: str | None = None,
+        parent_call_id: str | None = None,
     ) -> bool:
         """Create a workstreams row and report whether it was inserted.
 
@@ -1284,11 +1317,11 @@ class StorageBackend(Protocol):
         ``kind`` accepts a ``WorkstreamKind`` member or its raw string value
         (``"interactive"`` / ``"coordinator"``); the storage edge validates
         the value and rejects unknown kinds with ``ValueError``.
-        ``parent_ws_id`` is non-NULL for children spawned by a coordinator;
-        ``project_id`` is the attached project; ``persona`` is the slug the
-        workstream was created with (display carrier — the snapshot lives in
-        ``workstream_config``) — all normalized from the empty string to
-        ``None`` at the storage edge.
+        ``parent_ws_id`` is non-NULL for children spawned by a coordinator and
+        for sub-agents; ``project_id`` is the attached project; ``persona`` is
+        the slug the workstream was created with (display carrier — the
+        snapshot lives in ``workstream_config``) — all normalized from the
+        empty string to ``None`` at the storage edge.
 
         ``fork_reservation_token`` is private create-path plumbing. When
         non-empty, the backend stores it with the new row in the same
@@ -1296,6 +1329,13 @@ class StorageBackend(Protocol):
         duplicate must not alter the incumbent row's token. The token fences
         exact operations against delete/re-register races; it is not part of
         memory-index identity.
+
+        ``parent_call_id`` marks the row as a sub-agent's: it is the id of the
+        call, in the conversation ``parent_ws_id`` names, that started it. Such
+        a row goes in only while that conversation exists; a deleted one raises
+        :class:`SubAgentParentGoneError`. Every list, count and search here
+        leaves it out unless a parameter asks for it, and it is deleted with its
+        conversation, or with the call when a rewind removes that.
         """
         ...
 
@@ -1383,7 +1423,11 @@ class StorageBackend(Protocol):
         ...
 
     def delete_workstream(self, ws_id: str, *, lease: LeaseFence | None = None) -> bool:
-        """Delete a workstream and owned state, releasing its ID for reuse."""
+        """Delete a workstream and owned state, releasing its ID for reuse.
+
+        Its sub-agents go in the same transaction, at every level, whoever holds
+        a lease on them. The children of a coordinator stay, without a parent.
+        """
         ...
 
     def delete_workstream_if_fork_reserved(
@@ -1489,11 +1533,13 @@ class StorageBackend(Protocol):
         parent_ws_id: str | None = None,
         kind: WorkstreamKind | str | None = None,
         user_id: str | None = None,
+        include_sub_agents: bool = False,
     ) -> list[Any]:
         """List published workstreams, optionally filtered.
 
         ``limit=None`` returns all matching rows; the default caps the result at 100.
-        Workstreams still in ``creating`` are excluded regardless of the limit.
+        Workstreams still in ``creating`` are excluded regardless of the limit, and sub-agents
+        unless ``include_sub_agents`` is set.
 
         Filters are additive.  When ``parent_ws_id`` / ``kind`` / ``user_id``
         are ``None`` (default) they are not applied — behavior is identical
@@ -1560,7 +1606,9 @@ class StorageBackend(Protocol):
         """Search conversation history. Returns (timestamp, ws_id, role, content, tool_name).
 
         Conversation rows belonging to a provisional ``state='creating'``
-        workstream are excluded until lifecycle publication.
+        workstream are excluded until lifecycle publication. Those of a
+        sub-agent are found only by its own search (``exclude_ws_id``), which
+        after a compaction is the way back to its details.
 
         ``user_id`` scopes results by project tenancy: rows are dropped when
         their workstream sits in an existing PRIVATE project and *user_id* is

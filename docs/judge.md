@@ -43,7 +43,7 @@ judge.enabled = true
 judge.model = ""                    # empty = same alias as the session
 judge.smart_approvals = false       # opt-in automatic approval
 judge.confidence_threshold = 0.95   # Smart Approvals confidence bar
-judge.max_context_ratio = 0.5       # fraction of judge context used for history
+judge.max_context_ratio = 0.5       # fraction of judge context for the user's words and the current turn
 judge.timeout = 120.0               # per judge turn and Smart Approvals wait
 judge.parallel_evaluations = 1      # concurrent calls within one batch, 1-16
 judge.read_only_tools = true        # permit read_file/list_directory evidence
@@ -72,14 +72,16 @@ blocks only explicit danger verdicts — it is **not** a general "never lower th
 heuristic" rule. The heuristic's default for an unmatched tool is `review`, and
 letting a confident LLM upgrade that default is the feature's purpose.
 
-With `judge.model` empty, the session's own model judges its own tool calls.
+With `judge.model` empty, the session's own model judges its own tool calls. A
+sub-agent's calls are then judged by the model of the conversation at the top,
+because the calling model picks the sub-agent's.
 Setting `judge.model` keeps the judge apart from the model it judges only while
 the workstream runs on a different alias.
 
 The Smart Approvals enabled flag, threshold, and bounded verdict wait are
 captured as one immutable snapshot when each gate batch starts. A settings
-reload takes effect on the next batch, while concurrent main-loop and
-task-agent gates cannot mix fields from different reload generations. Stop
+reload takes effect on the next batch, and a gate cannot mix fields from
+different reload generations. Stop
 wakes a batch still waiting for verdicts and is linearized against the final
 auto-approval commit: if Stop wins, no `smart_approval` decision or audit row
 is recorded for tools that did not cross the gate.
@@ -233,14 +235,89 @@ security audits across three independent auditors:
 
 The LLM judge runs on a daemon thread and performs a multi-turn evaluation:
 
-1. **Context preparation**: Recent conversation history is FIFO-truncated to
-   fit within `max_context_ratio` of the judge's context window. The tool call
-   details (name, approval label, full arguments) are appended as a user message.
+1. **Context preparation**: The judge reads two things that are kept apart.
+   - *What the user said and decided* since the last compaction, as a list: their
+     messages, also one that still waits in the queue, their comments on
+     approvals and their reasons for not approving a call. An entry says when it
+     was made (in reply to the assistant, right after a tool call, while the
+     assistant was working) in fixed words, so nothing but the user's own words
+     stands in the list. A condition such as "don't push until I say so" holds
+     wherever it stands. A sub-agent's judge gets the same list, with what the
+     user wrote or answered in the sub-agent itself behind it.
+   - *Everything else*: the current turn from the newest message back, a
+     compaction's summary, a sub-agent's task, the tool call itself (name,
+     approval label, full arguments) and what the judge looks up. It stands
+     indented in a fence with a random code, and the judge is told that nothing
+     in there is from the user, so a line "USER:" in a web page is not a
+     permission. A bare "yes" to a question of the assistant lifts no condition
+     either: the user has to say what they allow.
+
+   The list, the current turn and the call share `max_context_ratio` of the
+   judge's context window. One tool result gets two fifths of that budget, which
+   is a fifth of the window with the default ratio; as long as the turn fits, it
+   is cut at the same place for every call of the turn, so a model server can
+   keep what it has read. What the assistant called counts against this budget
+   too, which is new: a call is cut only when there is no room left for it, and
+   the oldest steps of a long turn are left out, with a note in their place. On
+   a judge with a small window, an earlier large call of the turn can so be
+   missing from what the judge reads. What the assistant wrote before the user
+   last spoke or decided is not shown at all (its calls and their results are),
+   so that a bare "yes" can't take its meaning from it. A compaction's summary
+   is cut to its share like a result, and a sub-agent's task only when the room
+   is short. A reason for not approving a call is read from the stored result,
+   which is cut like any tool result when it is very long. What the judge looks
+   up itself is apart from this budget: each lookup gets up to a fifth of the
+   window.
+
+   The judge can't approve a call when it hasn't read all that the user said.
+   That is the case when the user's messages are cut or left out because they
+   don't fit, and when one of them may be a message that the queue cut: a
+   message sent while the assistant works is cut to 2,000 characters, and no
+   record of the cut is kept, so every message of that length or more that has
+   the cut mark ("…") in it counts. An approval of the judge's model doesn't
+   stand either in a shared workstream (one in which someone besides its owner
+   has spoken), or when a message was queued for the workstream or taken back
+   since the judge started. For a sub-agent's call, both hold for the
+   conversations above it as well. The verdict then reads "review" and says why, and it
+   is stored that way. With Smart Approvals the wait for the judge still runs
+   in a shared workstream, and always ends with a person asked.
+
+   Two things that the user said are not in the list, and the judge can still
+   approve without them. What the user said before the last compaction: for that
+   the judge has only the summary, which the assistant wrote, so a condition
+   that the summary dropped is lost to the judge. And what an attachment holds:
+   the judge reads text, so a document, an image or audio is named in the list
+   ("[document, not shown here]") and not shown. The web client attaches a paste
+   of 2,000 characters or more as a document. With Smart Approvals, keep a
+   condition in a typed message, and repeat it after a compaction.
+
+   What the user types at the approval prompt of a sub-agent's call is stored in
+   the sub-agent. It reaches the judge of that one and of those below it, not of
+   the conversation above. A comment typed when approving the call that starts a
+   sub-agent goes to the sub-agent with its task, whole and as the user's words,
+   so its model and its judge know it from the first step, also when a copy of
+   the sub-agent retries the task. One comment on several such
+   calls goes to each of them. An approval that nobody answered in time is listed
+   like a call that the user didn't approve, with a text that says so.
+
+   The judge's model may belong to another provider than the session's. It then
+   receives what the user typed, also a message that still waits and that the
+   user may yet take back.
 2. **Multi-turn loop** (up to 5 turns): The judge can use `read_file` and
    `list_directory` to gather evidence before rendering its verdict. Each tool
    result is appended to the conversation and the judge is called again. On
    the final turn, tools are stripped and a forcing message instructs the
-   judge to render its verdict immediately.
+   judge to render its verdict immediately. The cap on each reply counts the
+   judge's reasoning as well as its verdict, so it is the judge model's own
+   `max_tokens`: the alias's value, else the `model.max_tokens` setting, never
+   above the model's maximum output. It is not fitted to the context window: a
+   judge model whose server refuses a request when prompt and limit together
+   exceed the window needs a `max_tokens` on its alias. A request that the
+   judge's server refuses is logged as a warning (`judge.turn.failed`), and
+   the call gets no verdict from the model. A judge that reasons at length is
+   now ended by `judge.timeout`, which applies to each of its turns (up to five
+   for one call), and not by a small cap: a lower effort or `max_tokens` on the
+   judge's alias shortens the wait.
 3. **Verdict parsing**: The judge's final text response is parsed as JSON using
    a four-stage strategy: direct parse, markdown code block extraction,
    brace-counting, and regex field extraction as a last resort.
@@ -333,28 +410,26 @@ are withheld from the live surfaces (a reused call_id must never ride a stale
 `approve` into Smart Approvals) but still persist with
 `user_decision = "superseded"` so the audit trail records the judge's answer.
 
-Sub-agent (task agent) tool calls are judge-gated too. Each runs the same
-intent pipeline as its own `agent_gate` generation, grounded in that sub-agent's
-own trajectory -- its task prompt is the delegation contract the operator
-approved, so "does this call serve the task" is the right local question.
-Agent-gate generations never occupy the main loop's supersede slot (parallel
-siblings would otherwise make each other's verdicts look stale); per-cycle
-generation checks enforce staleness instead, and `judge.cancel_on_approval`
-fires per gate exactly like the main loop.
+A sub-agent's tool calls are judged as well. It is a workstream of its own, so
+they go through the same intent pipeline there. Its judge reads what the user
+said in the conversation at the top, and to every sub-agent on the way down to
+it, so a condition of the user's holds for its calls too. Its task, which another
+model wrote, stands apart from that as the assistant's words, so a task that puts
+words into the user's mouth is not taken for their request, neither there nor in a
+copy of the sub-agent.
 
-Several parallel task agents can therefore leave several approval cycles live
-on one workstream. Each cycle owns its event, result, verdict set, and
-`cycle_id`; a decision targets exactly one cycle by `cycle_id` or member
-`call_id` (selector-less legacy clients resolve the oldest). Workstream Stop or
-close performs a workstream-wide denial sweep over all cycles belonging to the
-cancelled operation. A force-cancel successor's newly registered cycle carries
-a fresh operation witness and is not accidentally denied by the predecessor's
-late sweep.
+Its question also shows in every workstream above it, so several approval cycles
+can be live in one conversation. Each cycle owns its event, result, verdict set,
+and `cycle_id`; a decision targets exactly one cycle by `cycle_id` or member
+`call_id` (selector-less legacy clients resolve the oldest). Stop or close denies
+every cycle belonging to the cancelled operation, those of the sub-agents below
+included. A force-cancel successor's newly registered cycle carries a fresh
+operation witness and is not accidentally denied by the predecessor's late sweep.
 
-A task agent's gate moves the workstream state as the main loop's does. With
-several gates open, the workstream is in `attention` while any of them waits
-on a person, else in `evaluation` while any waits on the judge, and back in
-`running` once the last one closes.
+While a sub-agent waits, the workstreams above it show that. With several open
+questions, a workstream is in `attention` while any of them waits on a person,
+else in `evaluation` while any waits on the judge, and back in `running` once the
+last one closes.
 
 ---
 
@@ -387,8 +462,8 @@ This endpoint requires the `admin.judge` permission.
 
 ### `approve_request` (extended)
 
-When the judge is active, `approve_request` items include a `verdict` field
-with the heuristic verdict, and the event includes a `judge_pending` flag
+When the judge is active, `approve_request` items include a `heuristic_verdict`
+field with the heuristic verdict, and the event includes a `judge_pending` flag
 indicating that an LLM verdict is in flight:
 
 ```json
@@ -404,7 +479,7 @@ indicating that an LLM verdict is in flight:
       "approval_label": "bash",
       "needs_approval": true,
       "error": null,
-      "verdict": {
+      "heuristic_verdict": {
         "verdict_id": "a1b2c3d4e5f6",
         "call_id": "call_abc123",
         "func_name": "bash",
@@ -559,6 +634,13 @@ exactly one of these markers holds no secret, so text redacted once, such as a
 child's tool result that `inspect_workstream` reads back, is not reported as a
 credential leak again.
 
+The main loop cuts a long result to its share of the context before the guard
+reads it. No pattern matches what a cut leaves of a private key or a token, so
+the loop puts the marker in its place while the rest of the credential is still
+at hand, and the guard reports it like a whole one. With `redact_secrets` off
+the piece stays, and the finding still reports it. The same goes for a child's
+message that a `wait_for_workstream` result cuts to fit.
+
 A URL query or fragment parameter named `token`, `access_token`,
 `refresh_token`, `id_token`, `auth_token`, `api_token`, `session_token`,
 `bearer_token` or `secret_token` (also without the underscore, as in
@@ -580,6 +662,17 @@ or `\t` escape, as inside an encoded URL or an escaped string. Both rules run
 before the rules that recognise a key by its prefix, so a value or token that
 starts with such a key is still redacted whole. The browser's display redaction
 applies these rules too.
+
+Questions in a chat, audit details and the framework's own log previews go
+further: a value under one of the JSON-secret names, or
+under a token or key name such as `session_token`, `api_token` or `access_key`, is
+redacted whatever it looks like, except `true`, `false`, `none` and `null`, in a
+line `password: ...`, in `password=...` or `--password=...`, and in JSON at any
+length. The guard leaves these in tool output, which holds code that the model
+has to read. In the text of a stored error, a line that
+begins with such a name keeps what follows when that is several words, which
+is its reason (`token: expired at 12:03`). One value there is redacted like
+anywhere else.
 
 ### Configuration
 
@@ -623,11 +716,11 @@ of Anthropic's do, a resolved effort turns thinking on for every judged result.
 The request carries no temperature, whatever the alias sets: the Anthropic API
 version Turnstone uses refuses one. The judge reads untrusted output, so that
 output can push each verdict toward the cap, and each judged result can take up
-to `judge.output_guard_llm_timeout`. The main loop judges up to four results of
-a batch at once; a task agent judges its results one at a time. To bound the
-cost and the wait, give the guard alias a smaller `max_tokens` and a low effort;
-`none` turns thinking off on a model that takes a fixed budget, but an adaptive
-model still thinks under `none`, at its own default effort.
+to `judge.output_guard_llm_timeout`. Up to four results of a batch are judged at
+once, a sub-agent's like a conversation's. To bound the cost and the wait, give
+the guard alias a smaller `max_tokens` and a low effort; `none` turns thinking
+off on a model that takes a fixed budget, but an adaptive model still thinks
+under `none`, at its own default effort.
 
 ### Merge semantics (heuristic + LLM judge)
 
@@ -669,9 +762,8 @@ written stay on the chip and in the audit rows. The advisory carries:
 - the lines the judge cited, as numbers only. The judge reads the output with
   each line numbered and may cite `[first, last]` ranges. A range reaches the
   model only if every line it names reads the same, at the same number, in the
-  text the model receives: the judge reads the redacted text, but the main loop
-  can re-cut a result and a task agent's guard reads past the cut the agent
-  receives, so a range after such a change is dropped rather than renumbered.
+  text the model receives: the judge reads the redacted text, but the loop
+  can re-cut a result, so a range after such a change is dropped rather than renumbered.
   Ranges merge where they overlap, at most four per finding, and the sentence
   says the numbers count from the first line of the result, because tool
   output such as `read_file` prints line numbers of its own. It points without

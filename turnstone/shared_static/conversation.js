@@ -30,31 +30,89 @@ export function stripAnsi(s) {
   );
 }
 
-// Control characters in the model's own words (a command, a preview, the full
-// call), shown rather than stripped: an escape sequence or carriage return
+// What a reader can't see: the characters that turn the reading order, and
+// those that are drawn as nothing or as a gap.  These are Unicode's
+// Default_Ignorable_Code_Point, and what browsers draw no better: the C1
+// controls, the line and paragraph separators, the empty braille cell, the
+// annotation marks and the object replacement character.  The terminal and the
+// chats have the same list and exceptions (turnstone/ui/colors.py).
+const _UNSEEN =
+  "\u0080-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f" +
+  "\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff" +
+  "\uffa0\ufff0-\ufffc\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}";
+const _RIGHT_TO_LEFT =
+  "\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}";
+const _NEAR = "[^" + _RIGHT_TO_LEFT + _UNSEEN + "\n]{0,40}";
+const _MARK = "[\u061c\u200e\u200f]";
+// Where ordinary writing has them, and they stay as they are.  Each is bound to
+// a character that is seen, so no row of them passes.
+const _ORDINARY = [
+  // A keycap, and the flags of England, Scotland and Wales.
+  "[#*0-9]\ufe0f\u20e3",
+  "\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}" +
+    "|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f}",
+  // After an emoji, or a letter of Asia or Africa: what joins it to the next
+  // one, keeps the two apart, or picks its form.
+  "(?![" + _UNSEEN + "\\s])" +
+    "[\u00a9\u00ae\u0590-\u1dff\u203c\u2049\u2122\u2139\u2190-\u{10ffff}]" +
+    "(?:\ufe0f\u200d|[\u034f\u180b-\u180f\u200b-\u200d\u2060\ufe00-\ufe0f])",
+  // After a Chinese character: the forms of it that Japanese names ask for.
+  "[\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{3ffff}][\u{e0100}-\u{e01ef}]",
+];
+// Near a letter of a script that runs from right to left, the marks that hold
+// punctuation, numbers and foreign words in their places.  One of them changes
+// the order in which numbers and signs are drawn, so only prose keeps them.
+const _MARKS_OF_PROSE = [
+  "[" + _RIGHT_TO_LEFT + "](?:" + _NEAR + _MARK + "){1,2}",
+  _MARK + "(?=" + _NEAR + "(?:" + _MARK + _NEAR + ")?[" + _RIGHT_TO_LEFT + "])",
+];
+const _orUnseen = (kept) =>
+  new RegExp(kept.join("|") + "|([" + _UNSEEN + "])", "gu");
+const _ORDINARY_OR_UNSEEN = _orUnseen(_ORDINARY);
+const _PROSE_OR_UNSEEN = _orUnseen(_ORDINARY.concat(_MARKS_OF_PROSE));
+
+// The tools whose preview is a task or a message and nothing else.  Any other
+// preview can hold a line that decides: a command, an address, or where a file
+// that is a link leads.
+const _PROSE_PREVIEWS = new Set([
+  "task_agent",
+  "spawn_workstream",
+  "send_to_workstream",
+  "notify",
+]);
+// The arguments that hold that text in the full call.
+const _PROSE_ARGUMENTS = new Set(["prompt", "initial_message", "message"]);
+
+// The model's own words (a command, a preview, the full call) with everything
+// shown that its reader couldn't see: an escape sequence or carriage return
 // could otherwise hide what follows it from the reader while a shell still
-// runs it.  Each becomes its Control Pictures symbol (ESC shows as U+241B);
-// line feed and tab stay as they are.  Tool output goes through stripAnsi.
-// The terminal client's show_controls (turnstone/ui/colors.py) shows the same
-// symbols, C1 controls as well, which some terminals act on, and lone
-// surrogates as U+FFFD, as a browser shows them anyway.
-function _showControls(text) {
-  return text.replace(
-    // eslint-disable-next-line no-control-regex
-    /[\x00-\x08\x0b-\x1f\x7f]/g,
-    (c) =>
-      String.fromCharCode(c === "\x7f" ? 0x2421 : 0x2400 + c.charCodeAt(0)),
-  );
+// runs it.  A control character becomes its Control Pictures symbol (ESC shows
+// as U+241B); line feed and tab stay as they are.  What has no symbol shows as
+// its code point, [U+2067]; `prose` keeps its direction marks.  Tool output
+// goes through stripAnsi.
+function _showControls(text, prose) {
+  return text
+    .replace(prose ? _PROSE_OR_UNSEEN : _ORDINARY_OR_UNSEEN, (seen, unseen) => {
+      if (!unseen) return seen;
+      const hex = unseen.codePointAt(0).toString(16).toUpperCase();
+      return "[U+" + hex.padStart(4, "0") + "]";
+    })
+    .replace(
+      // eslint-disable-next-line no-control-regex
+      /[\x00-\x08\x0b-\x1f\x7f]/g,
+      (c) =>
+        String.fromCharCode(c === "\x7f" ? 0x2421 : 0x2400 + c.charCodeAt(0)),
+    );
 }
 
 // A call's text as the cards show it (its command line, preview or approval
-// block): credentials redacted, then the model's control characters shown.
+// block): credentials redacted, then what a reader couldn't see shown.
 // `redacted` says whether redaction changed it, so a bash card can say part
 // of its command is hidden.
-export function convShownText(text) {
+export function convShownText(text, prose) {
   const raw = String(text == null ? "" : text);
   const hidden = redactCredentials(raw);
-  return { text: _showControls(hidden), redacted: hidden !== raw };
+  return { text: _showControls(hidden, prose), redacted: hidden !== raw };
 }
 
 // Structured `.msg.watch-result` card for a `watch_triggered` operator-context
@@ -905,7 +963,7 @@ export function buildConvRow(item, opts) {
   }
   const name = document.createElement("span");
   name.className = "conv-row-name";
-  name.textContent = item.func_name || "(unknown tool)";
+  name.textContent = convShownText(item.func_name).text || "(unknown tool)";
   if (item.auto_approved) {
     const auto = document.createElement("span");
     auto.className = "conv-row-auto";
@@ -937,10 +995,11 @@ export function buildConvCmd(item) {
   item = item || {};
   const frag = document.createDocumentFragment();
   // The server sends the header and preview as plain text: a control
-  // character in them is the model's, and shows.
+  // character in them is the model's, and shows.  Only the gear and the tool's
+  // name are left out, which stand above; the line of a stored call has none.
   const headerText = String(item.header || "");
-  const cleaned = headerText.replace(/^[^\s]+\s+\w+:\s*/, "");
-  const cmdText = cleaned || headerText;
+  const cmdText =
+    item.line || headerText.replace(/^\u2699\s+\w+:\s*/, "") || headerText;
   let redacted = false;
   if (cmdText) {
     const cmd = document.createElement("div");
@@ -948,7 +1007,7 @@ export function buildConvCmd(item) {
     const shown = convShownText(cmdText);
     if (shown.redacted) redacted = true;
     const shownCmd = shown.text;
-    if (item.func_name === "bash") {
+    if (item.func_name === "bash" && !item.error) {
       const dollar = document.createElement("span");
       dollar.className = "conv-row-cmd-dollar";
       dollar.textContent = "$ ";
@@ -971,7 +1030,10 @@ export function buildConvCmd(item) {
     // Redact credentials ONCE on the full text before splitting, rather than
     // running 7 regex sweeps per line (~2800 passes at 400 lines).
     const MAX_PREVIEW_LINES = 400;
-    const shown = convShownText(item.preview);
+    const shown = convShownText(
+      item.preview,
+      _PROSE_PREVIEWS.has(item.func_name),
+    );
     if (shown.redacted) redacted = true;
     let lines = shown.text.split("\n");
     const omitted = lines.length - MAX_PREVIEW_LINES;
@@ -1014,21 +1076,32 @@ export function buildConvCmd(item) {
 }
 
 // What a call awaiting approval does, as the coordinator's children tree
-// shows it: its preview, or its header line when it has none (a one-line
-// bash command), shown as the cards show it.  Whole, not cut at the cards'
+// shows it: its header line above its preview, or alone when it has none (a
+// one-line bash command), shown as the cards show it.  Only the header has the
+// path of a file change or the skill of a task.  Whole, not cut at the cards'
 // line count: the block has no full call to open, and its box scrolls.  A
 // bash call whose text redaction changed says part of the command is hidden.
 // Null when the item carries neither.
 export function buildConvApprovalPreview(item) {
   item = item || {};
-  const shown = convShownText(item.preview || item.header || "");
-  if (!shown.text) return null;
+  const header = convShownText(item.header);
+  const preview = convShownText(
+    item.preview,
+    _PROSE_PREVIEWS.has(item.func_name),
+  );
+  if (!header.text && !preview.text) return null;
   const frag = document.createDocumentFragment();
+  if (header.text && preview.text) {
+    const line = document.createElement("div");
+    line.className = "conv-row-cmd";
+    line.textContent = header.text;
+    frag.appendChild(line);
+  }
   const pre = document.createElement("pre");
   pre.className = "approval-preview";
-  pre.textContent = shown.text;
+  pre.textContent = preview.text || header.text;
   frag.appendChild(pre);
-  if (shown.redacted && item.func_name === "bash") {
+  if ((header.redacted || preview.redacted) && item.func_name === "bash") {
     frag.appendChild(_redactionNote("command"));
   }
   return frag;
@@ -1099,16 +1172,17 @@ export function buildConvVerdict(verdict, opts) {
     detail = document.createElement("div");
     detail.className = "conv-verdict-detail";
     detail.style.display = "none";
+    // A rule's sentence quotes the call, and the judge's words can.
     if (verdict.intent_summary) {
       const s = document.createElement("div");
       s.className = "conv-verdict-summary";
-      s.textContent = verdict.intent_summary;
+      s.textContent = _showControls(String(verdict.intent_summary));
       detail.appendChild(s);
     }
     if (verdict.reasoning) {
       const r = document.createElement("div");
       r.className = "conv-verdict-reasoning";
-      r.textContent = verdict.reasoning;
+      r.textContent = _showControls(String(verdict.reasoning));
       detail.appendChild(r);
     }
     const evidence = verdict.evidence || [];
@@ -1117,7 +1191,7 @@ export function buildConvVerdict(verdict, opts) {
       ev.className = "conv-verdict-evidence";
       for (const e of evidence) {
         const erow = document.createElement("div");
-        erow.textContent = "• " + e;
+        erow.textContent = "• " + _showControls(String(e));
         ev.appendChild(erow);
       }
       detail.appendChild(ev);
@@ -1211,6 +1285,26 @@ export function buildConvWarning(assessment) {
   return chip;
 }
 
+// What comes too early was meant for what stood there before.  So a button
+// answers its question only half a second after the last time that any question
+// came or went: each may move the others, and another one under the pointer.
+const _ANSWER_DELAY_MS = 500;
+let _questionsMovedAt = -_ANSWER_DELAY_MS;
+
+export function convQuestionsMoved() {
+  _questionsMovedAt = performance.now();
+}
+
+// Make `btn` a button that answers a question.
+export function wireConvAnswer(btn, answer) {
+  // A click leaves the cursor where it is.  On the button, after a click that
+  // came too early, the first letter of a message could be an answer.
+  btn.addEventListener("mousedown", (e) => e.preventDefault());
+  btn.addEventListener("click", () => {
+    if (performance.now() - _questionsMovedAt >= _ANSWER_DELAY_MS) answer();
+  });
+}
+
 // One action button (.conv-btn--{role}).  role: "approve" | "always" | "deny".
 // kbdHint renders as a .conv-kbd chip -- the pane passes its OWN keybinding so
 // muscle memory is preserved (the look converges; the keys stay per-pane).
@@ -1231,13 +1325,34 @@ export function buildConvButton(role, label, kbdHint, ariaLabel) {
   return btn;
 }
 
+// What a question says above its buttons when redaction hides part of a call it
+// decides about, null when nothing is hidden.  The CSS colours the buttons that
+// approve by it.  A redaction can hide more than a secret (_redactionNote), and
+// the call runs as it was written.  The words are the chat gateways'
+// (channels/_formatter.py).
+export function buildConvHiddenWarning(items) {
+  const hides = (item) =>
+    item.needs_approval &&
+    !item.error &&
+    (convShownText(item.header).redacted ||
+      convShownText(item.preview).redacted ||
+      _fullCallEntries(String(item.arguments || "")).some((e) => e.redacted));
+  if (!(items || []).some(hides)) return null;
+  const warning = document.createElement("div");
+  warning.className = "conv-hidden-warning";
+  warning.textContent = "Approve runs the unredacted call.";
+  return warning;
+}
+
 // Action row (.conv-actions) -- Deny / Approve all / Approve, right-aligned via
 // a spacer (the coordinator idiom).  opts:
+//   items        -- the question's calls, for buildConvHiddenWarning
 //   onApprove / onDeny / onAlways -- click callbacks (pane-specific resolution)
 //   alwaysLabel  -- aria/title for the "always" button; omit -> no Approve-all
 //                   button (nothing to persist)
 //   kbd: {approve, deny, always}  -- per-pane keybinding hints
 //   glowRec      -- "approve"|"deny"|"review" -> recommended-button glow
+//   note         -- a few words ahead of the buttons, e.g. what they answer for
 //   withFeedback -- append the inline feedback input (interactive affordance)
 // Returns the .conv-actions element; the caller appends it to the batch.
 export function buildConvActions(opts) {
@@ -1254,35 +1369,43 @@ export function buildConvActions(opts) {
           : "review";
     actions.classList.add("conv-verdict-glow--" + g);
   }
+  const warning = buildConvHiddenWarning(opts.items);
+  if (warning) actions.appendChild(warning);
+  if (opts.note) {
+    actions.setAttribute("role", "group");
+    actions.setAttribute("aria-label", opts.groupLabel);
+    const note = document.createElement("span");
+    note.className = "conv-actions-note";
+    note.textContent = opts.note;
+    actions.appendChild(note);
+  }
   const spacer = document.createElement("div");
   spacer.className = "conv-actions-spacer";
   actions.appendChild(spacer);
 
+  convQuestionsMoved();
   const deny = buildConvButton("deny", "Deny", kbd.deny, "Deny");
-  if (opts.onDeny) deny.addEventListener("click", opts.onDeny);
+  if (opts.onDeny) wireConvAnswer(deny, opts.onDeny);
   actions.appendChild(deny);
 
   if (opts.alwaysLabel) {
-    const always = buildConvButton(
-      "always",
-      "Approve all",
-      kbd.always,
-      opts.alwaysLabel,
-    );
-    always.title = opts.alwaysLabel;
-    if (opts.onAlways) always.addEventListener("click", opts.onAlways);
+    // It names what is allowed from now on: a resource by its address.
+    const label = convShownText(opts.alwaysLabel).text;
+    const always = buildConvButton("always", "Approve all", kbd.always, label);
+    always.title = label;
+    if (opts.onAlways) wireConvAnswer(always, opts.onAlways);
     actions.appendChild(always);
   }
 
   const approve = buildConvButton("approve", "Approve", kbd.approve, "Approve");
-  if (opts.onApprove) approve.addEventListener("click", opts.onApprove);
+  if (opts.onApprove) wireConvAnswer(approve, opts.onApprove);
   actions.appendChild(approve);
 
   if (opts.withFeedback) {
     const fb = document.createElement("input");
     fb.type = "text";
     fb.className = "conv-feedback";
-    fb.placeholder = "feedback (optional)";
+    fb.placeholder = "feedback (optional): write it, then press Deny or Approve";
     actions.appendChild(fb);
   }
   return actions;
@@ -1446,7 +1569,7 @@ const _SUMMARY_CLASSES = [
   "conv-redaction-note",
 ];
 
-function _noteDetailOpened(el) {
+export function noteConvDetailOpened(el) {
   if (typeof el.dispatchEvent !== "function") return;
   if (typeof CustomEvent !== "function") return;
   el.dispatchEvent(new CustomEvent("conv-detail-open", { bubbles: true }));
@@ -1494,10 +1617,16 @@ export function attachConvFullCall(row, argumentsText) {
   toggle.addEventListener("click", () => {
     const open = row.dataset.fullCall !== "open";
     setConvFullCallOpen(row, open);
-    if (open) _noteDetailOpened(toggle);
+    if (open) noteConvDetailOpened(toggle);
   });
   callLine.appendChild(toggle);
   _fullCalls.set(row, { text: argumentsText, toggle, panel: null });
+}
+
+// The arguments of a row's call as the model wrote them, "" when it has none.
+export function convRowArguments(row) {
+  const entry = row ? _fullCalls.get(row) : null;
+  return entry ? entry.text : "";
 }
 
 // A row's full-call panel, made on its first open: right after the summary,
@@ -1608,23 +1737,18 @@ export function restoreConvFullCalls(root, captured) {
   }
 }
 
-// While a call awaits approval, both panes read Enter as approve and Escape as
-// deny.  A key aimed at a control in the transcript is that control's: Enter
-// on a button, link, disclosure, select or role=button element (rendered
-// markdown's image placeholder is one) runs it, and Escape on a full call or a
-// "show all" does nothing, so neither key decides the call from there.
-// True when the approval shortcuts should leave `key` alone.  A text field is
-// not such a control: the interactive pane's feedback field approves on
-// Enter.
-const _ENTER_CONTROLS = 'button, a[href], summary, select, [role="button"]';
-const _READING_CONTROLS =
-  ".conv-row-full, .conv-row-full-toggle, .conv-result-expand";
-
-export function convKeyBelongsToControl(key, el) {
-  if (!el || typeof el.closest !== "function") return false;
-  if (key === "Enter") return !!el.closest(_ENTER_CONTROLS);
-  if (key === "Escape") return !!el.closest(_READING_CONTROLS);
-  return false;
+// A key answers a question by pressing the button it stands for in the
+// question's row (`actions`): "approve", "always" or "deny", or none.  The
+// panes call this only for keys pressed where they can be meant for the
+// question.  A key that an input method takes, such as the Enter that ends a
+// word, answers nothing (229: in a browser that ends the word before it reports
+// the key).  Neither does a key that is still held down: the browser reports
+// it again and again, to the button that has the focus as well.
+export function pressConvAnswer(e, actions, role) {
+  if (e.isComposing || e.keyCode === 229) return;
+  const button = role && actions.querySelector('[data-role="' + role + '"]');
+  if (button || (e.repeat && e.key === "Enter")) e.preventDefault();
+  if (button && !e.repeat) button.click();
 }
 
 // Whether an automatic focus move would take focus from no one: nothing has
@@ -1674,17 +1798,17 @@ function _redactionNote(what) {
 }
 
 // One string as the full call shows it: redacted alone and by the name it is
-// under ("password": …), then its control characters shown.
+// under ("password": …), then what a reader couldn't see shown.
 function _redactArgumentString(key, value, state) {
   let hidden = redactCredentials(value);
   if (key !== null) hidden = redactNamedValue(key, hidden);
   if (hidden !== value) state.redacted = true;
-  return _showControls(hidden);
+  return _showControls(hidden, _PROSE_ARGUMENTS.has(key));
 }
 
 // The parsed arguments with every string redacted on its own, under its
 // nearest key, so no rule runs over text spanning two values and swallows a
-// neighbour.  Keys below the top level print as written.
+// neighbour.  Keys below the top level aren't redacted.
 function _redactArguments(value, key, state) {
   if (typeof value === "string") {
     return _redactArgumentString(key, value, state);
@@ -1710,8 +1834,11 @@ function _fullCallEntries(raw) {
   const entry = (key, value) => {
     const state = { redacted: false };
     const shown = _redactArguments(value, key, state);
+    // Printed, an object has its own keys in the text too.
     const text =
-      typeof shown === "string" ? shown : JSON.stringify(shown, null, 2);
+      typeof shown === "string"
+        ? shown
+        : _showControls(JSON.stringify(shown, null, 2));
     return { key, text, redacted: state.redacted };
   };
   let parsed;
@@ -1896,14 +2023,14 @@ export function buildConvResultExpand(box, opts) {
       _keepInView(control, () => show(false));
     } else {
       show(true);
-      _noteDetailOpened(control);
+      noteConvDetailOpened(control);
     }
   });
   if (fold) {
     box.addEventListener("click", () => {
       if (!box.classList.contains("collapsed") || _selectingText()) return;
       show(true);
-      _noteDetailOpened(box);
+      noteConvDetailOpened(box);
     });
   }
   return control;
@@ -1987,7 +2114,9 @@ export function buildFileChip(path, onOpen) {
 // returned `wrap` into the task_agent .conv-row and renders step rows (ordinary
 // .conv-row leaves, matched by call_id) into `body`; `label` shows the live
 // step count, `context` the visual token badge, and `toggle` owns their shared
-// accessible name.  House style: programmatic DOM, textContent only.
+// accessible name.  `open` leads to the sub-agent's own tab: beside the toggle,
+// because a button can't hold another, and hidden until the pane knows which
+// sub-agent it is.  House style: programmatic DOM, textContent only.
 let _agentCardSeq = 0;
 
 export function formatAgentContextTokens(value) {
@@ -2056,6 +2185,14 @@ export function buildAgentCardBody() {
   issue.textContent = "child issue";
   issue.title = "Contains an exceptional child step";
   toggle.append(caret, label, context, issue);
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "conv-agent-open";
+  open.textContent = "open ↗";
+  open.hidden = true;
+  const head = document.createElement("div");
+  head.className = "conv-agent-head";
+  head.append(toggle, open);
   const body = document.createElement("div");
   body.className = "conv-agent-body";
   body.id = bodyId;
@@ -2097,6 +2234,6 @@ export function buildAgentCardBody() {
     foldedFromEnd = true;
     _keepInView(wrap, () => setCollapsed(true), "bottom");
   });
-  wrap.append(toggle, body, foot);
-  return { wrap, body, label, context, issue, toggle };
+  wrap.append(head, body, foot);
+  return { wrap, body, label, context, issue, toggle, open };
 }

@@ -216,7 +216,6 @@ class TestProjectInSystemContext:
         from turnstone.prompts import SessionContext, _build_context
 
         ctx = SessionContext(
-            current_datetime="2026-06-26T12:00",
             timezone="UTC",
             username="alice",
             project="NC Data Centers",
@@ -229,7 +228,6 @@ class TestProjectInSystemContext:
         from turnstone.prompts import SessionContext, _build_context
 
         ctx = SessionContext(
-            current_datetime="2026-06-26T12:00",
             timezone="UTC",
             username="alice",
         )

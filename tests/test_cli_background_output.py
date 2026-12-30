@@ -327,15 +327,15 @@ _DIRECT_WRITE = re.compile(_RAW_WRITE + r"|\binput\(|\._write_terminal\(")
 def test_every_terminal_writer_buffers_in_the_background() -> None:
     """A TerminalUI method that writes to the terminal without ``_show`` must be
     one WorkstreamTerminalUI overrides, or a workstream in the background prints
-    over the one in front.  ``approve_tools`` alone prompts, only once its
-    workstream is in front (``_wait_for_foreground``), with the card that goes
-    with the prompt written by ``_write_terminal``; nothing else in it writes to
-    the terminal directly, so a settled batch's lines reach the buffer."""
+    over the one in front.  ``approve_tools`` alone prompts, through ``_ask`` and
+    only once its workstream is in front (``_wait_for_foreground``), with the card
+    that goes with the prompt written by ``_write_terminal``; nothing else in it
+    writes to the terminal directly, so a settled batch's lines reach the buffer."""
     unbuffered = [
         name
         for name, member in vars(TerminalUI).items()
         if inspect.isfunction(member)
-        and name != "approve_tools"
+        and name not in ("approve_tools", "_ask")
         and name not in vars(WorkstreamTerminalUI)
         and _DIRECT_WRITE.search(inspect.getsource(member))
     ]

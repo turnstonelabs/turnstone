@@ -122,10 +122,16 @@ from turnstone.core.storage._utils import (
     HEURISTIC_RULE_MUTABLE as _HEURISTIC_RULE_MUTABLE,
 )
 from turnstone.core.storage._utils import (
+    HISTORY_COMPACTION_NOTE_EXCLUSION_SQL as _HISTORY_NOTE_EXCL_SQL,
+)
+from turnstone.core.storage._utils import (
     HISTORY_CONTEXT_EXCLUSION_SQL as _HISTORY_EXCL_SQL,
 )
 from turnstone.core.storage._utils import (
-    HISTORY_CREATING_EXCLUSION_SQL as _HISTORY_CREATING_EXCL_SQL,
+    HISTORY_HIDDEN_EXCLUSION_SQL as _HISTORY_HIDDEN_EXCL_SQL,
+)
+from turnstone.core.storage._utils import (
+    HISTORY_HIDDEN_ROW_SQL as _HISTORY_HIDDEN_ROW_SQL,
 )
 from turnstone.core.storage._utils import (
     HISTORY_VISIBILITY_SCOPE_SQL as _HISTORY_SCOPE_SQL,
@@ -177,11 +183,14 @@ from turnstone.core.storage._utils import (
 )
 from turnstone.core.storage._utils import (
     acquire_memory_index_snapshot_on_connection,
+    admit_sub_agent_on_connection,
     build_memory_scope_or_clause,
     clone_workstream_transaction,
+    delete_workstreams_on_connection,
     find_orphan_conversations,
     get_watch_snapshot_on_connection,
     listed_project_predicate,
+    lock_sub_agents_on_connection,
     memory_index_health_inputs_on_connection,
     parse_checkpoint_watermark,
     prepare_attachment_commit,
@@ -199,6 +208,7 @@ from turnstone.core.storage._utils import (
     stamp_conversation_change,
     structured_memory_exact_scope_predicate,
     structured_memory_filter_scope_predicate,
+    tool_call_ids_on_connection,
 )
 from turnstone.core.storage._utils import (
     assert_single_default_persona as _assert_single_default_persona,
@@ -590,9 +600,10 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 raise
 
     def list_message_senders(self, ws_id: str) -> list[str]:
-        # DISTINCT on the raw meta blob: a user row's meta carries only
-        # {"sender": ...}, so distinct blobs ≈ distinct senders and the JSON
-        # parse (shared, backend-neutral) runs on a handful of rows.
+        # DISTINCT on the raw meta blob folds rows stored before user rows
+        # carried a time.  Later rows are all distinct, so the JSON parse
+        # (shared, backend-neutral) reads one small blob per message; a session
+        # asks once per load.
         with self._conn() as conn:
             rows = conn.execute(
                 sa.select(conversations.c.meta)
@@ -604,6 +615,10 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 )
             ).fetchall()
         return senders_from_user_meta(meta for (meta,) in rows)
+
+    def list_tool_call_ids(self, ws_id: str) -> set[str]:
+        with self._conn() as conn:
+            return tool_call_ids_on_connection(conn, ws_id)
 
     def save_messages_bulk(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
@@ -644,9 +659,9 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             )
         with self._conn() as conn:
             self._admit_bulk_import_parents(conn, ws_ids)
-            retain_attachment_refs(conn, attachment_ids)
             conn.execute(sa.insert(conversations), insert_rows)
             stamp_conversation_change(conn, ws_ids, now=now)
+            retain_attachment_refs(conn, attachment_ids)
             conn.commit()
 
     def _admit_bulk_import_parents(
@@ -680,7 +695,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             raise RuntimeError("legacy conversation append crossed workstream deletion")
 
     def _conversation_rows(
-        self, ws_id: str, limit: int | None
+        self, ws_id: str, limit: int | None, *, attachments: bool = True
     ) -> tuple[list[tuple[Any, ...]], dict[int, list[dict[str, Any]]] | None]:
         """Fetch a ws's conversation rows + resolved attachment map (shared by
         :meth:`load_messages` and :meth:`load_message_turns`). The trailing
@@ -716,11 +731,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                     .where(conversations.c.ws_id == ws_id)
                     .order_by(conversations.c.id)
                 ).fetchall()
-        attachments = self._resolve_row_attachments(rows)
+        resolved = self._resolve_row_attachments(rows) if attachments else None
         # Preserve the raw ref-list for canonical Turn/fork durability; see
         # the SQLite twin for the source-delete race this closes.
         msg_rows = [tuple(r) for r in rows]
-        return msg_rows, (attachments or None)
+        return msg_rows, (resolved or None)
 
     def load_messages(
         self,
@@ -729,10 +744,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         limit: int | None = None,
         repair: bool = True,
         include_compaction: bool = False,
+        attachments: bool = True,
     ) -> list[dict[str, Any]]:
-        msg_rows, attachments = self._conversation_rows(ws_id, limit)
+        msg_rows, resolved = self._conversation_rows(ws_id, limit, attachments=attachments)
         return _reconstruct_messages(
-            msg_rows, ws_id, attachments, repair=repair, include_compaction=include_compaction
+            msg_rows, ws_id, resolved, repair=repair, include_compaction=include_compaction
         )
 
     def load_message_turns(self, ws_id: str, *, checkpointed: bool = True) -> list[Turn]:
@@ -964,7 +980,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                         "FROM workstreams w "
                         "WHERE EXISTS "
                         "  (SELECT 1 FROM conversations c WHERE c.ws_id = w.ws_id) "
-                        "AND w.state != 'creating' "
+                        "AND w.state != 'creating' AND w.parent_call_id IS NULL "
                         "ORDER BY w.updated DESC LIMIT :limit"
                     ),
                     {"limit": limit},
@@ -1091,6 +1107,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 sa.select(workstreams.c.ws_id).where(
                     workstreams.c.ws_id.like(alias_or_id + "%"),
                     workstreams.c.state != "creating",
+                    workstreams.c.parent_call_id.is_(None),
                 )
             ).fetchall()
             if len(rows) == 1:
@@ -1452,6 +1469,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         persona: str | None = None,
         fork_reservation_token: str = "",
         required_node_id: str | None = None,
+        parent_call_id: str | None = None,
     ) -> bool:
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -1479,6 +1497,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             "skill_version": skill_version,
             "kind": norm_kind,
             "parent_ws_id": norm_parent,
+            "parent_call_id": parent_call_id,
             "project_id": norm_project,
             "persona": norm_persona,
             "created": now,
@@ -1494,6 +1513,8 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             workstreams.c.ws_id
         )
         with self._conn() as conn:
+            if parent_call_id is not None:
+                admit_sub_agent_on_connection(conn, parent_ws_id, parent_call_id)
             inserted_row = conn.execute(insert_stmt).fetchone()
             inserted = inserted_row is not None
             if inserted:
@@ -1571,6 +1592,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             conditions.append(~workstreams.c.ws_id.in_(exclude_ws_ids))
 
         deleted: list[str] = []
+        ref_ids: list[str] = []
         tokenless_deleted = 0
         with self._conn() as conn:
             # Lock only the durable row at candidate admission. Publication
@@ -1612,10 +1634,15 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 ).fetchone()
                 if exact_incarnation is None:
                     continue
-                if self._delete_workstream_on_connection(conn, ws_id):
+                gone, refs = delete_workstreams_on_connection(
+                    conn, [ws_id, *lock_sub_agents_on_connection(conn, ws_id)]
+                )
+                ref_ids += refs
+                if ws_id in gone:
                     deleted.append(ws_id)
                     if not token:
                         tokenless_deleted += 1
+            release_attachment_refs(conn, ref_ids)
             conn.commit()
         if tokenless_deleted:
             log.warning(
@@ -1632,47 +1659,12 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             conn.commit()
 
     def _delete_workstream_on_connection(self, conn: Any, ws_id: str) -> bool:
-        """Delete one row and dependents inside the caller's transaction."""
-        # Refcount GC over every referenced blob (content-addressed ids are
-        # global, so a deduped blob may be shared with another workstream —
-        # decrement, don't blanket-delete by ws_id).  Blobs that hit 0 are
-        # pruned; any still referenced elsewhere survive.
-        referenced = conn.execute(
-            sa.select(conversations.c.attachments).where(
-                sa.and_(
-                    conversations.c.ws_id == ws_id,
-                    conversations.c.attachments.is_not(None),
-                )
-            )
-        ).fetchall()
-        ref_ids: list[str] = []
-        for (refs,) in referenced:
-            ref_ids.extend(_parse_attachment_refs(refs))
+        """Delete one row, its dependents and its sub-agents inside the caller's transaction."""
+        deleted, ref_ids = delete_workstreams_on_connection(
+            conn, [ws_id, *lock_sub_agents_on_connection(conn, ws_id)]
+        )
         release_attachment_refs(conn, ref_ids)
-        conn.execute(sa.delete(conversations).where(conversations.c.ws_id == ws_id))
-        conn.execute(
-            sa.delete(memory_index_snapshots).where(memory_index_snapshots.c.ws_id == ws_id)
-        )
-        conn.execute(
-            sa.delete(structured_memories).where(
-                structured_memories.c.scope == "workstream",
-                structured_memories.c.scope_id == ws_id,
-            )
-        )
-        conn.execute(sa.delete(workstream_config).where(workstream_config.c.ws_id == ws_id))
-        conn.execute(sa.delete(workstream_overrides).where(workstream_overrides.c.ws_id == ws_id))
-        # Null-out parent_ws_id on children — see sqlite sibling for rationale.
-        conn.execute(
-            sa.update(workstreams)
-            .where(workstreams.c.parent_ws_id == ws_id)
-            .values(parent_ws_id=None)
-        )
-        deleted = conn.execute(
-            sa.delete(workstreams)
-            .where(workstreams.c.ws_id == ws_id)
-            .returning(workstreams.c.ws_id)
-        ).fetchone()
-        return deleted is not None
+        return ws_id in deleted
 
     def delete_workstream(self, ws_id: str, *, lease: LeaseFence | None = None) -> bool:
         with self._conn() as conn:
@@ -1902,6 +1894,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         parent_ws_id: str | None = None,
         kind: WorkstreamKind | str | None = None,
         user_id: str | None = None,
+        include_sub_agents: bool = False,
     ) -> list[Any]:
         with self._conn() as conn:
             q = (
@@ -1940,6 +1933,8 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 q = q.where(workstreams.c.kind == WorkstreamKind(kind).value)
             if user_id is not None:
                 q = q.where(workstreams.c.user_id == user_id)
+            if not include_sub_agents:
+                q = q.where(workstreams.c.parent_call_id.is_(None))
             q = q.where(workstreams.c.state != "creating")
             return list(conn.execute(q).fetchall())
 
@@ -1957,6 +1952,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             q = (
                 sa.select(workstreams.c.state, sa.func.count())
                 .where(workstreams.c.state != "creating")
+                .where(workstreams.c.parent_call_id.is_(None))
                 .group_by(workstreams.c.state)
             )
             if parent_ws_id is not None:
@@ -1980,6 +1976,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 .select_from(workstreams)
                 .where(workstreams.c.created >= since)
                 .where(workstreams.c.state != "creating")
+                .where(workstreams.c.parent_call_id.is_(None))
             )
             if parent_ws_id is not None:
                 q = q.where(workstreams.c.parent_ws_id == parent_ws_id)
@@ -2009,10 +2006,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
         # SQL, not post-filtered in Python, so limit/offset pagination stays
         # honest — a page never silently shrinks because hidden rows were
         # fetched then dropped.
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_NOTE_EXCL_SQL
+        scope_params: dict[str, Any] = {"own_ws": exclude_ws_id or ""}
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
-        scope_params: dict[str, Any] = {"scope_user": user_id} if user_id is not None else {}
+            scope_params["scope_user"] = user_id
         if exclude_ws_id is not None:
             scope_sql += _HISTORY_EXCL_SQL
             # exclude_after=None → never compacted → the whole ws is live
@@ -2025,14 +2023,19 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
             # _FTS_INPUT_CAP_CHARS — so a single giant row (multi-MB tool
             # dumps exist) cannot trip PostgreSQL's 1MB tsvector limit and
             # abort every search; oversized rows stay findable by their head.
+            # Parsing is nearly all of the cost, and sub-agents can hold most
+            # of the text.  The CASE leaves hidden rows out before that; as a
+            # NOT EXISTS, the planner puts it after the text.
             try:
                 return list(
                     conn.execute(
                         sa.text(
                             "SELECT c.timestamp, c.ws_id, c.role, c.content, c.tool_name "
                             "FROM conversations c "
-                            "WHERE to_tsvector('english', left(COALESCE(c.content, ''), :fts_cap)) "
-                            "   @@ plainto_tsquery('english', :query) "
+                            "LEFT JOIN workstreams w_hidden ON w_hidden.ws_id = c.ws_id "
+                            f"WHERE CASE WHEN {_HISTORY_HIDDEN_ROW_SQL} THEN false "
+                            "ELSE to_tsvector('english', left(COALESCE(c.content, ''), :fts_cap)) "
+                            "   @@ plainto_tsquery('english', :query) END "
                             # Exclude compaction-checkpoint markers (resume-only
                             # summary artifacts); IS DISTINCT FROM is NULL-safe so
                             # normal rows (_source NULL) are not dropped.
@@ -2065,6 +2068,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                             "SELECT c.timestamp, c.ws_id, c.role, c.content, c.tool_name "
                             "FROM conversations c WHERE c.content ILIKE :pattern "
                             "AND c._source IS DISTINCT FROM :compaction_source "
+                            + _HISTORY_HIDDEN_EXCL_SQL
                             + scope_sql
                             + "ORDER BY c.timestamp DESC LIMIT :limit OFFSET :offset"
                         ),
@@ -2080,10 +2084,11 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
 
     def search_history_recent(self, limit: int = 20, *, user_id: str | None = None) -> list[Any]:
         capped = min(limit, 100)
-        scope_sql = _HISTORY_CREATING_EXCL_SQL
+        scope_sql = _HISTORY_HIDDEN_EXCL_SQL + _HISTORY_NOTE_EXCL_SQL
+        scope_params = {"own_ws": ""}
         if user_id is not None:
             scope_sql += _HISTORY_SCOPE_SQL
-        scope_params = {"scope_user": user_id} if user_id is not None else {}
+            scope_params["scope_user"] = user_id
         with self._conn() as conn:
             return list(
                 conn.execute(
@@ -4540,6 +4545,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                     workstreams.c.project_id,
                     workstreams.c.persona,
                     workstreams.c.required_node_id,
+                    workstreams.c.parent_call_id,
                     live_lease_node_id("postgresql"),
                 ).where(workstreams.c.ws_id.in_(clean))
             ).fetchall()
@@ -4561,8 +4567,9 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 "project_id": r[13],
                 "persona": r[14],
                 "required_node_id": r[15],
+                "parent_call_id": r[16],
                 # Owner-lease routing hint: the live holder's node, or None.
-                "lease_node_id": r[16],
+                "lease_node_id": r[17],
             }
             out[r[0]] = item
         return out
@@ -6748,6 +6755,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 .where(
                     workstreams.c.project_id == project_id,
                     workstreams.c.state != "creating",
+                    workstreams.c.parent_call_id.is_(None),
                 )
                 .order_by(workstreams.c.updated.desc())
             ).fetchall()
@@ -6776,6 +6784,7 @@ class PostgreSQLBackend(_KeyedAttachmentSaveWrappers):
                 )
                 .where(
                     workstreams.c.project_id == project_id,
+                    workstreams.c.parent_call_id.is_(None),
                     conversations.c.attachments.is_not(None),
                 )
                 .order_by(conversations.c.id)

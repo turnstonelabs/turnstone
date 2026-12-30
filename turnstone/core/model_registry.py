@@ -7,7 +7,9 @@ creation time or switch mid-session.
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
+import ssl
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
 
 from turnstone.core.admission import ModelAdmission
 from turnstone.core.config import load_config
+from turnstone.core.http_failures import find_tls_error
 from turnstone.core.http_headers import HeaderValueError, checked_header_value
 from turnstone.core.log import get_logger
 from turnstone.core.providers import (
@@ -1636,6 +1639,30 @@ def _resolve_context_windows(
     return configs
 
 
+@functools.lru_cache(maxsize=256)
+def _warn_borrowed_row_once(model: str) -> None:
+    """Name an ``anthropic`` model that has no capability row of its own.
+
+    Such a model works, on the row of an older release or on the default row, so
+    the gap is easy to miss.  Once per name and process: the registry loads again
+    on every Sync and secret refresh.
+    """
+    from turnstone.core.providers._anthropic import borrowed_capability_row
+
+    row = borrowed_capability_row(model)
+    if row is not None:
+        log.warning(
+            "model_registry.borrowed_capability_row",
+            model=model,
+            capability_row=row,
+            hint=(
+                "this model has no capability row of its own, and the limits and request settings "
+                "of the one it borrows may not fit: check the context window and the capabilities "
+                "in its definition, or upgrade if a newer release has a row for it"
+            ),
+        )
+
+
 def load_model_registry(
     base_url: str = "",
     api_key: str = "",
@@ -1648,6 +1675,7 @@ def load_model_registry(
     detect_context_windows: bool = False,
     prior: Mapping[str, ModelConfig] | None = None,
     keep_refused: Mapping[str, ModelConfig] | None = None,
+    max_tokens: int | None = None,
     reprobe_known_windows: bool = True,
 ) -> ModelRegistry:
     """Build a ModelRegistry from CLI args, ``config.toml``, and database.
@@ -1682,6 +1710,12 @@ def load_model_registry(
     node boots and registers with no models yet, to be configured live via the
     admin panel.  The CLI leaves it False — a REPL with no model is unusable
     and there's no live panel to fix it.
+
+    ``max_tokens``: the CLI's ``--max-tokens``. The CLI has no stored settings,
+    so this stands in for ``model.max_tokens``: it is the reply limit of every
+    entry that sets none of its own, the synthesized ``"default"`` included, and
+    the framework's own calls on such a model (the judges) take the limit of
+    the session's turns. The server passes none.
 
     ``context_window``: the CLI's bootstrap window. It sizes the synthesized
     ``"default"`` entry and, when non-zero, every
@@ -2033,6 +2067,15 @@ def load_model_registry(
         )
         defined.setdefault("default", serves_chat({}, model))
 
+    if max_tokens is not None:
+        # The CLI has no stored settings: its limit stands in for ``model.max_tokens`` on
+        # every definition that sets none of its own.
+        from dataclasses import replace
+
+        for name, definition in list(configs.items()):
+            if definition.max_tokens is None:
+                configs[name] = replace(definition, max_tokens=max_tokens)
+
     # A database row recorded as skipped is of no consequence when config.toml
     # serves the alias; only aliases that are really absent count.
     for alias in configs:
@@ -2125,6 +2168,10 @@ def load_model_registry(
             skipped_aliases=skipped_aliases,
             retryable_skips=retryable_skips,
         )
+
+    for definition in configs.values():
+        if definition.provider == "anthropic":
+            _warn_borrowed_row_once(definition.model)
 
     configs = _resolve_context_windows(
         configs,
@@ -2407,7 +2454,18 @@ def probe_model_endpoint(
                 result, inspect_obj, inspect_id, base_url, static_table=static_table
             )
     except Exception as exc:
-        err_msg = str(exc)
+        # SDKs can replace the TLS verdict with "Connection error." Only surface
+        # the certificate verifier's diagnostic, never the raw transport chain.
+        tls = find_tls_error(exc)
+        if isinstance(tls, ssl.SSLCertVerificationError):
+            reason = getattr(tls, "verify_message", "")
+            detail = f" ({reason})" if reason else ""
+            err_msg = (
+                f"TLS certificate verification failed{detail}. "
+                "Check the endpoint hostname and the CA certificates trusted by Turnstone."
+            )
+        else:
+            err_msg = str(exc)
         if len(err_msg) > 500:
             err_msg = err_msg[:500] + "..."
         result["error"] = err_msg

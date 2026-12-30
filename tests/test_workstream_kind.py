@@ -353,8 +353,6 @@ def test_chatsession_coordinator_kind_excludes_interactive_tools(tmp_db):
     assert "edit_file" not in names
     # Memory is intentionally exposed — see docstring.
     assert "memory" in names
-    # Sub-agent tool list is zeroed for coordinators.
-    assert sess._task_tools == []
 
 
 def _null_ui():
@@ -415,7 +413,6 @@ def test_chatsession_coordinator_mcp_keyed_on_client_presence(tmp_db):
     names = {t["function"]["name"] for t in sess._tools}
     assert "mcp__foo__bar" not in names
     assert "spawn_workstream" in names
-    assert sess._task_tools == []
 
     # Cell (b): client present → merged surface + ALL THREE listeners +
     # the creator's pools primed (full parity with interactive).
@@ -425,7 +422,6 @@ def test_chatsession_coordinator_mcp_keyed_on_client_presence(tmp_db):
     names = {t["function"]["name"] for t in sess._tools}
     assert "mcp__foo__bar" in names
     assert "spawn_workstream" in names  # base is additive, never replaced
-    assert sess._task_tools == []  # coordinators have no task-agent lane
     mcp_client.add_listener.assert_called_once()
     assert mcp_client.add_listener.call_args.kwargs.get("user_id") == "user-1"
     mcp_client.add_resource_listener.assert_called_once()
@@ -466,7 +462,6 @@ def test_coordinator_catalog_change_rebuilds_merged_tools(tmp_db):
     assert "mcp__foo__baz" in names
     assert "mcp__foo__bar" not in names  # fresh merge, not accretion
     assert "spawn_workstream" in names  # base survives every rebuild
-    assert sess._task_tools == []
 
 
 def test_coordinator_construction_race_converges_post_snapshot_change(tmp_db):
@@ -555,8 +550,7 @@ def test_coordinator_read_resource_use_prompt_on_wire_and_approval(tmp_db):
     client whose counts are zero (the _without_tool gate keys on client
     presence AND per-user catalog count).  Base-list membership is
     asserted separately — both tools sit in COORDINATOR_TOOLS
-    unconditionally.  Approval: needs_approval preserved
-    (auto_approve:false)."""
+    unconditionally.  Approval: needs_approval preserved."""
     mcp_client = _mcp_client_mock()
     # Explicit integers: a bare MagicMock return is truthy, which would
     # let the present-cell pass without the count gate ever working.

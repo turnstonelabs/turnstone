@@ -521,6 +521,11 @@ export interface WorkstreamCounts {
   error?: number;
 }
 
+export interface SubAgentLoad {
+  running: number;
+  max: number;
+}
+
 export interface McpStatus {
   servers: number;
   resources: number;
@@ -533,6 +538,8 @@ export interface HealthResponse {
   uptime_seconds?: number;
   model?: string;
   workstreams?: WorkstreamCounts;
+  /** The load of sub-agents, which `workstreams` doesn't count. */
+  sub_agents?: SubAgentLoad | null;
   backend?: BackendStatus | null;
   mcp?: McpStatus | null;
 }
@@ -577,7 +584,8 @@ export interface ClusterNodeInfo {
   total_tokens: number;
   started: number;
   reachable: boolean;
-  health: Record<string, string>;
+  reachable_reason: string;
+  health: Record<string, unknown>;
   version: string;
 }
 
@@ -612,9 +620,11 @@ export interface ClusterWorkstreamsResponse {
 export interface NodeDetailResponse {
   node_id: string;
   server_url: string;
-  health: Record<string, string>;
+  health: Record<string, unknown>;
   workstreams: ClusterWorkstreamInfo[];
   aggregate: ClusterAggregate;
+  reachable: boolean;
+  reachable_reason: string;
 }
 
 export interface ClusterSnapshotNode {
@@ -622,8 +632,10 @@ export interface ClusterSnapshotNode {
   server_url: string;
   max_ws: number;
   reachable: boolean;
+  reachable_reason: string;
   version: string;
-  health: Record<string, string>;
+  /** The node's `/health` body: nested objects (`backend`, `default_model`) as well as strings. */
+  health: Record<string, unknown>;
   aggregate: Record<string, number>;
   workstreams: ClusterWorkstreamInfo[];
 }
@@ -1039,10 +1051,10 @@ export interface MemoryIndexHealthResponse {
 
 // -- Console API: MCP Servers -----------------------------------------------
 
-/** A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema. */
+/** A tool a server lists that its catalog leaves out. */
 export interface McpSkippedTool {
   name: string;
-  /** The field of the input schema that is wrong, and what is wrong with it. */
+  /** What is wrong with the input schema, and in which field, or with the name. */
   reason: string;
 }
 

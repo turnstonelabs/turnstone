@@ -80,28 +80,20 @@ def test_product_backoff_uses_elapsed_time_and_rechecks_cancellation(
         assert sleeps == [0.05]
 
 
-def _call(session, caller):
-    turns = [Turn.system("Finish the delegated work."), Turn.user("Continue.")]
-    if caller == "utility":
-        return session._utility_completion(turns).content
-    session.agent_max_turns = 0 if caller == "final" else 2
-    return session._run_agent(
-        turns,
-        label="task",
-        tools=[],
-    )
+def _complete(session):
+    """A product call: one that recovers on its own from a lost or empty reply."""
+    return session._utility_completion([Turn.user("Continue.")]).content
 
 
-@pytest.mark.parametrize("caller", ["utility", "task", "final"])
 @pytest.mark.parametrize("family", ["openai-compatible", "openai", "anthropic-compatible"])
-def test_product_recovery_accounts_rejected_and_accepted_sdk_attempts(tmp_db, caller, family):
+def test_product_recovery_accounts_rejected_and_accepted_sdk_attempts(tmp_db, family):
     with scripted_session(WorkstreamKind.INTERACTIVE, ["separate", "answer"], family=family) as (
         session,
         ui,
         requests,
     ):
         with patch.object(session, "_record_aux_usage") as usage:
-            assert _call(session, caller) == "The work is complete."
+            assert _complete(session) == "The work is complete."
         assert len(requests) == 2
         assert requests[0] == requests[1]
         assert usage.call_count == 2
@@ -111,15 +103,14 @@ def test_product_recovery_accounts_rejected_and_accepted_sdk_attempts(tmp_db, ca
         assert session._last_usage is None
 
 
-@pytest.mark.parametrize("caller", ["utility", "task", "final"])
 @pytest.mark.parametrize(
     "shapes",
     [["empty"] * 3, ["death"] * 3, ["empty", "death", "empty"], ["death", "empty", "death"]],
 )
-def test_product_failures_share_one_allowance(tmp_db, caller, shapes):
+def test_product_failures_share_one_allowance(tmp_db, shapes):
     with scripted_session(WorkstreamKind.INTERACTIVE, shapes) as (session, ui, requests):
         with patch.object(session, "_record_aux_usage") as usage, pytest.raises(RuntimeError):
-            _call(session, caller)
+            _complete(session)
         assert len(requests) == 3
         assert usage.call_count == shapes.count("empty")
         assert not any("done]" in str(event) for event in ui.events)
@@ -157,7 +148,7 @@ def test_observer_fault_is_local_even_when_named_like_a_transport_error(tmp_db):
             patch.object(session, "_record_aux_usage", side_effect=fault) as usage,
             pytest.raises(ModelTurnLocalError) as failure,
         ):
-            _call(session, "task")
+            _complete(session)
         assert failure.value.__cause__ is fault
         assert usage.call_count == 1
         assert len(requests) == 1
@@ -367,7 +358,7 @@ def test_raw_default_still_returns_empty_for_excluded_callers(tmp_db):
 def test_rejected_diagnostics_keep_counts_without_reasoning_payload(tmp_db, caplog):
     with scripted_session(WorkstreamKind.INTERACTIVE, ["separate"] * 3) as (session, ui, requests):
         with pytest.raises(EmptyCompletionError) as failure:
-            _call(session, "utility")
+            _complete(session)
         assert failure.value.result.reasoning_chars == len(REASONING_SENTINEL)
         assert "model_turn.recovery_stopped" in caplog.text
         assert REASONING_SENTINEL not in caplog.text
@@ -567,8 +558,7 @@ def test_reissue_cannot_inherit_previous_requests_safe_posture(tmp_db):
         assert failure.value.native_tools_enabled is None
 
 
-@pytest.mark.parametrize("caller", ["utility", "task", "final"])
-def test_creation_failure_after_empty_cannot_restart_outer_recovery(tmp_db, caller):
+def test_creation_failure_after_empty_cannot_restart_outer_recovery(tmp_db):
     fault = APIConnectionError(request=httpx2.Request("POST", "https://example.com/v1"))
     with scripted_session(WorkstreamKind.INTERACTIVE, ["empty"]) as (session, ui, requests):
         lane = session._primary_lane()
@@ -583,29 +573,10 @@ def test_creation_failure_after_empty_cannot_restart_outer_recovery(tmp_db, call
             patch.object(lane.provider, "create_streaming", side_effect=fail_reissue) as dispatch,
             pytest.raises(APIConnectionError) as failure,
         ):
-            _call(session, caller)
+            _complete(session)
         assert failure.value is fault
         assert dispatch.call_count == 2
         assert len(requests) == 1
-
-
-@pytest.mark.parametrize("finish", ["length", "content_filter"])
-@pytest.mark.parametrize("shape", ["answer", "empty"])
-def test_final_synthesis_preserves_nonblank_output_and_guards_once(tmp_db, finish, shape):
-    with scripted_session(WorkstreamKind.INTERACTIVE, [shape], finish=finish) as (
-        session,
-        ui,
-        requests,
-    ):
-        with patch.object(
-            session, "_guard_subagent_synthesis", side_effect=lambda text, *a, **k: text
-        ) as guard:
-            output = _call(session, "final")
-        assert len(requests) == guard.call_count == 1
-        if shape == "answer":
-            assert output == "The work is complete."
-        else:
-            assert output == {"length": "(truncated)", "content_filter": "(content filter)"}[finish]
 
 
 @pytest.mark.parametrize("transport_shaped", [False, True])
@@ -630,7 +601,7 @@ def test_main_local_admission_fault_cannot_retry_or_compact(tmp_db, transport_sh
 
 @pytest.mark.parametrize("product_recovery", [False, True])
 def test_ingestion_fault_is_local_after_billing_and_capacity_release(tmp_db, product_recovery):
-    fault = RuntimeError("maximum context length exceeded in local id callback")
+    fault = RuntimeError("maximum context length exceeded in local finalization")
     seen = []
     admission = ModelAdmission("observed", limit=1)
 
@@ -638,18 +609,19 @@ def test_ingestion_fault_is_local_after_billing_and_capacity_release(tmp_db, pro
         assert admission.snapshot().in_flight == 0
         seen.append(usage)
 
-    def mint(_original):
+    def finalize(*_args, **_kwargs):
         assert len(seen) == 1
         raise fault
 
     with scripted_session(WorkstreamKind.INTERACTIVE, ["tool"]) as (session, ui, requests):
-        with pytest.raises(RuntimeError) as failure:
+        with (
+            patch("turnstone.core.model_turn.finalize_provider_blocks", side_effect=finalize),
+            pytest.raises(RuntimeError) as failure,
+        ):
             model_turn(
                 replace(session._primary_lane(), admission=admission),
                 [Turn.user("Continue")],
                 product_recovery=product_recovery,
-                mint=mint,
-                wire_id_map={},
                 on_completed=observe,
             )
         assert len(requests) == len(seen) == 1
