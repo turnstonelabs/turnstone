@@ -8911,6 +8911,12 @@ class ChatSession:
         considered — synthetic turns (wake, compaction-resume, advisory) carry
         none and stay unlabeled.
 
+        A message sent while tools ran is a ``user_interjection`` system turn.
+        The wire passes leave system turns as written, and the prompt trusts a
+        sender-label on user turns only, so its sender goes in as a plain first
+        line instead.  Doing it here also covers turns stored before the
+        workstream became shared.
+
         "Shared" is authoritative session state (``_shared_workstream`` — flipped
         once a non-owner speaks and re-derived when a worker rehydrates history).
         The per-slice sender count is only a fallback for when that state is still
@@ -8935,8 +8941,22 @@ class ChatSession:
         # would re-hit storage for every user turn on every round-trip during an
         # outage.  A shared workstream has a handful of distinct senders.
         names: dict[str, str] = {}
+
+        def _name(user_id: str) -> str:
+            if user_id not in names:
+                names[user_id] = self._resolve_display_name(user_id)
+            return names[user_id]
+
         out: list[dict[str, Any]] = []
         for m in messages:
+            if m.get("role") == "system" and m.get("_source") == "user_interjection":
+                sender = str((m.get("_source_meta") or {}).get("sender") or "").strip()
+                if sender:
+                    # One line of cleaned text: a name must not add to an operator turn.
+                    name = " ".join(self._clean_incoming_text(_name(sender)).split())
+                    m = {**m, "content": f"Sender: {name}\n{m.get('content') or ''}"}
+                out.append(m)
+                continue
             # Sender attribution is trusted only when this pass prepends it to
             # a participant user turn.  Defang the same exact marker in all other
             # text from outside first, tool output included, so a leaked session
@@ -8953,13 +8973,9 @@ class ChatSession:
             )
             sender = (m.get("_sender") or "").strip() if m.get("role") == "user" else ""
             if sender:
-                name = names.get(sender)
-                if name is None:
-                    name = self._resolve_display_name(sender)
-                    names[sender] = name
                 nm = dict(safe_message)
                 nm["content"] = _prefix_sender_label(
-                    safe_message.get("content"), name, self._sender_label_nonce
+                    safe_message.get("content"), _name(sender), self._sender_label_nonce
                 )
                 out.append(nm)
             else:
