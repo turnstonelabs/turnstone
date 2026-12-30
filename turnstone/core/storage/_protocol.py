@@ -871,6 +871,7 @@ class StorageBackend(Protocol):
         descending: bool = True,
         limit: int = SAVED_PAGE_DEFAULT_LIMIT,
         offset: int = 0,
+        view_all: bool = True,
     ) -> SavedWorkstreamPage:
         """One page of saved workstreams, plus the total across all pages.
 
@@ -890,7 +891,12 @@ class StorageBackend(Protocol):
         alias, title, name, that project name and the ws_id. ``sort`` is one
         of :data:`turnstone.core.workstream.SAVED_WORKSTREAM_SORT_KEYS`, with
         ``ws_id`` breaking ties so pages never overlap; an unknown key raises
-        ``ValueError``.
+        ``ValueError``. ``view_all`` carries the ``workstreams.view_all``
+        permission: ``True`` (the default) shows every unfiled workstream;
+        ``False`` restricts unfiled rows to the ones ``viewer`` created
+        (project-attached rows keep the project rules either way). It is
+        moot when ``viewer`` is ``None`` — the visibility predicate is
+        skipped for service-scoped callers.
 
         Each row is a dict with ``ws_id``, ``alias``, ``title``, ``name``,
         ``created``, ``updated``, ``message_count``, ``node_id``, ``state``,

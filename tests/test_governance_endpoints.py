@@ -299,11 +299,11 @@ class TestRoles:
         )
 
     def test_valid_permissions_covers_all_seeded_builtin_perms(self):
-        """Every permission migration 008/011/014/015/029/032/033/035/040/042
-        adds to a builtin role must be in ``_VALID_PERMISSIONS`` — otherwise
-        the overrides editor cannot round-trip the baseline (a perm dropped
-        from the toggle universe gets stripped to satisfy the validator,
-        producing a silent capability loss).  Caught by the manual
+        """Every permission migrations 008/011/014/015/029/032/033/035/040/042
+        and 091 add to a builtin role must be in ``_VALID_PERMISSIONS`` —
+        otherwise the overrides editor cannot round-trip the baseline (a perm
+        dropped from the toggle universe gets stripped to satisfy the
+        validator, producing a silent capability loss).  Caught by the manual
         verification run of feat/builtin-role-overrides:
         ``coordinator.trust.send`` was in the baseline but not the
         validator, so the very first Save through the overrides editor
@@ -343,6 +343,7 @@ class TestRoles:
             "files.read",
             "files.write",
             "coordinator.trust.send",
+            "workstreams.view_all",  # migration 091 — every role, builtin included
         }
         missing = sorted(seeded - _VALID_PERMISSIONS)
         assert not missing, f"perms in baseline but not _VALID_PERMISSIONS: {missing}"

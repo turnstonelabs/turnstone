@@ -154,6 +154,16 @@ def _load_user_permissions(storage: Any, user_id: str) -> set[str]:
         return set()
 
 
+# Permissions that modify what a session can SEE but never constitute
+# session-mint authority on their own.  Minting on these alone would let an
+# operator build a login-only zombie role with no action capability — the
+# same class of side-door the no-backdoor visibility rule forbids.  Keep
+# this list minimal and justify every entry here.
+# Public because the CLI provisioning gate (turnstone/admin.py) enforces
+# the same invariant at user-creation time.
+NON_AUTHORITY_PERMISSIONS = frozenset({"workstreams.view_all"})
+
+
 def _session_permissions(storage: Any, user_id: str) -> set[str] | JSONResponse:
     """Resolve current role authority before issuing or renewing a human session."""
     from starlette.responses import JSONResponse
@@ -163,7 +173,11 @@ def _session_permissions(storage: Any, user_id: str) -> set[str] | JSONResponse:
     except Exception:
         log.warning("Session permission storage unavailable for user %s", user_id, exc_info=True)
         return JSONResponse({"error": "Permission storage unavailable"}, status_code=503)
-    if not permissions:
+    # A session needs at least one ACTION authority.  Visibility modifiers
+    # (see NON_AUTHORITY_PERMISSIONS) do not count toward that, but the
+    # FULL set — modifier included — is still what gets minted, because
+    # request-time gates read the permission list from the session.
+    if not permissions - NON_AUTHORITY_PERMISSIONS:
         return JSONResponse({"error": "User has no active permissions"}, status_code=403)
     return permissions
 

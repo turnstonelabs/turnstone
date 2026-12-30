@@ -350,6 +350,7 @@ const _PERMISSION_SECTIONS = [
     permissions: [
       "workstreams.create",
       "workstreams.close",
+      "workstreams.view_all",
       "conversation.modify",
       "tools.approve",
     ],

@@ -197,6 +197,7 @@ def query_saved_workstreams(
     descending: bool,
     limit: int,
     offset: int,
+    view_all: bool = True,
 ) -> SavedWorkstreamPage:
     """Run one saved-list page and its total on *conn*.
 
@@ -291,7 +292,7 @@ def query_saved_workstreams(
     # The lookups the conditions read, for the count as much as the page.
     condition_needs: frozenset[str] = frozenset()
     if viewer is not None:
-        conditions.append(workstream_visible_predicate(dialect_name, viewer))
+        conditions.append(workstream_visible_predicate(dialect_name, viewer, view_all=view_all))
     needle = search.strip()
     if needle:
         # The fields the browser's filter matched, joined the same way. Each

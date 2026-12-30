@@ -68,8 +68,14 @@ def cascade(storage_backend):
         try:
             with TestClient(app) as client:
                 # An authorized operator can stop another owner's coordinator.
+                # ``workstreams.view_all`` matches the post-migration-091 default
+                # (every role holds it); without it, exclusive mode would hide the
+                # unfiled coordinator from a non-creator operator.
                 client.headers.update(
-                    {"X-Test-User": "operator", "X-Test-Perms": "admin.coordinator"}
+                    {
+                        "X-Test-User": "operator",
+                        "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+                    }
                 )
                 yield SimpleNamespace(
                     storage=storage_backend,
@@ -288,7 +294,7 @@ def test_stop_response_is_sent_before_child_http_finishes(cascade, monkeypatch):
                 "auth_result": AuthResult(
                     user_id="operator",
                     scopes=frozenset({"read", "write", "approve"}),
-                    permissions=frozenset({"admin.coordinator"}),
+                    permissions=frozenset({"admin.coordinator", "workstreams.view_all"}),
                     token_source="test",
                 )
             },

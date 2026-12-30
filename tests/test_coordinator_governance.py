@@ -101,10 +101,10 @@ def _make_session_mock(*, trust_send: bool = False, revoked: frozenset[str] = fr
     return session, state
 
 
-_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"}
+_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
 _TRUST_HEADERS = {
     "X-Test-User": "user-1",
-    "X-Test-Perms": "admin.coordinator,coordinator.trust.send",
+    "X-Test-Perms": "admin.coordinator,coordinator.trust.send,workstreams.view_all",
 }
 
 
@@ -237,7 +237,9 @@ def test_trust_toggle_service_token_with_permission_succeeds(storage):
         storage,
         mgr,
         user_id="svc-user",
-        permissions=frozenset({"admin.coordinator", "coordinator.trust.send"}),
+        permissions=frozenset(
+            {"admin.coordinator", "coordinator.trust.send", "workstreams.view_all"}
+        ),
     )
     resp = client.post(
         f"/v1/api/workstreams/{coord.id}/trust",
@@ -328,7 +330,7 @@ def test_trust_toggle_cluster_wide_access(storage):
         json={"send": True},
         headers={
             "X-Test-User": "user-other",
-            "X-Test-Perms": "admin.coordinator,coordinator.trust.send",
+            "X-Test-Perms": "admin.coordinator,coordinator.trust.send,workstreams.view_all",
         },
     )
     assert resp.status_code == 200

@@ -29,7 +29,7 @@ from turnstone.console.coordinator_client import CoordinatorClient
 from turnstone.console.server import coordinator_close_all_children
 from turnstone.core.child_event_bus import ChildEventBus
 
-_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"}
+_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
 
 
 def _make_client(storage, *, coord_mgr, alias="my-model", registry=None) -> TestClient:
@@ -288,7 +288,10 @@ def discovery(storage):
         try:
             with _make_client(storage, coord_mgr=mgr, registry=_fake_registry()) as client:
                 client.headers.update(
-                    {"X-Test-User": "operator", "X-Test-Perms": "admin.coordinator"}
+                    {
+                        "X-Test-User": "operator",
+                        "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+                    }
                 )
                 yield SimpleNamespace(
                     storage=storage,

@@ -103,7 +103,10 @@ def _seed_workstream(
 # ---------------------------------------------------------------------------
 
 
-_ADMIN_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.cluster.inspect"}
+_ADMIN_HEADERS = {
+    "X-Test-User": "user-1",
+    "X-Test-Perms": "admin.cluster.inspect,workstreams.view_all",
+}
 _OWNER_HEADERS = _ADMIN_HEADERS  # same caller; permission grants inspect
 
 
@@ -171,9 +174,11 @@ def test_bulk_live_admin_bypass_returns_live(storage):
         "/v1/api/cluster/ws/live?ids=" + ws.id,
         headers={
             "X-Test-User": "user-1",
-            # admin.users grants the _is_admin bypass in addition to
-            # admin.cluster.inspect for the endpoint itself.
-            "X-Test-Perms": "admin.cluster.inspect,admin.users",
+            # admin.users still gates the surface's admin affordances, but
+            # unfiled-row visibility is the single truth of
+            # workstreams.view_all — asked for explicitly, never implied
+            # (the no-backdoor rule).
+            "X-Test-Perms": "admin.cluster.inspect,admin.users,workstreams.view_all",
         },
     )
     assert resp.status_code == 200
@@ -192,7 +197,10 @@ def test_bulk_live_cluster_wide_visibility(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage))
     resp = client.get(
         f"/v1/api/cluster/ws/live?ids={ws_id}",
-        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.cluster.inspect"},
+        headers={
+            "X-Test-User": "user-1",
+            "X-Test-Perms": "admin.cluster.inspect,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     body = resp.json()
@@ -337,7 +345,12 @@ def test_bulk_live_coordinator_row_includes_pending_approval_details(storage):
 # ---------------------------------------------------------------------------
 
 
-_METRICS_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"}
+_METRICS_HEADERS = {
+    "X-Test-User": "user-1",
+    # Trusted-team baseline: admin.coordinator WITH the explicit
+    # workstreams.view_all grant - no backdoor implies it.
+    "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+}
 
 
 def test_metrics_requires_permission(storage):
@@ -469,7 +482,10 @@ def test_metrics_cluster_wide_aggregates(storage):
     for caller in ("alice", "bob", "admin-1"):
         resp = client.get(
             f"/v1/api/workstreams/{ws.id}/metrics",
-            headers={"X-Test-User": caller, "X-Test-Perms": "admin.coordinator"},
+            headers={
+                "X-Test-User": caller,
+                "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+            },
         )
         assert resp.status_code == 200, caller
         body = resp.json()

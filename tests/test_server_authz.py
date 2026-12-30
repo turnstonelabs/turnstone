@@ -29,7 +29,13 @@ _TEST_JWT_SECRET = "test-jwt-secret-minimum-32-chars!"
 # turning every existing test into a re-authorization round.  Tests
 # negating these gates pass ``permissions=frozenset()`` explicitly.
 _DEFAULT_TEST_PERMS = frozenset(
-    {"workstreams.create", "workstreams.close", "tools.approve", "conversation.modify"}
+    {
+        "workstreams.create",
+        "workstreams.close",
+        "workstreams.view_all",
+        "tools.approve",
+        "conversation.modify",
+    }
 )
 
 

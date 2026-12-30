@@ -4547,7 +4547,14 @@ async def _saved_page_response(kinds: list[WorkstreamKind], request: Request) ->
     storage = getattr(request.app.state, "auth_storage", None)
     if storage is None:
         return JSONResponse({"error": "Saved sessions unavailable"}, status_code=503)
-    viewer = WorkstreamProjectVisibility.for_request(request).viewer
+    # One visibility instance drives both halves of the rule: the viewer id
+    # for the project-grant SQL, and ``view_all`` for the exclusive-mode flag
+    # (unfiled workstreams are the caller's alone unless they hold
+    # ``workstreams.view_all``).  Bypass (service scope) leaves viewer None,
+    # so the SQL visibility predicate is skipped entirely and view_all is moot.
+    visibility = WorkstreamProjectVisibility.for_request(request)
+    viewer = visibility.viewer
+    view_all = visibility.view_all
     # Search and sort read project names only for a caller who may list them:
     # the gate of GET /v1/api/projects, where the dashboards get the names.
     project_names = require_permission(request, "project.read") is None
@@ -4562,6 +4569,7 @@ async def _saved_page_response(kinds: list[WorkstreamKind], request: Request) ->
             descending=query.descending,
             limit=query.limit,
             offset=query.offset,
+            view_all=view_all,
         )
     except Exception:
         log.warning("ws.saved.query_failed kinds=%s", [kind.value for kind in kinds], exc_info=True)
