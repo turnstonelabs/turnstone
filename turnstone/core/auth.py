@@ -394,6 +394,11 @@ class WorkstreamProjectVisibility:
       conversation's creator, which :meth:`row_visible` looks up.
     * A storage failure while resolving a project fails closed (treated
       as private-and-not-a-member) rather than leaking on a blip.
+    * ``view_all=False`` (the caller lacks ``workstreams.view_all``):
+      a workstream with no project link is visible only to its creator —
+      the trusted-team default is off for that principal. Rows attached
+      to a project keep the project rules above unchanged, and the
+      creator always sees their own workstream regardless.
 
     Project rows and membership verdicts are memoized per instance —
     construct one per request/connection, not per row.
@@ -404,10 +409,18 @@ class WorkstreamProjectVisibility:
     them in step.
     """
 
-    def __init__(self, user_id: str, *, bypass: bool = False, storage: Any = None) -> None:
+    def __init__(
+        self,
+        user_id: str,
+        *,
+        bypass: bool = False,
+        storage: Any = None,
+        view_all: bool = True,
+    ) -> None:
         self._user_id = user_id or ""
         self._bypass = bypass
         self._storage = storage
+        self._view_all = view_all
         self._projects: dict[str, dict[str, Any] | None] = {}
         self._member: dict[str, bool] = {}
 
@@ -425,7 +438,16 @@ class WorkstreamProjectVisibility:
         auth: AuthResult | None = getattr(getattr(request, "state", None), "auth_result", None)
         uid = str(getattr(auth, "user_id", "") or "")
         bypass = bool(auth is not None and auth.has_scope("service"))
-        return cls(uid, bypass=bypass, storage=storage)
+        # ``workstreams.view_all`` absent → exclusive mode: unfiled
+        # workstreams are visible only to their creators.  Read
+        # defensively (same getattr style as the lines above) so a
+        # hand-rolled auth double without the method still builds.
+        view_all = bool(
+            auth is not None
+            and bool(getattr(auth, "has_permission", None))
+            and auth.has_permission("workstreams.view_all")
+        )
+        return cls(uid, bypass=bypass, storage=storage, view_all=view_all)
 
     @property
     def bypass(self) -> bool:
@@ -433,6 +455,15 @@ class WorkstreamProjectVisibility:
         callers that transform payloads (not just drop rows) use this to
         leave them untouched."""
         return self._bypass
+
+    @property
+    def view_all(self) -> bool:
+        """True when this principal keeps the trusted-team default — sees
+        every unfiled workstream (``workstreams.view_all`` held, or a
+        service-scope bypass).  False restricts unfiled workstreams to
+        their creators; project-attached rows keep the project rules
+        either way."""
+        return self._view_all
 
     @property
     def viewer(self) -> str | None:
@@ -492,17 +523,24 @@ class WorkstreamProjectVisibility:
         """
         if self._bypass:
             return True
+        # The workstream's own creator always sees it — including inside
+        # a private project (the pre-existing rule; moved ahead of the
+        # project-link checks so the exclusive branch below can rely on
+        # it having answered for unfiled rows).
+        if ws_owner and ws_owner == self._user_id:
+            return True
         # Only a real string can name a project — anything else (None,
         # a test double, a corrupted row) means "no project link", not
         # "private". Keeps the undetermined/fail-closed branch for
         # genuine lookup failures rather than type noise.
         if not project_id or not isinstance(project_id, str):
-            return True
+            # Exclusive mode: no project link means no project rule to
+            # fall through to — an unfiled workstream is visible only to
+            # its creator, which the check above has just answered for.
+            return self._view_all
         pid = project_id.strip()
         if not pid:
-            return True
-        if ws_owner and ws_owner == self._user_id:
-            return True
+            return self._view_all
         try:
             project = self._project(pid)
             if project is None:

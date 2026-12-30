@@ -121,7 +121,9 @@ def _project_grants(project: sa.FromClause, viewer: str) -> sa.ColumnElement[boo
     return sa.or_(public, project.c.owner_id == viewer, _member(project, viewer))
 
 
-def workstream_visible_predicate(dialect_name: str, viewer: str) -> sa.ColumnElement[bool]:
+def workstream_visible_predicate(
+    dialect_name: str, viewer: str, *, view_all: bool = True
+) -> sa.ColumnElement[bool]:
     """Rows of ``workstreams`` that *viewer* may see, as a SQL predicate.
 
     Mirrors ``WorkstreamProjectVisibility(viewer).ws_visible`` for a viewer
@@ -130,6 +132,12 @@ def workstream_visible_predicate(dialect_name: str, viewer: str) -> sa.ColumnEle
     workstream; otherwise the linked project must grant access. An empty
     *viewer* is anonymous and never matches an owner.
 
+    ``view_all=False`` (the caller lacks ``workstreams.view_all``): an
+    unfiled workstream is visible only to its creator — the owner clause
+    below. The dangling-link rule is unchanged, so the "no such project"
+    test must exclude the empty link explicitly or it would keep matching
+    unfiled rows too.
+
     Neither project test refers to the workstream row, so the database works
     each out once per statement instead of once per row. ``NOT IN`` reads as
     "no such project" because project ids are never NULL and neither is the
@@ -137,11 +145,28 @@ def workstream_visible_predicate(dialect_name: str, viewer: str) -> sa.ColumnEle
     """
     project_id = _trim(dialect_name, sa.func.coalesce(workstreams.c.project_id, ""))
     linked = projects.alias("visible_project")
-    clauses: list[sa.ColumnElement[bool]] = [
-        project_id == "",
-        project_id.not_in(sa.select(linked.c.project_id)),
-        project_id.in_(sa.select(linked.c.project_id).where(_project_grants(linked, viewer))),
-    ]
+    # The two id-lists the clauses test membership against. Each is computed
+    # once per statement by the database, not once per row.
+    all_project_ids = sa.select(linked.c.project_id)
+    granted_project_ids = sa.select(linked.c.project_id).where(_project_grants(linked, viewer))
+
+    clauses: list[sa.ColumnElement[bool]] = []
+    if view_all:
+        # (1) unfiled: no project link -> visible to everyone (trusted team).
+        clauses.append(project_id == "")
+        # (2) dangling: the link names a project that no longer exists ->
+        #     visible.  This also matches unfiled rows ("" is not in the list
+        #     either), which is fine while (1) is present.
+        clauses.append(project_id.not_in(all_project_ids))
+    else:
+        # (2') exclusive: unfiled rows belong to their creator alone (answered
+        #     by (4) below), so (1) is dropped and (2) narrows to TRUE dangling
+        #     only — without the != "" guard it would keep matching unfiled rows.
+        clauses.append(sa.and_(project_id != "", project_id.not_in(all_project_ids)))
+    # (3) granted: the link names a project this viewer may see.  Unchanged.
+    clauses.append(project_id.in_(granted_project_ids))
+    # (4) own row: the creator always sees their own workstream.  Guarded so
+    #     anonymous ("") never matches rows whose creator is also "".
     if viewer:
         clauses.append(workstreams.c.user_id == viewer)
     return sa.or_(*clauses)
