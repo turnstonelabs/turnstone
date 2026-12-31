@@ -655,10 +655,22 @@ function _submitRoleShelf() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ grant: grant, revoke: revoke }),
       };
-      // Builtin roles only carry a baseline here; the custom-role branch
-      // below compares against the role's current effective set instead.
       // True = confirm modal shown; the save is deferred to its callback.
-      if (_confirmCoordinatorVisibilityTrade(revoke, baselineSet, url, fetchOpts))
+      // Both branches answer "does admin.coordinator survive this edit?" the
+      // same way — against the post-edit selection, which is what the role
+      // will hold.  A builtin must NOT answer from baselineSet: overrides
+      // that GRANT admin.coordinator leave the shipped `permissions` column
+      // untouched, so the baseline says "no coordinator" for a role that
+      // plainly has one, and the warning never fires.
+      if (
+        _confirmCoordinatorVisibilityTrade(
+          revoke,
+          null,
+          url,
+          fetchOpts,
+          selected,
+        )
+      )
         return;
     } else {
       const perms = _collectPermCheckboxes("role");
@@ -702,12 +714,18 @@ function _submitRoleShelf() {
 // advisory — the server applies whatever the operator confirms.
 //
 //   revoked   permissions leaving the role's set in this edit
-//   before    the role's pre-edit permission set (builtin baseline, or the
-//             current effective set for custom roles) — used to answer
-//             "does admin.coordinator survive the edit?"
-//   after     the post-edit set, only passed for custom roles (builtin
-//             after-state = before − revoked + granted, and the caller's
-//             baselineSet already answers the question for builtins)
+//   before    the role's pre-edit permission set — read ONLY when `after` is
+//             omitted
+//   after     the post-edit permission set, i.e. what the role will hold.
+//             BOTH callers supply it: custom roles pass the rendered
+//             selection, builtins pass their own toggle selection.
+//             It must be an EFFECTIVE set, never a builtin's baseline
+//             column: an override that GRANTS admin.coordinator leaves the
+//             shipped `permissions` untouched, so a baseline-derived answer
+//             reads "no coordinator" for a role that plainly has one and
+//             skips the warning for exactly the role that needs it.  Note
+//             the toggles cannot supply a pre-edit set either — by submit
+//             time `.checked` already holds the operator's edit.
 //
 // When after is null the coordinator test reads `before`; when supplied it
 // reads `after` (an operator may also be REMOVING coordinator in the same

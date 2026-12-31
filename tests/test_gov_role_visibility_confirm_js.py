@@ -9,6 +9,7 @@ before saving that exact trade; every other edit saves straight away.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from tests._js_harness_helpers import extract_braced, node_skip, run_node_source
@@ -134,5 +135,107 @@ assert.equal(
 assert.equal(_confirmCoordinatorVisibilityTrade([], {"admin.coordinator": true}, "/u", {}), false);
 assert.equal(modals.length, 0);
 assert.equal(saves.length, 0);
+"""
+    )
+
+
+# --- The builtin call site -------------------------------------------------
+#
+# The guard above is correct on its own; the defect it once masked was in the
+# BUILTIN branch of _submitRoleShelf, which answered "does admin.coordinator
+# survive?" from the role's shipped `permissions` column.  A builtin whose
+# override layer GRANTS admin.coordinator keeps that column untouched, so the
+# column reads "no coordinator" for a role that plainly has one and the
+# confirm never fired — seen live on builtin-operator.  The custom-role branch
+# was already correct, which is why a custom role reproduced the modal and the
+# builtin did not.  These tests pin the call site, not just the guard.
+
+_BUILTIN_SIGNATURE = "const isBuiltin = shelf.dataset.builtin === \"1\";"
+
+# The rendered selection is what the role WILL hold; the shipped column is not.
+_BUILTIN_CALL = re.compile(
+    r"_confirmCoordinatorVisibilityTrade\(\s*revoke,\s*null,\s*url,\s*fetchOpts,\s*selected,\s*\)",
+)
+
+
+def test_builtin_call_site_answers_from_the_post_edit_selection() -> None:
+    """The builtin branch must pass its toggle selection as ``after``.
+
+    Passing ``baselineSet`` (or nothing) as the coordinator answer is the
+    regression: overrides that grant admin.coordinator never touch the
+    shipped column, so the baseline cannot see them.
+    """
+    src = _GOV.read_text()
+    assert _BUILTIN_SIGNATURE in src, "the builtin branch moved — update this pin"
+    assert _BUILTIN_CALL.search(src), (
+        "the builtin confirm must be called as "
+        "_confirmCoordinatorVisibilityTrade(revoke, null, url, fetchOpts, selected) "
+        "— answering from baselineSet re-introduces the bug where a builtin "
+        "that GRANTS admin.coordinator via overrides never confirms"
+    )
+    # The baseline set may still drive the grant/revoke DIFF (it must — the
+    # server takes overrides, not a whole set).  It just may not answer the
+    # coordinator question.
+    assert "_confirmCoordinatorVisibilityTrade(revoke, baselineSet" not in src, (
+        "baselineSet must not be passed as the coordinator answer"
+    )
+
+
+def test_builtin_with_granted_coordinator_confirms_the_trade() -> None:
+    """phobos's exact scenario, driven through the guard the way the builtin
+    branch now calls it.
+
+    builtin-operator: shipped column has no admin.coordinator; the override
+    layer grants it, so the editor shows it checked.  Revoking the flag must
+    still confirm, because the role really does keep coordinator.
+    """
+    _run(
+        """
+// Shipped column (what dataset.baseline holds) — no coordinator anywhere.
+const baselineSet = {read: true, write: true, "conversation.modify": true,
+  "workstreams.view_all": true};
+// Editor state after the operator un-ticks the flag: coordinator is still on.
+const selected = ["read", "write", "conversation.modify", "admin.coordinator"];
+const shown = _confirmCoordinatorVisibilityTrade(
+  ["workstreams.view_all"],
+  null,
+  "/v1/api/admin/roles/builtin-operator/overrides",
+  {method: "PUT"},
+  selected,
+);
+assert.equal(shown, true, "a granted coordinator survives, so the trade confirms");
+assert.equal(modals.length, 1);
+assert.equal(saves.length, 0, "the save waits for the operator");
+
+// And the pre-fix answer, for the record: reading baselineSet here says "no
+// coordinator", which is why this scenario used to save silently.
+assert.equal(!baselineSet["admin.coordinator"], true,
+  "the shipped column genuinely lacks coordinator — that is the whole bug");
+assert.equal(
+  _confirmCoordinatorVisibilityTrade(
+    ["workstreams.view_all"], baselineSet, "/u", {},
+  ),
+  false,
+  "the baseline-derived answer would have skipped the warning",
+);
+"""
+    )
+
+
+def test_builtin_dropping_coordinator_in_the_same_edit_does_not_confirm() -> None:
+    """An operator removing coordinator AND the flag in one edit needs no
+    warning — the flag is moot once coordinator is gone."""
+    _run(
+        """
+const selected = ["read", "write"];  // neither coordinator nor the flag
+const shown = _confirmCoordinatorVisibilityTrade(
+  ["workstreams.view_all", "admin.coordinator"],
+  null,
+  "/v1/api/admin/roles/builtin-operator/overrides",
+  {method: "PUT"},
+  selected,
+);
+assert.equal(shown, false);
+assert.equal(modals.length, 0);
 """
     )
