@@ -20,7 +20,9 @@ from turnstone.optimizer import (
     _propose_prompt_modification,
     _propose_tool_overrides,
     _run_analyst,
+    _unwrap_prompt,
 )
+from turnstone.prompts import ClientType, SessionContext, compose_system_message
 
 _OBSERVER_SYSTEM = "You observe optimization runs and refine the optimizer system."
 
@@ -142,6 +144,59 @@ def test_proposal_model_output_fence_is_unwrapped() -> None:
         max_tokens=32_768,
     )
     assert out == "New prompt text."
+
+
+def _built_in_prompt() -> str:
+    return compose_system_message(
+        client_type=ClientType.CLI,
+        context=SessionContext(timezone="UTC", username="u"),
+        available_tools=frozenset({"bash", "read_file", "edit_file"}),
+    ).strip()
+
+
+EXAMPLE = "Do the task.\n```python\nexample()\n```\nBe precise.\n```\nlast()\n```"
+
+
+@pytest.mark.parametrize("original", [_built_in_prompt(), EXAMPLE], ids=["built-in", "example"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "{}",
+        "```\n{}\n```",
+        "```markdown\n{}\n```",
+        "```\n{}```",
+        "```\n{}",
+        "Here is the modified prompt:\n\n```\n{}\n```",
+        "Here you go:\n```\n{}\n```\nI added one pattern:\n```\nbash(command='ls')\n```\nDone.",
+    ],
+    ids=["bare", "fenced", "tagged", "inline-close", "cut", "intro", "outro-with-code"],
+)
+def test_a_prompt_keeps_its_own_code_blocks(original: str, reply: str) -> None:
+    """The rule for JSON cut the built-in prompt at its first fence, from 5,000 characters to 486."""
+    assert "```" in original
+    edited = original.replace("You ", "You always ", 1).replace("Be precise", "Be very precise")
+    out = _propose_prompt_modification(
+        client=object(),
+        model="m",
+        current_prompt=original,
+        test_cases=[],
+        iteration_result={"cases": {}},
+        history=[],
+        provider=seam_provider(reply.replace("{}", edited)),
+        max_tokens=32_768,
+    )
+    assert out == edited
+
+
+def test_a_first_code_block_does_not_replace_the_prompt() -> None:
+    original = "Find a file with search. Read it with read_file. Then edit it with edit_file."
+    edited = original + "\n```\nsearch(query='x')\n```\nThen run the tests."
+    assert _unwrap_prompt(edited, original) == edited
+
+
+@pytest.mark.parametrize("reply", ["```\n```", "```\n\n```", "Here:\n```\n```"])
+def test_an_empty_fence_is_no_prompt(reply: str) -> None:
+    assert _unwrap_prompt(reply, EXAMPLE) == ""
 
 
 @pytest.mark.parametrize(

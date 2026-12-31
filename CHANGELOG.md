@@ -11,6 +11,15 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **`turnstone-optimizer` keeps prompts that contain code blocks whole.** It took
+  the first code block in a model's reply for the new prompt, and the built-in
+  prompt has code fences of its own, so one iteration could cut it to 486
+  characters.
+
 ## [2026-12-29]
 
 ### Changed

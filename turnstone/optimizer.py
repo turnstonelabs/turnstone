@@ -230,7 +230,8 @@ Output the modified optimizer instructions only.\
 def _strip_markdown_fence(text: str) -> str:
     """Unwrap a markdown-fenced block from MODEL output.
 
-    THE fence rule, in one place: a complete ``` pair yields its innards
+    For replies whose text holds no fences of its own, such as JSON; a prompt
+    may, so it goes through :func:`_unwrap_prompt`.  A complete ``` pair yields its innards
     (discarding any prose outside the fences); an unterminated opening
     fence drops just the fence line.  Callers apply this to normalized
     model output ONLY — never to an ``or``-fallback value, which must
@@ -242,6 +243,44 @@ def _strip_markdown_fence(text: str) -> str:
     if text.startswith("```"):
         return "\n".join(text.split("\n")[1:]).strip()
     return text
+
+
+def _unwrap_prompt(text: str, original: str) -> str:
+    """Take the edited prompt out of a MODEL reply, *original* being the prompt it edited.
+
+    A prompt may hold code blocks of its own, and prose around a fenced prompt looks
+    just like a prompt around a fenced example.  So every reading of the fences is
+    compared with *original*, and the closest wins: a wrapper only adds words that
+    *original* lacks, and cutting at a prompt's own fence only loses words it has.
+    A tie goes to the innards.  Returns "" for a fence with nothing in it.
+    """
+    opening = re.search(r"^```.*\n", text, re.MULTILINE)
+    if opening is None:
+        return text
+    body = text[opening.end() :]
+    readings = [
+        body[: close.start()].strip()
+        for close in re.finditer(r"^```[ \t]*$|```\Z", body, re.MULTILINE)
+    ]
+    if opening.start() == 0:
+        # The closing fence is missing, as in a reply cut at its length limit.
+        readings.append(body.strip())
+    if not any(readings) or body.strip() == "```":
+        return ""
+    readings.append(text)
+
+    def words(prompt: str) -> list[str]:
+        return re.findall(r"\w+|[^\w\s]", prompt)
+
+    # SequenceMatcher caches what it learns about its second sequence.
+    matcher = difflib.SequenceMatcher(None, autojunk=False)
+    matcher.set_seq2(words(original))
+
+    def closeness(reading: str) -> float:
+        matcher.set_seq1(words(reading))
+        return matcher.ratio()
+
+    return max(readings, key=closeness)
 
 
 def _diversify_prompts(
@@ -471,7 +510,7 @@ def _observe_and_update_optimizer(
     # then fall back: a no-answer pass — empty, whitespace-only, or
     # fence-with-nothing — keeps the current observer system VERBATIM,
     # never wiped and never itself fence-stripped.
-    result = _strip_markdown_fence((cr.content or "").strip()) or optimizer_system
+    result = _unwrap_prompt((cr.content or "").strip(), optimizer_system) or optimizer_system
 
     # Reject degenerate outputs (>200% of input length)
     if len(result) > len(optimizer_system) * 2.0:
@@ -1052,7 +1091,7 @@ def _propose_prompt_modification(
     # fence-with-nothing — keeps the current prompt VERBATIM (reads as
     # "no changes" downstream; never an empty-prompt tree node, and the
     # fence-strip must never run on the fallback itself).
-    return _strip_markdown_fence((cr.content or "").strip()) or current_prompt
+    return _unwrap_prompt((cr.content or "").strip(), current_prompt) or current_prompt
 
 
 def _simple_diff(old: str, new: str) -> str:
