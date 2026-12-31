@@ -878,11 +878,11 @@ class TestPreviewSchedule:
     def test_at_future_echoes_the_time(self, client):
         resp = client.post(
             "/v1/api/admin/schedules/preview",
-            json={"schedule_type": "at", "at_time": "2030-01-01T12:00:00+00:00"},
+            json={"schedule_type": "at", "at_time": "2099-01-01T12:00:00+00:00"},
         )
         data = resp.json()
         assert data["valid"] is True
-        assert data["next"] == ["2030-01-01T12:00:00+00:00"]
+        assert data["next"] == ["2099-01-01T12:00:00+00:00"]
 
     def test_at_in_the_past_is_invalid(self, client):
         resp = client.post(
