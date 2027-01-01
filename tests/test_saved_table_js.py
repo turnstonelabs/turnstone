@@ -328,6 +328,27 @@ assert.equal(requests.length, 1, 'asked again once delete mode ends');
 """)
 
 
+def test_a_refresh_held_by_delete_mode_follows_a_request_still_out():
+    """The request out was sent before the change the refresh was for, so its
+    answer does not stand in for the refresh."""
+    _run(r"""
+element('del-button');
+await open(rows(0, 20), 45);
+table.load();
+const old = requests.shift();
+table.controller.start();
+table.load();  // a session closed elsewhere while rows are selected
+table.controller.cancel();
+assert.equal(requests.length, 0, 'one request is out at a time');
+await answer(rows(0, 20), 45, old);
+assert.equal(requests.length, 1, 'the refresh follows it');
+assert.equal(requests[0].url, asked());
+await answer(rows(1, 20), 44);
+assert.equal(body.children[0].dataset.wsId, 'ws-1');
+assert.equal(requests.length, 0);
+""")
+
+
 def test_a_search_settling_in_delete_mode_waits_for_it_to_end():
     _run(r"""
 element('del-button');
@@ -574,6 +595,39 @@ table.controller.start();
 click(body.children[0]);
 await deleteSelected();
 assert.equal(requests.length, 1, 'the deletion alone asks for the page again');
+"""
+    )
+
+
+def test_an_answer_from_before_a_deletion_never_brings_the_rows_back():
+    """A refresh was out when the rows were deleted and is still out when the
+    results close: the page is asked for again, and the old answer is dropped
+    whether it lands before the new one or after."""
+    _run(
+        _DELETE_DIALOG
+        + r"""
+const names = () => body.children.map(row => row.dataset.wsId);
+for (const oldLandsFirst of [true, false]) {
+  await open(rows(0, 20), 45);
+  table.load();
+  const old = requests.shift();
+  table.controller.start();
+  click(body.children[0]);
+  await deleteSelected();
+  assert.equal(requests.length, 1, 'the deletion asks again at once');
+  assert.equal(requests[0].url, asked());
+  if (oldLandsFirst) {
+    await answer(rows(0, 20), 45, old);
+    assert.equal(names().includes('ws-0'), false, 'the deleted row stays gone');
+    assert.equal(pending(), true, 'the fresh page is still on its way');
+  }
+  await answer(rows(1, 20), 44);
+  if (!oldLandsFirst) await answer(rows(0, 20), 45, old);
+  assert.deepEqual(names(), rows(1, 20).map(row => row.ws_id));
+  assert.equal(footer.textContent, 'Showing 1–20 of 44 sessions');
+  assert.equal(pending(), false);
+  assert.equal(requests.length, 0);
+}
 """
     )
 
