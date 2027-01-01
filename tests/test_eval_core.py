@@ -107,6 +107,42 @@ class TestHeadlessLaneOwnership:
         historical_call = next(turn.tool_calls[0] for turn in first_wire_turns if turn.tool_calls)
         assert historical_call.arguments == "{}"
 
+    def test_a_failed_call_does_not_mark_a_later_call_with_the_same_id(self, tmp_db):
+        from turnstone.core.model_turn import ModelTurnResult
+        from turnstone.core.trajectory import ToolCall, Turn
+        from turnstone.eval.core import HeadlessSession
+
+        session = HeadlessSession(client=MagicMock(), model="eval-model")
+        call = {"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+        result = ModelTurnResult(
+            turn=Turn.assistant(
+                "",
+                tool_calls=(ToolCall(id="call_0", name="bash", arguments="{}"),),
+            ),
+            finish_reason="tool_calls",
+            usage=None,
+            tool_calls=[call],
+            offer=tool_offer("bash"),
+        )
+        runs: list[int] = []
+
+        def execute(*args: Any, **kwargs: Any) -> tuple[list[tuple[str, str]], str]:
+            runs.append(1)
+            if len(runs) == 1:
+                session._report_tool_result("call_0", "bash", "Error: no", is_error=True)
+            return [("call_0", "output")], ""
+
+        try:
+            with (
+                patch.object(session, "_execute_tools", side_effect=execute),
+                patch("turnstone.eval.core.model_turn", side_effect=[result, result]),
+            ):
+                log = session._run_headless_loop(max_turns=2)
+        finally:
+            session.close()
+
+        assert [entry["ok"] for entry in log] == [False, True]
+
     def test_a_wait_result_is_fitted_where_the_loop_has_no_admission(self, tmp_db):
         """The headless loop appends results without the drain's admission, and a wait returns
         its children's messages whole, so the loop fits it to the most any admission grants one
