@@ -11,6 +11,13 @@ artifacts of past releases and don't receive changes unless that work is funded;
 `stable/1.8` preserves the former stable branch. The separate `dev` branch is
 retired. See [the release process](docs/releasing.md).
 
+## [2027-01-01]
+
+### Fixed
+
+- **A deleted conversation stays out of the saved list.** One deleted while the
+  list was being refreshed could come back into it, until the next refresh.
+
 ## [2026-12-29]
 
 ### Changed

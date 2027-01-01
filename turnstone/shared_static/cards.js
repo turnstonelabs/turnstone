@@ -298,15 +298,17 @@ var PAGE_SIZE = 20;
    spec + the delete-request shape; the per-app delete-bar HTML keeps wiring
    its inline onclick thunks to `table.controller.*`.
 
-   One request is out at a time.  load() is the app's refresh (at boot,
-   after events, from Retry): a call while a request is out asks once more
-   after it lands, however many calls came.  Paging, sorting and searching
-   ask for their own query; a click made while a request is out waits for
-   it, and an answer for a query the user has since left is dropped for one
-   that asks for the newest.  reset() drops every answer still out.  While
-   rows are selected for deletion nothing is fetched: the table asks again
-   once delete mode ends, however it ends.  Pages, sorts and searches mark
-   the rows pending until their answer arrives.
+   The table waits for one request at a time.  load() is the app's refresh
+   (at boot, after events, from Retry): a call while a request is out asks
+   once more after it lands, however many calls came.  Paging, sorting and
+   searching ask for their own query; a click made while a request is out
+   waits for it, and an answer for a query the user has since left is
+   dropped for one that asks for the newest.  reset() and a deletion abandon
+   the request still out: its answer is dropped, and the next request is
+   sent without waiting for it.  While rows are selected for deletion
+   nothing is fetched: the table asks again once delete mode ends, however
+   it ends.  Pages, sorts and searches mark the rows pending until their
+   answer arrives.
 
    opts:
      headerEl, bodyEl  — the .dash-colheaders + .dash-table elements
@@ -392,6 +394,10 @@ export function createSavedTable(opts) {
       var last = Math.max(0, Math.ceil(state.total / PAGE_SIZE) - 1);
       if (!kept.length && state.page > last) state.page = last;
       if (state.shownPage > last) state.shownPage = last;
+      /* An answer still out may be from before the deletion and would bring
+         the rows back. */
+      generation++;
+      inFlight = null;
       deferredFetch = true;
     },
   });
@@ -424,8 +430,8 @@ export function createSavedTable(opts) {
   var deferredFetch = false;
 
   /* The request out: its query key (null when none), whether the list may
-     have changed since it was sent, and the reset() generation it belongs
-     to. */
+     have changed since it was sent, and the generation it belongs to: a
+     reset() or a deletion starts a new one, and older answers are dropped. */
   var inFlight = null;
   var changed = false;
   var generation = 0;
@@ -977,10 +983,12 @@ export function createSavedTable(opts) {
       hiddenSortNote(cols),
     );
     /* Delete mode just ended (the controller re-renders on every mode
-       change): fetch what was asked for meanwhile. */
+       change): fetch what was asked for meanwhile.  That may be a refresh,
+       which a request sent before it does not answer. */
     if (deferredFetch && !controller.inMode()) {
       deferredFetch = false;
-      requestPage();
+      setPending(true);
+      fetchPage(true);
     }
   }
 
