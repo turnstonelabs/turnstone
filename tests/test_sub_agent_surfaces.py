@@ -316,11 +316,16 @@ def test_the_history_of_a_finished_sub_agent_is_read_without_loading_it(
     assert node.manager.list_all(include_sub_agents=True) == []
 
 
-def test_the_saved_list_shows_the_conversation_alone(node: _Node) -> None:
+def test_the_saved_list_shows_a_sub_agent_below_its_conversation(node: _Node) -> None:
     _finished(node.storage)
     saved = node.get("/v1/api/workstreams/saved")
-    assert [(row["ws_id"], row["child_count"]) for row in saved["workstreams"]] == [("chat", 0)]
+    assert [(row["ws_id"], row["child_count"]) for row in saved["workstreams"]] == [("chat", 1)]
     assert saved["total"] == 1
+    below = node.get("/v1/api/workstreams/saved?parent=chat")
+    assert [
+        (row["ws_id"], row["parent_ws_id"], row["sub_agent"]) for row in below["workstreams"]
+    ] == [("sub", "chat", True)]
+    assert below["total"] == 1
 
 
 def test_a_watch_of_a_finished_sub_agent_ends(node: _Node) -> None:

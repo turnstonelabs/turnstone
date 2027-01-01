@@ -569,12 +569,17 @@ class AsyncTurnstoneServer(_BaseClient):
         search: str = "",
         sort: str | None = None,
         order: str | None = None,
+        parent: str | None = None,
     ) -> ListSavedWorkstreamsResponse:
         """One page of saved workstreams; ``total`` counts every page.
 
         ``None`` and empty arguments take the server's defaults (its page
         size, newest first); ``limit=0`` returns only ``total``. Page by
         advancing ``offset`` until it reaches ``total``.
+
+        The list has the top-level rows. ``parent`` asks for the saved rows
+        directly below one of them instead, its sub-agents and a coordinator's
+        children; each row's ``child_count`` says how many there are.
         """
         params: dict[str, Any] = {}
         if limit is not None:
@@ -587,6 +592,8 @@ class AsyncTurnstoneServer(_BaseClient):
             params["sort"] = sort
         if order is not None:
             params["order"] = order
+        if parent is not None:
+            params["parent"] = parent
         return await self._request(
             "GET",
             "/v1/api/workstreams/saved",
@@ -976,10 +983,16 @@ class TurnstoneServer:
         search: str = "",
         sort: str | None = None,
         order: str | None = None,
+        parent: str | None = None,
     ) -> ListSavedWorkstreamsResponse:
         return self._runner.run(
             self._async.list_saved_workstreams(
-                limit=limit, offset=offset, search=search, sort=sort, order=order
+                limit=limit,
+                offset=offset,
+                search=search,
+                sort=sort,
+                order=order,
+                parent=parent,
             )
         )
 

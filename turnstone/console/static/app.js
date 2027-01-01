@@ -211,8 +211,9 @@ function patchClusterState(data) {
       });
     });
     // The saved list spans BOTH kinds now, so refresh on any close — the
-    // saved table keeps one request out and asks once more after it, so a
-    // burst of closes never fans out into the saved endpoint.
+    // saved table keeps one request out and asks once more after it, and so
+    // it does for the children of each unfolded row: a burst of closes sends
+    // no more than that into the saved endpoint.
     if (typeof loadSavedCoordinators === "function") {
       loadSavedCoordinators();
     }
@@ -2524,6 +2525,9 @@ function _initSavedCoordTable() {
       }
     },
     canActivate: _canActOnSavedSession,
+    nodeOf: function (s) {
+      return s.node_id;
+    },
     canDelete: _canActOnSavedSession,
     // Interactive sessions need only write; the button stays put on pages
     // of coordinators this viewer cannot delete.

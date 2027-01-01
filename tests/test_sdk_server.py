@@ -7,8 +7,9 @@ import json
 import httpx2
 import pytest
 
+from turnstone.sdk._sync import _SyncRunner
 from turnstone.sdk._types import TurnstoneAPIError
-from turnstone.sdk.server import AsyncTurnstoneServer
+from turnstone.sdk.server import AsyncTurnstoneServer, TurnstoneServer
 
 
 def _mock_transport(
@@ -343,7 +344,7 @@ async def test_list_saved_workstreams():
 
 
 @pytest.mark.anyio
-async def test_list_saved_workstreams_sends_page_search_and_sort():
+async def test_list_saved_workstreams_sends_page_search_sort_and_parent():
     seen: list[httpx2.URL] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
@@ -354,7 +355,7 @@ async def test_list_saved_workstreams_sends_page_search_and_sort():
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as hc:
         client = AsyncTurnstoneServer(httpx_client=hc)
         await client.list_saved_workstreams(
-            limit=20, offset=40, search="notes", sort="name", order="asc"
+            limit=20, offset=40, search="notes", sort="name", order="asc", parent="chat"
         )
         await client.list_saved_workstreams()
     assert dict(seen[0].params) == {
@@ -363,8 +364,31 @@ async def test_list_saved_workstreams_sends_page_search_and_sort():
         "q": "notes",
         "sort": "name",
         "order": "asc",
+        "parent": "chat",
     }
     assert dict(seen[1].params) == {}
+
+
+def test_list_saved_workstreams_reads_the_children_of_one():
+    """Through the sync client, which passes every argument on by hand."""
+    seen: list[httpx2.URL] = []
+    row = {"ws_id": "sub", "created": "2026-01-01", "updated": "2026-01-02", "message_count": 2}
+    row |= {"parent_ws_id": "chat", "sub_agent": True}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.url)
+        return httpx2.Response(200, json={"workstreams": [row], "total": 1})
+
+    hc = httpx2.AsyncClient(transport=httpx2.MockTransport(handler), base_url="http://test")
+    client = TurnstoneServer.__new__(TurnstoneServer)
+    client._runner = _SyncRunner()
+    client._async = AsyncTurnstoneServer(httpx_client=hc)
+    try:
+        resp = client.list_saved_workstreams(parent="chat")
+    finally:
+        client.close()
+    assert dict(seen[0].params) == {"parent": "chat"}
+    assert (resp.workstreams[0].parent_ws_id, resp.workstreams[0].sub_agent) == ("chat", True)
 
 
 @pytest.mark.anyio
@@ -379,6 +403,7 @@ async def test_list_saved_workstreams_reads_a_server_older_than_paging():
     assert [ws.ws_id for ws in resp.workstreams] == ["s1"]
     assert (resp.total, resp.limit, resp.offset) == (0, 0, 0)
     assert resp.workstreams[0].name == ""
+    assert (resp.workstreams[0].parent_ws_id, resp.workstreams[0].sub_agent) == (None, False)
 
 
 # ---------------------------------------------------------------------------

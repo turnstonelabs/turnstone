@@ -79,9 +79,11 @@ if TYPE_CHECKING:
     from starlette.routing import BaseRoute
 
     from turnstone.core.attachments import UploadRejection
+    from turnstone.core.auth import WorkstreamProjectVisibility
     from turnstone.core.session import ChatSession
     from turnstone.core.session_manager import SessionManager
     from turnstone.core.session_ui_base import SessionUIBase
+    from turnstone.core.storage import StorageBackend
     from turnstone.core.workstream import Workstream, WorkstreamKind
 
 log = get_logger(__name__)
@@ -4443,15 +4445,17 @@ class _SavedPageQuery:
     search: str
     sort: str
     descending: bool
+    parent: str | None
 
 
 def _parse_saved_page_query(request: Request) -> _SavedPageQuery:
-    """Read ``limit``, ``offset``, ``q``, ``sort`` and ``order``.
+    """Read ``limit``, ``offset``, ``q``, ``sort``, ``order`` and ``parent``.
 
     A malformed value raises :class:`_SavedParamError` instead of falling back
     to its default, so a caller never mistakes one page for another. A
     ``limit`` above ``SAVED_PAGE_MAX_LIMIT`` is clamped to it, and ``limit=0``
-    asks for the total alone.
+    asks for the total alone. An empty ``parent`` names no workstream; it
+    doesn't ask for the list.
     """
     params = request.query_params
 
@@ -4485,12 +4489,16 @@ def _parse_saved_page_query(request: Request) -> _SavedPageQuery:
     order = (params.get("order") or "desc").strip().lower()
     if order not in ("asc", "desc"):
         raise _SavedParamError("order must be asc or desc")
+    parent = params.get("parent")
+    if parent is not None and chr(0) in parent:
+        raise _SavedParamError("parent must not contain a NUL character")
     return _SavedPageQuery(
         limit=limit,
         offset=offset,
         search=search,
         sort=sort,
         descending=order == "desc",
+        parent=parent,
     )
 
 
@@ -4520,7 +4528,28 @@ def _saved_row_payload(row: dict[str, Any]) -> dict[str, Any]:
         "context_ratio": context_ratio,
         "project_id": row["project_id"] or None,
         "persona": row["persona"] or None,
+        "parent_ws_id": row["parent_ws_id"] or None,
+        "sub_agent": bool(row["sub_agent"]),
     }
+
+
+def _saved_parent_listable(
+    storage: StorageBackend,
+    parent: str,
+    kinds: list[WorkstreamKind],
+    visibility: WorkstreamProjectVisibility,
+) -> bool:
+    """Whether the caller may list the children of *parent*.
+
+    The query returns a sub-agent on the strength of this check, whoever its own row names.
+    """
+    row = storage.get_workstream(parent)
+    return (
+        row is not None
+        and row["state"] not in ("creating", "deleted")
+        and row["kind"] in kinds
+        and visibility.row_visible(row)
+    )
 
 
 async def _saved_page_response(kinds: list[WorkstreamKind], request: Request) -> Response:
@@ -4530,7 +4559,11 @@ async def _saved_page_response(kinds: list[WorkstreamKind], request: Request) ->
     :func:`make_unified_saved_handler`. Project visibility is applied in SQL
     (service scope reads everything), so ``total`` counts exactly the rows this
     caller can page through. Malformed parameters answer 400; a failed query
-    answers 503 rather than an empty list.
+    answers 503 rather than an empty list. With ``parent`` the page has the
+    saved rows directly below that workstream, and one that doesn't exist, isn't
+    visible or is of a kind this caller may not list answers 404. So does one
+    whose project or conversation can't be read at the moment: like the other
+    routes that go by ``row_visible``, this one then treats it as not visible.
     """
     from turnstone.core.auth import WorkstreamProjectVisibility, require_permission
 
@@ -4538,7 +4571,10 @@ async def _saved_page_response(kinds: list[WorkstreamKind], request: Request) ->
         query = _parse_saved_page_query(request)
     except _SavedParamError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    not_found = JSONResponse({"error": "Workstream not found"}, status_code=404)
     if not kinds:
+        if query.parent is not None:
+            return not_found
         # Every kind was refused: answer the empty page here rather than
         # trusting each storage backend to read an empty kind list as none.
         return JSONResponse(
@@ -4547,21 +4583,26 @@ async def _saved_page_response(kinds: list[WorkstreamKind], request: Request) ->
     storage = getattr(request.app.state, "auth_storage", None)
     if storage is None:
         return JSONResponse({"error": "Saved sessions unavailable"}, status_code=503)
-    viewer = WorkstreamProjectVisibility.for_request(request).viewer
+    visibility = WorkstreamProjectVisibility.for_request(request, storage=storage)
     # Search and sort read project names only for a caller who may list them:
     # the gate of GET /v1/api/projects, where the dashboards get the names.
     project_names = require_permission(request, "project.read") is None
     try:
+        if query.parent is not None and not await asyncio.to_thread(
+            _saved_parent_listable, storage, query.parent, kinds, visibility
+        ):
+            return not_found
         page = await asyncio.to_thread(
             storage.list_saved_workstreams,
             kinds=kinds,
-            viewer=viewer,
+            viewer=visibility.viewer,
             project_names=project_names,
             search=query.search,
             sort=query.sort,
             descending=query.descending,
             limit=query.limit,
             offset=query.offset,
+            parent=query.parent,
         )
     except Exception:
         log.warning("ws.saved.query_failed kinds=%s", [kind.value for kind in kinds], exc_info=True)
@@ -4584,9 +4625,10 @@ def make_saved_handler(cfg: SessionEndpointConfig) -> Handler:
     :meth:`StorageBackend.list_saved_workstreams`). The query string selects
     the page: ``limit`` (default :data:`SAVED_PAGE_DEFAULT_LIMIT`, at most
     :data:`SAVED_PAGE_MAX_LIMIT`), ``offset``, ``q`` (substring search),
-    ``sort`` (a column key) and ``order`` (``asc`` / ``desc``, default
-    ``desc``). The response is ``{workstreams, total, limit, offset}``, where
-    ``total`` counts every matching row.
+    ``sort`` (a column key), ``order`` (``asc`` / ``desc``, default ``desc``)
+    and ``parent`` (the saved children of that workstream). The response is
+    ``{workstreams, total, limit, offset}``, where ``total`` counts every
+    matching row: without ``q`` and ``parent``, the top-level ones.
 
     Per-kind divergence:
 

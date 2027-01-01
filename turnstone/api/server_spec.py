@@ -96,6 +96,11 @@ SAVED_WORKSTREAMS_QUERY_PARAMS: list[QueryParam] = [
         enum=sorted(SAVED_WORKSTREAM_SORT_KEYS),
     ),
     QueryParam("order", "Sort direction.", default="desc", enum=["asc", "desc"]),
+    QueryParam(
+        "parent",
+        "Only the saved workstreams directly below this ws_id, sub-agents included. Without it "
+        "and without q, a row whose parent is in the same list is left out.",
+    ),
 ]
 
 #: User avatar endpoints.  Both processes mount the same handlers
@@ -654,12 +659,14 @@ SERVER_ENDPOINTS: list[EndpointSpec] = [
         description=(
             "One page of interactive workstreams with history that no process has "
             "loaded, visible through creator/project access; requires read scope. "
+            "Sub-agents are listed only with parent, and a search (q) is flat. "
             "total counts every matching row across pages. A malformed parameter "
-            "returns 400."
+            "returns 400; a parent that doesn't exist, isn't visible or is no "
+            "interactive workstream returns 404."
         ),
         response_model=ListSavedWorkstreamsResponse,
         query_params=SAVED_WORKSTREAMS_QUERY_PARAMS,
-        error_codes=[400, 503],
+        error_codes=[400, 404, 503],
         tags=["Workstreams"],
     ),
     # --- Skills ---

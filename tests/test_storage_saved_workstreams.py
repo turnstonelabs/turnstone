@@ -2,13 +2,14 @@
 
 The saved-session list pages, searches and sorts in SQL (#1268), so these tests
 run the real query: which rows count as saved (history, not provisional, no
-live owner lease), visibility parity with
-:class:`turnstone.core.auth.WorkstreamProjectVisibility`, exact totals across
-pages, every sort key, and search.
+live owner lease), which of them stand below their parent, visibility parity
+with :class:`turnstone.core.auth.WorkstreamProjectVisibility`, exact totals
+across pages, every sort key, and search.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -113,14 +114,15 @@ def test_kinds_select_rows(backend: Any) -> None:
 
 
 def test_row_carries_enrichment_columns(backend: Any) -> None:
-    """model_alias + launch_skill (workstream_config), child_count
-    (parent_ws_id), context_tokens (latest usage event of this workstream) and
+    """model_alias + launch_skill (workstream_config), child_count (the saved
+    rows below it), context_tokens (latest usage event of this workstream) and
     context_ratio (those tokens over the model_definitions window)."""
     _seed(backend, "parent", node_id="n1", state="error", kind="coordinator", user_id="alice")
     backend.save_workstream_config("parent", {"model_alias": "m1", "skill": "news"})
-    # A child counts without history of its own; a provisional one does not.
-    _seed(backend, "child", messages=0, parent_ws_id="parent")
-    _seed(backend, "hidden-child", messages=0, parent_ws_id="parent", state="creating")
+    # A child counts once it is saved: not without a message, nor while provisional.
+    _seed(backend, "child", parent_ws_id="parent")
+    _seed(backend, "silent-child", messages=0, parent_ws_id="parent")
+    _seed(backend, "hidden-child", parent_ws_id="parent", state="creating")
     backend.record_usage_event("e-old", "alice", "parent", "n1", "m1", 100, 1, 0)
     backend.record_usage_event("e-parent", "alice", "parent", "n1", "m1", 250, 1, 0)
     with backend._engine.begin() as conn:
@@ -133,7 +135,7 @@ def test_row_carries_enrichment_columns(backend: Any) -> None:
     backend.record_usage_event("e-other", "alice", "child", "n1", "m1", 999, 1, 0)
     backend.create_model_definition("d1", alias="m1", model="m1-model", context_window=1000)
 
-    row = backend.list_saved_workstreams(kinds=[COORDINATOR], viewer=None).rows[0]
+    row = backend.list_saved_workstreams(kinds=BOTH, viewer=None).rows[0]
     assert row["ws_id"] == "parent"
     assert row["node_id"] == "n1"
     assert row["state"] == "error"
@@ -142,6 +144,7 @@ def test_row_carries_enrichment_columns(backend: Any) -> None:
     assert row["launch_skill"] == "news"
     assert row["message_count"] == 1
     assert row["child_count"] == 1
+    assert (row["parent_ws_id"], row["sub_agent"]) == (None, False)
     assert row["context_tokens"] == 250
     assert float(row["context_ratio"]) == 0.25
     # The protocol's row keys, exactly.
@@ -163,6 +166,8 @@ def test_row_carries_enrichment_columns(backend: Any) -> None:
         "context_ratio",
         "project_id",
         "persona",
+        "parent_ws_id",
+        "sub_agent",
     }
 
 
@@ -181,18 +186,225 @@ def test_child_count_excludes_creating_until_publication(backend: Any) -> None:
     _seed(
         backend,
         "child",
-        messages=0,
         parent_ws_id="parent",
         state="creating",
         fork_reservation_token="child-incarnation",
     )
-    assert (
-        backend.list_saved_workstreams(kinds=[COORDINATOR], viewer=None).rows[0]["child_count"] == 0
-    )
+    assert backend.list_saved_workstreams(kinds=BOTH, viewer=None).rows[0]["child_count"] == 0
     assert backend.publish_deferred_create("child", "child-incarnation") is True
-    assert (
-        backend.list_saved_workstreams(kinds=[COORDINATOR], viewer=None).rows[0]["child_count"] == 1
-    )
+    assert backend.list_saved_workstreams(kinds=BOTH, viewer=None).rows[0]["child_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Children below their parent
+# ---------------------------------------------------------------------------
+
+_VIEWERS = [None, "", "owner", "member", "alice", "stranger"]
+
+#: The saved sub-agents of :func:`_seed_families`, with the row each stands below.
+_SAVED_SUB_AGENTS = {
+    "chat-s1": "chat",
+    "chat-s1x": "chat-s1",
+    "chat-s1xx": "chat-s1x",
+    "secret-chat-s": "secret-chat",
+    "listed-kid-s": "listed-kid",
+    "open-chat-s": "open-chat",
+}
+
+
+def _seed_families(backend: Any) -> None:
+    """Every kind of parent (listed, open, without messages, missing, private), each with every
+    kind of child (public, private, open, without messages), and sub-agents three levels deep.
+
+    Every name has "walrus" in it, so a search for that is the flat list of all saved rows.
+    """
+    backend.create_project("p-priv", "Private", "owner")
+    backend.add_project_member("p-priv", "member")
+
+    def seed(ws_id: str, **fields: Any) -> None:
+        _seed(backend, ws_id, name=f"walrus {ws_id}", **fields)
+
+    def sub_agent(ws_id: str, parent: str, **fields: Any) -> None:
+        seed(ws_id, parent_ws_id=parent, parent_call_id=f"call-{ws_id}", **fields)
+
+    parents: dict[str, dict[str, Any]] = {
+        "listed": {"user_id": "alice"},
+        "open": {"user_id": "alice"},
+        "silent": {"user_id": "alice", "messages": 0},
+        "secret": {"user_id": "alice", "project_id": "p-priv"},
+    }
+    for parent, fields in parents.items():
+        seed(parent, kind="coordinator", **fields)
+    for parent in (*parents, "missing"):
+        seed(f"{parent}-kid", parent_ws_id=parent, user_id="alice")
+        seed(f"{parent}-private", parent_ws_id=parent, user_id="bob", project_id="p-priv")
+        seed(f"{parent}-open", parent_ws_id=parent, user_id="alice")
+        seed(f"{parent}-silent", parent_ws_id=parent, user_id="alice", messages=0)
+        _lease(backend, f"{parent}-open", ttl_seconds=600)
+    _lease(backend, "open", ttl_seconds=600)
+
+    seed("chat", user_id="alice")
+    sub_agent("chat-s1", "chat")
+    sub_agent("chat-s1x", "chat-s1")
+    sub_agent("chat-s1xx", "chat-s1x")
+    sub_agent("chat-silent", "chat", messages=0)
+    sub_agent("chat-open", "chat")
+    _lease(backend, "chat-open", ttl_seconds=600)
+    seed("secret-chat", user_id="alice", project_id="p-priv")
+    sub_agent("secret-chat-s", "secret-chat", user_id="bob", project_id="p-priv")
+    sub_agent("listed-kid-s", "listed-kid")
+    seed("open-chat", user_id="alice")
+    sub_agent("open-chat-s", "open-chat")
+    _lease(backend, "open-chat", ttl_seconds=600)
+
+
+def _all_pages(backend: Any, *, limit: int = 50, **query: Any) -> list[dict[str, Any]]:
+    """Every row of a query, page by page; each page must report their exact number."""
+    rows: list[dict[str, Any]] = []
+    while True:
+        page = backend.list_saved_workstreams(limit=limit, offset=len(rows), **query)
+        rows.extend(page.rows)
+        if not page.rows or len(rows) >= page.total:
+            assert len(rows) == page.total
+            return rows
+
+
+def _unfold_all(backend: Any, *, limit: int = 50, **query: Any) -> list[dict[str, Any]]:
+    """What a person reaches who pages through the list and unfolds every row with a count."""
+    reached: list[dict[str, Any]] = []
+    waiting = _all_pages(backend, limit=limit, **query)
+    while waiting:
+        row = waiting.pop()
+        reached.append(row)
+        below = _all_pages(backend, limit=limit, parent=row["ws_id"], **query)
+        assert row["child_count"] == len(below), row["ws_id"]
+        assert {child["parent_ws_id"] for child in below} <= {row["ws_id"]}
+        waiting.extend(below)
+    return reached
+
+
+@pytest.mark.parametrize("kinds", [BOTH, [INTERACTIVE], [COORDINATOR]])
+@pytest.mark.parametrize("viewer", _VIEWERS)
+def test_every_saved_row_is_reached_exactly_once(
+    backend: Any, viewer: str | None, kinds: list[WorkstreamKind]
+) -> None:
+    """Paging through the list and unfolding every row reaches each row of the flat list once,
+    and beyond those only sub-agents. Each count is the number of rows that unfold."""
+    _seed_families(backend)
+    query = {"kinds": kinds, "viewer": viewer}
+    flat = {row["ws_id"] for row in _all_pages(backend, search="walrus", **query)}
+
+    rows = _unfold_all(backend, limit=3, **query)
+
+    reached = Counter(row["ws_id"] for row in rows)
+    assert [ws_id for ws_id, times in reached.items() if times > 1] == []
+    assert {row["ws_id"] for row in rows if not row["sub_agent"]} == flat
+    assert {row["ws_id"] for row in rows if row["sub_agent"]} == {
+        ws_id for ws_id, parent in _SAVED_SUB_AGENTS.items() if parent in reached
+    }
+
+
+@pytest.mark.parametrize(
+    ("viewer", "kinds", "top", "below_listed"),
+    [
+        (
+            None,
+            BOTH,
+            {"listed", "secret", "chat", "secret-chat"}
+            | {"open-kid", "silent-kid", "missing-kid"}
+            | {"open-private", "silent-private", "missing-private"},
+            {"listed-kid", "listed-private"},
+        ),
+        # The private coordinator isn't in this list, so its public child stands alone.
+        (
+            "stranger",
+            BOTH,
+            {"listed", "chat", "open-kid", "silent-kid", "missing-kid", "secret-kid"},
+            {"listed-kid"},
+        ),
+        # Without the coordinators every child stands alone.
+        (
+            "stranger",
+            [INTERACTIVE],
+            {"chat", "listed-kid", "open-kid", "silent-kid", "missing-kid", "secret-kid"},
+            {"listed-kid"},
+        ),
+    ],
+)
+def test_a_child_folds_only_below_a_parent_in_the_same_list(
+    backend: Any,
+    viewer: str | None,
+    kinds: list[WorkstreamKind],
+    top: set[str],
+    below_listed: set[str],
+) -> None:
+    _seed_families(backend)
+    assert set(_ids(backend, viewer=viewer, kinds=kinds)) == top
+    assert set(_ids(backend, viewer=viewer, kinds=kinds, parent="listed")) == below_listed
+
+
+def test_a_family_larger_than_a_page_is_reached_whole(backend: Any) -> None:
+    """A page counts top-level rows, and a parent's children page like the list itself."""
+    family = [f"kid-{i:03d}" for i in range(205)]
+    _seed(backend, "coord", kind="coordinator")
+    for ws_id in family:
+        _seed(backend, ws_id, parent_ws_id="coord")
+    others = [f"other-{i:02d}" for i in range(12)]
+    for ws_id in others:
+        _seed(backend, ws_id)
+
+    query: dict[str, Any] = {"kinds": BOTH, "viewer": "someone"}
+    pages = [
+        backend.list_saved_workstreams(limit=5, offset=offset, **query) for offset in (0, 5, 10)
+    ]
+    assert [(len(page.rows), page.total) for page in pages] == [(5, 13), (5, 13), (3, 13)]
+    counts = {row["ws_id"]: row["child_count"] for page in pages for row in page.rows}
+    assert counts == {"coord": 205, **dict.fromkeys(others, 0)}
+
+    below = _all_pages(backend, limit=200, parent="coord", **query)
+    assert sorted(row["ws_id"] for row in below) == family
+
+
+def test_a_search_is_flat_and_finds_no_sub_agent(backend: Any) -> None:
+    _seed_families(backend)
+    found = _ids(backend, search="walrus listed")
+    assert sorted(found) == ["listed", "listed-kid", "listed-private"]
+    assert _ids(backend, search="walrus chat") == ["chat"]
+    # Below a parent it searches the children, sub-agents included.
+    assert _ids(backend, search="S1", parent="chat") == ["chat-s1"]
+    assert _ids(backend, search="nothing like it", parent="chat") == []
+
+
+def test_a_sub_agent_is_judged_by_its_conversation(backend: Any) -> None:
+    """Its row names the person whose turn started it. Who may see the conversation sees it, and
+    a coordinator's child is judged by its own creator and project as before."""
+    backend.create_project("p-priv", "Private", "owner")
+    mine = {"user_id": "alice", "project_id": "p-priv"}
+    theirs = {"user_id": "former", "project_id": "p-priv"}
+    _seed(backend, "chat", **mine)
+    _seed(backend, "chat-s", parent_ws_id="chat", parent_call_id="c1", **theirs)
+    _seed(backend, "chat-sx", parent_ws_id="chat-s", parent_call_id="c1", **theirs)
+    _seed(backend, "coord", kind="coordinator", **mine)
+    _seed(backend, "kid", parent_ws_id="coord", **theirs)
+
+    def reached(viewer: str) -> set[str]:
+        return {row["ws_id"] for row in _unfold_all(backend, kinds=BOTH, viewer=viewer)}
+
+    assert reached("alice") == {"chat", "chat-s", "chat-sx", "coord"}
+    assert reached("owner") == {"chat", "chat-s", "chat-sx", "coord", "kid"}
+    # The former member keeps what is theirs by its own row, and no sub-agent.
+    assert reached("former") == {"kid"}
+
+
+def test_a_row_below_a_sub_agent_is_not_lost(backend: Any) -> None:
+    """No route creates an ordinary child below a sub-agent. If one is stored, whoever can't see
+    the sub-agent's conversation still has it in the list."""
+    backend.create_project("p-priv", "Private", "owner")
+    private = {"user_id": "alice", "project_id": "p-priv"}
+    _seed(backend, "chat", **private)
+    _seed(backend, "chat-s", parent_ws_id="chat", parent_call_id="c1", **private)
+    _seed(backend, "kid", parent_ws_id="chat-s")
+    assert _ids(backend, viewer="stranger") == ["kid"]
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +430,41 @@ def test_pages_partition_every_row_with_an_exact_total(backend: Any) -> None:
 
     past_the_end = backend.list_saved_workstreams(kinds=BOTH, viewer=None, offset=115)
     assert (past_the_end.rows, past_the_end.total) == ([], 115)
+    assert backend.list_saved_workstreams(kinds=BOTH, viewer=None, limit=0).total == 115
+
+
+@pytest.mark.parametrize("offset", [2**63 - 1, 2**63, 10**30])
+def test_an_offset_no_database_can_take_is_past_the_end(backend: Any, offset: int) -> None:
+    _seed(backend, "only")
+    page = backend.list_saved_workstreams(kinds=BOTH, viewer=None, offset=offset)
+    assert (page.rows, page.total) == ([], 1)
+
+
+def test_a_page_is_one_statement(backend: Any) -> None:
+    """The total comes with the rows, so the conditions aren't worked out a second time. Only a
+    page without rows to read it from, past the end, counts by itself."""
+    for i in range(3):
+        _seed(backend, f"ws-{i}")
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "workstreams" in statement:
+            statements.append(statement)
+
+    def ran(**query: Any) -> tuple[int, int, int]:
+        statements.clear()
+        page = backend.list_saved_workstreams(kinds=BOTH, viewer="someone", **query)
+        return len(page.rows), page.total, len(statements)
+
+    sa.event.listen(backend._engine, "before_cursor_execute", record)
+    try:
+        assert ran(limit=2) == (2, 3, 1)
+        assert ran(limit=2, offset=2) == (1, 3, 1)
+        assert ran(search="nothing like it") == (0, 0, 1)
+        assert ran(limit=2, offset=4) == (0, 3, 2)
+        assert ran(limit=0) == (0, 3, 1)
+    finally:
+        sa.event.remove(backend._engine, "before_cursor_execute", record)
 
 
 # ---------------------------------------------------------------------------
@@ -262,8 +509,8 @@ def sortable(backend: Any) -> Any:
     backend.save_workstream_config("ws-a", {"model_alias": "m-b"})
     backend.save_workstream_config("ws-c", {"model_alias": "M-A"})
     for i in range(2):
-        _seed(backend, f"child-b{i}", messages=0, parent_ws_id="ws-b")
-    _seed(backend, "child-c", messages=0, parent_ws_id="ws-c")
+        _seed(backend, f"child-b{i}", parent_ws_id="ws-b")
+    _seed(backend, "child-c", parent_ws_id="ws-c")
     backend.create_model_definition("da", alias="m-b", model="mb", context_window=1000)
     backend.create_model_definition("dc", alias="M-A", model="ma", context_window=1000)
     backend.record_usage_event("ua", "", "ws-a", "", "mb", 500, 1, 0)

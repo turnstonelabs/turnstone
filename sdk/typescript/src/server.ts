@@ -459,6 +459,7 @@ export class TurnstoneServer extends BaseClient {
     if (opts?.search) params.q = opts.search;
     if (opts?.sort) params.sort = opts.sort;
     if (opts?.order) params.order = opts.order;
+    if (opts?.parent !== undefined) params.parent = opts.parent;
     return this.request("GET", "/v1/api/workstreams/saved", { params });
   }
 

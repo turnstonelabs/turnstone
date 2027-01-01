@@ -55,19 +55,36 @@ def _row(ws_id: str, *, kind: str = "interactive", **overrides: Any) -> dict[str
         "context_ratio": 0.25,
         "project_id": None,
         "persona": None,
+        "parent_ws_id": None,
+        "sub_agent": False,
     }
     row.update(overrides)
     return row
 
 
 class _FakeStorage:
-    """Records each saved-list query and answers with a fixed page."""
+    """Records each saved-list query and answers with a fixed page. ``stored`` holds the rows a
+    ``parent`` is looked up in."""
 
     def __init__(self, rows: list[dict[str, Any]] | None = None, total: int | None = None):
         self.rows = rows or []
         self.total = len(self.rows) if total is None else total
         self.calls: list[dict[str, Any]] = []
         self.error: Exception | None = None
+        self.stored: dict[str, dict[str, Any]] = {}
+        self.read_error: Exception | None = None
+
+    def get_workstream(self, ws_id: str) -> dict[str, Any] | None:
+        if self.read_error is not None:
+            raise self.read_error
+        return self.stored.get(ws_id)
+
+    def get_project(self, project_id: str) -> dict[str, Any]:
+        """Every project is somebody else's private one."""
+        return {"project_id": project_id, "visibility": "private", "owner_id": "somebody"}
+
+    def is_project_member(self, project_id: str, user_id: str) -> bool:
+        return False
 
     def list_saved_workstreams(self, **kwargs: Any) -> SavedWorkstreamPage:
         self.calls.append(kwargs)
@@ -151,6 +168,7 @@ async def test_unified_saved_queries_admitted_kinds_as_one_list() -> None:
             "descending": True,
             "limit": 50,
             "offset": 0,
+            "parent": None,
         }
     ]
 
@@ -189,6 +207,7 @@ async def test_saved_clamps_limit(raw: str, limit: int) -> None:
         {"order": "up"},
         {"q": "x" * 257},
         {"q": "x" + chr(0)},
+        {"parent": "x" + chr(0)},
     ],
 )
 async def test_saved_rejects_malformed_parameters(query: dict[str, str]) -> None:
@@ -280,6 +299,110 @@ async def test_excluded_kind_still_validates_configuration() -> None:
     assert storage.calls == []
 
 
+# ---------------------------------------------------------------------------
+# The children of one row
+# ---------------------------------------------------------------------------
+
+
+def _stored(ws_id: str, **overrides: Any) -> dict[str, Any]:
+    """One ``get_workstream`` row."""
+    row: dict[str, Any] = {
+        "ws_id": ws_id,
+        "user_id": "bob",
+        "state": "closed",
+        "kind": "interactive",
+        "project_id": None,
+        "parent_ws_id": None,
+        "parent_call_id": None,
+    }
+    row.update(overrides)
+    return row
+
+
+async def test_saved_parent_reaches_storage_with_the_page() -> None:
+    storage = _FakeStorage([_row("sub", parent_ws_id="chat", sub_agent=1)], total=7)
+    storage.stored["chat"] = _stored("chat")
+    query = {"parent": "chat", "limit": "1", "offset": "3"}
+    response = await make_saved_handler(_interactive_cfg())(_request(storage, query=query))
+
+    assert response.status_code == 200
+    body = await _body(response)
+    assert (body["total"], body["limit"], body["offset"]) == (7, 1, 3)
+    assert (body["workstreams"][0]["parent_ws_id"], body["workstreams"][0]["sub_agent"]) == (
+        "chat",
+        True,
+    )
+    call = storage.calls[0]
+    assert (call["parent"], call["limit"], call["offset"]) == ("chat", 1, 3)
+
+
+_PRIVATE_CHAT = _stored("private", project_id="p1")
+
+
+@pytest.mark.parametrize(
+    ("parent", "stored"),
+    [
+        ("missing", []),
+        ("", []),
+        ("creating", [_stored("creating", state="creating")]),
+        ("deleted", [_stored("deleted", state="deleted")]),
+        ("private", [_PRIVATE_CHAT]),
+        ("coord", [_stored("coord", kind="coordinator")]),
+        # Alice started the sub-agent, and its conversation is no longer hers to see.
+        (
+            "sub",
+            [
+                _PRIVATE_CHAT,
+                _stored(
+                    "sub",
+                    user_id="alice",
+                    project_id="p1",
+                    parent_ws_id="private",
+                    parent_call_id="c1",
+                ),
+            ],
+        ),
+    ],
+)
+async def test_saved_children_of_an_unlisted_parent_are_404(
+    parent: str, stored: list[dict[str, Any]]
+) -> None:
+    """All alike, and without a query: the sub-agents that it returns aren't judged again."""
+    storage = _FakeStorage([_row("would-leak")])
+    storage.stored = {row["ws_id"]: row for row in stored}
+    refuse = _coord_cfg(permission_gate=lambda request: JSONResponse({}, status_code=403))
+    handler = make_unified_saved_handler([refuse, _interactive_cfg()])
+    response = await handler(_request(storage, query={"parent": parent}))
+    assert response.status_code == 404
+    assert await _body(response) == {"error": "Workstream not found"}
+    assert storage.calls == []
+
+
+async def test_saved_children_of_a_coordinator_need_its_kind() -> None:
+    storage = _FakeStorage()
+    storage.stored["coord"] = _stored("coord", kind="coordinator")
+    request = _request(storage, query={"parent": "coord"})
+    both = make_unified_saved_handler([_coord_cfg(), _interactive_cfg()])
+    assert (await both(request)).status_code == 200
+    # A node lists no coordinators.
+    assert (await make_saved_handler(_interactive_cfg())(request)).status_code == 404
+    refuse = _coord_cfg(permission_gate=lambda request: JSONResponse({}, status_code=403))
+    assert (await make_unified_saved_handler([refuse])(request)).status_code == 404
+    assert len(storage.calls) == 1
+
+
+async def test_saved_parent_read_failure_is_503() -> None:
+    """An outage doesn't say that the parent is gone."""
+    storage = _FakeStorage()
+    storage.read_error = RuntimeError("private storage details")
+    response = await make_saved_handler(_interactive_cfg())(
+        _request(storage, query={"parent": "chat"})
+    )
+    assert response.status_code == 503
+    assert await _body(response) == {"error": "Saved sessions unavailable"}
+    assert storage.calls == []
+
+
 async def test_saved_query_failure_is_503_without_detail() -> None:
     storage = _FakeStorage()
     storage.error = RuntimeError("private storage details")
@@ -346,6 +469,8 @@ async def test_single_kind_saved_row_shape() -> None:
         "context_ratio",
         "project_id",
         "persona",
+        "parent_ws_id",
+        "sub_agent",
     }
 
 

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "turnstone Server API",
-    "version": "1.9.1",
+    "version": "1.9.5",
     "description": "Single-node workstream management, chat interaction, and real-time streaming."
   },
   "paths": {
@@ -2395,7 +2395,7 @@
         "tags": [
           "Workstreams"
         ],
-        "description": "One page of interactive workstreams with history that no process has loaded, visible through creator/project access; requires read scope. total counts every matching row across pages. A malformed parameter returns 400.",
+        "description": "One page of interactive workstreams with history that no process has loaded, visible through creator/project access; requires read scope. Sub-agents are listed only with parent, and a search (q) is flat. total counts every matching row across pages. A malformed parameter returns 400; a parent that doesn't exist, isn't visible or is no interactive workstream returns 404.",
         "parameters": [
           {
             "name": "limit",
@@ -2461,6 +2461,15 @@
               ]
             },
             "description": "Sort direction."
+          },
+          {
+            "name": "parent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only the saved workstreams directly below this ws_id, sub-agents included. Without it and without q, a row whose parent is in the same list is left out."
           }
         ],
         "responses": {
@@ -2476,6 +2485,16 @@
           },
           "400": {
             "description": "Error 400",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error 404",
             "content": {
               "application/json": {
                 "schema": {
@@ -5165,7 +5184,7 @@
         "type": "object"
       },
       "ListSavedWorkstreamsResponse": {
-        "description": "One page of saved workstreams.\n\n``total`` counts every row matching the request's search, across all\npages; ``limit`` and ``offset`` echo the page the server applied. A server\nolder than paging sends only ``workstreams``; the defaults keep a newer\nSDK reading it.",
+        "description": "One page of saved workstreams.\n\n``total`` counts every row matching the request, across all pages: the\ntop-level rows, the matches of a search, or the children of ``parent``.\n``limit`` and ``offset`` echo the page the server applied. A server older\nthan paging sends only ``workstreams``; the defaults keep a newer SDK\nreading it.",
         "properties": {
           "workstreams": {
             "items": {
@@ -5319,6 +5338,23 @@
             ],
             "default": null,
             "title": "Persona"
+          },
+          "parent_ws_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Parent Ws Id"
+          },
+          "sub_agent": {
+            "default": false,
+            "title": "Sub Agent",
+            "type": "boolean"
           }
         },
         "required": [
