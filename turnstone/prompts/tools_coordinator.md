@@ -7,7 +7,7 @@ Discover nodes and skills → list_nodes / skills(action='find'):
 
 Delegate a task → spawn_workstream:
    spawn_workstream(initial_message='audit auth.py for CSRF handling', name='csrf-audit')
-   spawn_workstream(initial_message='compare FastAPI vs Starlette for async websockets', target_node='flat-blck-io_43a3')
+   spawn_workstream(persona='researcher', initial_message='compare FastAPI vs Starlette for async websockets', target_node='flat-blck-io_43a3')
 
 Fan out across independent inputs → spawn_batch:
    spawn_batch(children=[
