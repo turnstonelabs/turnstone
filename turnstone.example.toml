@@ -58,10 +58,15 @@
 # [models.claude]
 # model = "claude-opus-4-8"
 # provider = "anthropic"       # context_window omitted = provider capability table
-#                              # (Anthropic, OpenAI, xAI; Google needs a value)
+#                              # (Anthropic, OpenAI, xAI, Mistral; Google needs a value)
 # [models.claude.capabilities.server_compat]
 # anthropic_workspace_id = "wrkspc_..."  # organization-level keys only: sent as the
 #                                        # anthropic-workspace-id header on every request
+#
+# [models.mistral]
+# model = "mistral-large-latest"
+# provider = "mistral"          # api.mistral.ai/v1 when base_url omitted; the key
+#                              # comes from the MISTRAL_API_KEY env var
 
 # --- Database (turnstone, node, console) ---
 

@@ -148,6 +148,7 @@ _KEY_VARIABLES = {
     "openai": "OPENAI_API_KEY",
     "google": "GEMINI_API_KEY",
     "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
 }
 _OUTPUT_GUARD_PROVIDERS = tuple(_KEY_VARIABLES)
 # Where an output-guard endpoint is when no base URL is given: the local server
