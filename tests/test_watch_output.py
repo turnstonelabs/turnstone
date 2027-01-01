@@ -131,7 +131,7 @@ def test_immediate_wake_reads_guarded_snapshot_before_poll_commit(
         session.ws_id, stop_on=stop_on, max_polls=max_polls, last_output=last_output
     )
     runner = WatchRunner(storage=storage, node_id="test-node")
-    monkeypatch.setattr(runner, "_run_command", lambda _command: (_OUTPUT, 0))
+    monkeypatch.setattr(runner, "_run_command", lambda _command, **_kwargs: (_OUTPUT, 0))
     wires: list[list[dict[str, Any]]] = []
     tool_call = {
         "id": "read-watch",
@@ -255,7 +255,7 @@ def test_persisted_snapshot_keeps_output_and_condition_error_on_reload(
         row = _create_watch(session.ws_id, stop_on="int(output)")
         runner = WatchRunner(storage=storage, node_id="test-node")
         session.set_watch_runner(runner)
-        monkeypatch.setattr(runner, "_run_command", lambda _command: (_OUTPUT, 2))
+        monkeypatch.setattr(runner, "_run_command", lambda _command, **_kwargs: (_OUTPUT, 2))
         runner._poll_watch(row)
         session._title_generated = True
         with (
@@ -308,7 +308,7 @@ def test_fork_reads_only_its_inherited_snapshot(
         row = _create_watch(parent.ws_id)
         runner = WatchRunner(storage=storage, node_id="test-node")
         parent.set_watch_runner(runner)
-        monkeypatch.setattr(runner, "_run_command", lambda _command: (_OUTPUT, 2))
+        monkeypatch.setattr(runner, "_run_command", lambda _command, **_kwargs: (_OUTPUT, 2))
         runner._poll_watch(row)
         _deliver_watch_notice(parent)
         snapshot = next(turn for turn in parent.messages if turn.source == "watch_triggered")

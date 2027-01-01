@@ -716,7 +716,10 @@ class WatchRunner:
             return
 
         # Run command
-        output, exit_code = self._run_command(sanitize_command(command))
+        output, exit_code = self._run_command(
+            sanitize_command(command),
+            extra_env=self._watch_identity_env(ws_id),
+        )
 
         # Bound storage and context use with the fixed-shape rendering that
         # consecutive polls, and earlier releases' stored polls, compare by.
@@ -834,7 +837,41 @@ class WatchRunner:
             },
         )
 
-    def _run_command(self, command: str) -> tuple[str, int]:
+    def _watch_identity_env(self, ws_id: str) -> dict[str, str]:
+        """Identity vars for a watch poll: workstream owner, not acting sender.
+
+        Polls can run after the session is evicted, and ``watches.created_by``
+        is the literal ``"model"``, so the durable owner on the workstream
+        row is the stable principal. Lookup failures still export
+        ``TURNSTONE_WS_ID`` when the watch row has one.
+        """
+        from turnstone.core.env import session_identity_env
+
+        user_id = ""
+        username = ""
+        try:
+            owner = self._storage.get_workstream_owner(ws_id)
+            if isinstance(owner, str) and owner.strip():
+                user_id = owner.strip()
+                row = self._storage.get_user(user_id)
+                if isinstance(row, dict):
+                    username = str(row.get("username") or row.get("display_name") or user_id)
+                else:
+                    username = user_id
+        except Exception:
+            log.debug(
+                "watch_runner.identity_lookup_failed",
+                extra={"ws_id": ws_id},
+                exc_info=True,
+            )
+        return session_identity_env(user_id=user_id, username=username, ws_id=ws_id)
+
+    def _run_command(
+        self,
+        command: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[str, int]:
         """Run a shell command and return (stdout, exit_code)."""
         from turnstone.core.env import scrubbed_env
 
@@ -846,7 +883,7 @@ class WatchRunner:
                 text=True,
                 timeout=self._tool_timeout,
                 start_new_session=True,
-                env=scrubbed_env(),
+                env=scrubbed_env(extra=extra_env),
             )
             output = proc.stdout
             if proc.stderr:
