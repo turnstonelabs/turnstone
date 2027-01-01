@@ -158,6 +158,44 @@ Role creation and update validate permissions against a static allowlist.
 Self-assignment is blocked, and assigning a role requires the caller to
 hold a superset of the target role's permissions.
 
+### Workstream visibility: `workstreams.view_all`
+
+Project tenancy hides a workstream attached to a **private** project from
+non-members. It says nothing about workstreams with **no** project link
+(unfiled sessions). `workstreams.view_all` is that separate flag:
+
+- **Held (the default).** Trusted-team behaviour — every unfiled workstream
+  is visible to every authenticated caller, regardless of creator. Every
+  role has it: migration 092 grants the permission to every role already in
+  the database (builtins and custom alike) so the upgrade cannot silently
+  strip any role of rows it could see before, and a fresh install seeds it
+  the same way.
+- **Revoked (exclusive mode).** Unfiled workstreams become visible only to
+  the user who created them. Project-attached rows keep the project rules
+  unchanged either way — revoking this flag does not widen or narrow them.
+
+No permission implies another. `admin.coordinator`, `admin.cluster.inspect`
+and friends gate their own surfaces but never re-grant `view_all`, so a
+role that keeps `admin.coordinator` while losing `workstreams.view_all`
+really does lose cluster-wide view of unfiled coordinators — including
+driving one it did not create. The consequence is deliberate: a permission
+that silently sidesteps another gives admins false confidence that revoking
+it does what it says. The single enforcement point is
+`WorkstreamProjectVisibility` (`turnstone/core/auth.py`); the saved-list
+SQL mirrors it in `workstream_visible_predicate`
+(`turnstone/core/storage/_saved.py`), pinned by a parity test. See the
+`_coordinator_tenant_check` docstring for the coordinator-surface reading
+of the same rule.
+
+`workstreams.view_all` is a visibility modifier and never, on its own,
+constitutes session-mint authority (`NON_AUTHORITY_PERMISSIONS` in
+`turnstone/core/auth.py`, enforced by the session mint gate and by the
+CLI user-provisioning check in `turnstone/admin.py`). A role holding only
+that flag cannot log in, refresh, or provision a user — otherwise an
+operator could build a login-only zombie role with no action capability.
+When a real authority is present, the flag still rides along in the minted
+permission set so request-time gates see it.
+
 ### Workstream lifecycle and project boundaries
 
 The remote `/api/command` endpoint is conversation-local. It refuses

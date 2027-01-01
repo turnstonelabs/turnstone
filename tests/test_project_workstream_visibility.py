@@ -398,7 +398,13 @@ class TestSavedListFilter:
         for wid in ("ws-plain", "ws-priv", "ws-pub", "ws-own"):
             save_message(wid, "user", "hello")
 
-        body = await _saved_body(_request_for("bob", storage=storage))
+        # Trusted-team fixture: bob and alice hold workstreams.view_all
+        # (what every role gains via migration 091) so the project-less
+        # rows stay visible; the flag is asked for explicitly, never
+        # implied by the surface permission.
+        body = await _saved_body(
+            _request_for("bob", storage=storage, permissions=("workstreams.view_all",))
+        )
         ids = {r["ws_id"] for r in body["workstreams"]}
         # bob: no membership in p1 — alice's private ws is dropped; the
         # public-project ws, the project-less ws, and bob's own
@@ -409,7 +415,9 @@ class TestSavedListFilter:
         assert by_id["ws-pub"]["project_id"] == "p2"
         assert by_id["ws-plain"]["project_id"] is None
 
-        body_alice = await _saved_body(_request_for("alice", storage=storage))
+        body_alice = await _saved_body(
+            _request_for("alice", storage=storage, permissions=("workstreams.view_all",))
+        )
         assert {r["ws_id"] for r in body_alice["workstreams"]} == {
             "ws-plain",
             "ws-priv",
@@ -688,7 +696,10 @@ class TestSavedListPagination:
         storage.save_messages_bulk(rows)
         stamp_updated_newest_first(storage, [f"ws-{i:03d}" for i in range(130)])
 
-        request = _request_for("bob", storage=storage)
+        # Trusted-team fixture: bob holds workstreams.view_all (what every
+        # role gains via migration 091) so the 70 project-less rows stay
+        # visible — asked for explicitly, never implied.
+        request = _request_for("bob", storage=storage, permissions=("workstreams.view_all",))
         first = await _saved_body(request)
         assert first["total"] == 70
         assert [r["ws_id"] for r in first["workstreams"]] == [f"ws-{i:03d}" for i in range(60, 110)]

@@ -356,7 +356,7 @@ def test_missing_coord_mgr_returns_503(storage):
     resp = client.post(
         "/v1/api/workstreams/new",
         json={"name": "c1"},
-        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"},
+        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"},
     )
     assert resp.status_code == 503
     body = resp.json()
@@ -385,7 +385,7 @@ def test_the_503_is_the_same_neutral_text_whatever_the_cause(storage, recorded):
     resp = client.post(
         "/v1/api/workstreams/new",
         json={"name": "c1"},
-        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"},
+        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"},
     )
     assert resp.status_code == 503
     assert resp.json()["error"] == (
@@ -404,7 +404,7 @@ def test_missing_model_alias_falls_back_to_registry_default(storage):
     resp = client.post(
         "/v1/api/workstreams/new",
         json={},
-        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"},
+        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"},
     )
     # The fake registry resolves any alias (including None → default)
     # so the create call succeeds past the gate.  We only assert that
@@ -425,7 +425,7 @@ def test_unloaded_coordinator_model_fails_only_the_create(storage):
     broken_registry = MagicMock()
     broken_registry.resolve.side_effect = UnknownModelAliasError("ghost")
     client = _make_client(storage, coord_mgr=mgr, alias="ghost", registry=broken_registry)
-    headers = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"}
+    headers = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
     resp = client.post("/v1/api/workstreams/new", json={}, headers=headers)
     assert resp.status_code == 503
     body = resp.json()
@@ -448,7 +448,7 @@ def test_create_naming_an_unloaded_model_says_so(storage):
     resp = client.post(
         "/v1/api/workstreams/new",
         json={"model": "picked"},
-        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"},
+        headers={"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"},
     )
     assert resp.status_code == 503
     body = resp.json()
@@ -461,7 +461,7 @@ def test_create_naming_an_unloaded_model_says_so(storage):
 # ---------------------------------------------------------------------------
 
 
-_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"}
+_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +671,10 @@ def test_command_private_project_hidden_from_non_member(storage):
         client,
         ws.id,
         "/model fast",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
     session.handle_command.assert_not_called()
@@ -1254,7 +1257,10 @@ def test_send_any_admin_coordinator_caller_can_send(storage):
     resp = client.post(
         f"/v1/api/workstreams/{ws.id}/send",
         json={"message": "hi"},
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
 
@@ -1435,7 +1441,10 @@ def test_peer_approval_is_binary_only_and_keeps_execution_principal(storage):
     mgr = _build_mgr(storage)
     ws = mgr.create(user_id="user-1")
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
-    peer_headers = {"X-Test-User": "user-2", "X-Test-Perms": "admin.coordinator"}
+    peer_headers = {
+        "X-Test-User": "user-2",
+        "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+    }
 
     feedback_cycle = _seed_pending(ws, "c-feedback")
     response = client.post(
@@ -1783,7 +1792,10 @@ def test_detail_any_admin_coordinator_caller_can_open(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         "/v1/api/workstreams/coord-x",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert resp.json()["user_id"] == "owner"
@@ -1892,7 +1904,10 @@ def test_history_any_admin_coordinator_caller_can_read(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{ws.id}/history",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert resp.json()["ws_id"] == ws.id
@@ -1910,7 +1925,10 @@ def test_history_private_project_hidden_from_non_member(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage), registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{'c' * 32}/history",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
 
@@ -1926,7 +1944,10 @@ def test_history_private_project_visible_to_member(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{'c' * 32}/history",
-        headers={"X-Test-User": "member-bob", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "member-bob",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert any(m.get("content") == "secret plan" for m in resp.json()["messages"])
@@ -1941,7 +1962,10 @@ def test_export_private_project_hidden_from_non_member(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage), registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{'c' * 32}/export",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
 
@@ -1954,7 +1978,10 @@ def test_children_private_project_hidden_from_non_member(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage), registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{'c' * 32}/children",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
 
@@ -1970,7 +1997,10 @@ def test_open_private_project_hidden_from_non_member(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage), registry=_fake_registry())
     resp = client.post(
         f"/v1/api/workstreams/{'c' * 32}/open",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
 
@@ -1985,7 +2015,10 @@ def test_coord_attachments_private_project_hidden_from_non_member(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{ws.id}/attachments",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
 
@@ -1998,7 +2031,10 @@ def test_coord_attachments_private_project_visible_to_member(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{ws.id}/attachments",
-        headers={"X-Test-User": "member-bob", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "member-bob",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
 
@@ -2820,7 +2856,10 @@ def test_open_any_admin_coordinator_caller_succeeds_in_memory(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.post(
         f"/v1/api/workstreams/{ws.id}/open",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert resp.json().get("already_loaded") is True
@@ -2939,7 +2978,10 @@ def test_children_any_admin_coordinator_caller_sees_subtree(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{ws.id}/children",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert len(resp.json()["items"]) == 1
@@ -3064,7 +3106,7 @@ def test_an_outage_tells_a_non_member_nothing_about_coordinators(storage, monkey
         unloaded_id, kind="coordinator", user_id="alice", project_id="proj-secret"
     )
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
-    stranger = {"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"}
+    stranger = {"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
 
     def _broken(*_a, **_kw):
         raise RuntimeError("storage down")
@@ -3086,7 +3128,10 @@ def test_tasks_any_admin_coordinator_caller_can_read(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/workstreams/{ws.id}/tasks",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
 
@@ -3096,7 +3141,10 @@ def test_tasks_any_admin_coordinator_caller_can_read(storage):
 # ---------------------------------------------------------------------------
 
 
-_CLUSTER_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.cluster.inspect"}
+_CLUSTER_HEADERS = {
+    "X-Test-User": "user-1",
+    "X-Test-Perms": "admin.cluster.inspect,workstreams.view_all",
+}
 
 
 def test_cluster_inspect_requires_permission(storage):
@@ -3148,7 +3196,10 @@ def test_cluster_inspect_any_inspect_caller_sees_detail(storage):
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get(
         f"/v1/api/cluster/ws/{ws.id}/detail",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.cluster.inspect"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.cluster.inspect,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert resp.json()["persisted"]["ws_id"] == ws.id
@@ -3169,7 +3220,10 @@ def test_cluster_inspect_private_project_hidden_from_non_member(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage), registry=_fake_registry())
     resp = client.get(
         f"/v1/api/cluster/ws/{'c' * 32}/detail",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.cluster.inspect"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.cluster.inspect,workstreams.view_all",
+        },
     )
     assert resp.status_code == 404
 
@@ -3188,7 +3242,10 @@ def test_cluster_inspect_private_project_visible_to_member(storage):
     client = _make_client(storage, coord_mgr=_build_mgr(storage), registry=_fake_registry())
     resp = client.get(
         f"/v1/api/cluster/ws/{'c' * 32}/detail",
-        headers={"X-Test-User": "member-bob", "X-Test-Perms": "admin.cluster.inspect"},
+        headers={
+            "X-Test-User": "member-bob",
+            "X-Test-Perms": "admin.cluster.inspect,workstreams.view_all",
+        },
     )
     assert resp.status_code == 200
     assert resp.json()["persisted"]["ws_id"] == "c" * 32

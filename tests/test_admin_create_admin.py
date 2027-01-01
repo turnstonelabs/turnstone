@@ -185,7 +185,9 @@ def test_create_user_assigns_explicit_viewer(tmp_path: Path, _migrated_storage) 
     user = storage.get_user_by_username("reader")
     assert user is not None
     assert [r["role_id"] for r in storage.list_user_roles(user["user_id"])] == ["builtin-viewer"]
-    assert storage.get_user_permissions(user["user_id"]) == {"read"}
+    # Migration 091 grants workstreams.view_all to every role, so the
+    # effective viewer set carries the exclusive-mode flag alongside read.
+    assert storage.get_user_permissions(user["user_id"]) == {"read", "workstreams.view_all"}
     assert (storage.get_user_avatar(user["user_id"]) or {}).get("color") is not None
 
 

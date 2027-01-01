@@ -1135,8 +1135,12 @@ class TestServerAuth:
         cls._read_hdr = {
             "Authorization": f"Bearer {create_jwt('u1', frozenset({'read'}), 'test', cls._jwt_secret, audience=JWT_AUD_SERVER)}"
         }
+        # ``workstreams.view_all`` is minted explicitly here (no backdoor:
+        # admin scopes never imply it) so this fixture passes the
+        # unfiled-workstream visibility gate and the send test below reaches
+        # the auth layer it is actually testing.
         cls._full_hdr = {
-            "Authorization": f"Bearer {create_jwt('u1', frozenset({'read', 'write', 'approve'}), 'test', cls._jwt_secret, audience=JWT_AUD_SERVER)}"
+            "Authorization": f"Bearer {create_jwt('u1', frozenset({'read', 'write', 'approve'}), 'test', cls._jwt_secret, audience=JWT_AUD_SERVER, permissions=frozenset({'workstreams.view_all'}))}"
         }
         app = srv_mod.create_app(
             workstreams=mock_mgr,

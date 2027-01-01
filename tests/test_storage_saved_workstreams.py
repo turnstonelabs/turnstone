@@ -516,4 +516,20 @@ def test_visibility_matches_the_python_predicate(backend: Any) -> None:
         assert set(_ids(backend, viewer=viewer)) == expected, viewer
         assert backend.list_saved_workstreams(kinds=BOTH, viewer=viewer).total == len(expected)
 
+    # Exclusive mode (view_all=False): the SQL predicate and the Python
+    # check must STILL agree — the only difference is that unfiled rows
+    # (no project link) are now visible only to their creator.  The
+    # dangling-link rule and project rules are unchanged.
+    for viewer in ["", "viewer", "member", "owner", "stranger"]:
+        python = WorkstreamProjectVisibility(viewer, storage=backend, view_all=False)
+        expected = {
+            ws_id
+            for ws_id, (project_id, ws_owner) in expected_rows.items()
+            if python.ws_visible(project_id, ws_owner=ws_owner)
+        }
+        assert set(_ids(backend, viewer=viewer, view_all=False)) == expected, viewer
+        assert backend.list_saved_workstreams(
+            kinds=BOTH, viewer=viewer, view_all=False
+        ).total == len(expected)
+
     assert set(_ids(backend, viewer=None)) == set(expected_rows)

@@ -350,6 +350,7 @@ const _PERMISSION_SECTIONS = [
     permissions: [
       "workstreams.create",
       "workstreams.close",
+      "workstreams.view_all",
       "conversation.modify",
       "tools.approve",
     ],
@@ -654,6 +655,23 @@ function _submitRoleShelf() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ grant: grant, revoke: revoke }),
       };
+      // True = confirm modal shown; the save is deferred to its callback.
+      // Both branches answer "does admin.coordinator survive this edit?" the
+      // same way — against the post-edit selection, which is what the role
+      // will hold.  A builtin must NOT answer from baselineSet: overrides
+      // that GRANT admin.coordinator leave the shipped `permissions` column
+      // untouched, so the baseline says "no coordinator" for a role that
+      // plainly has one, and the warning never fires.
+      if (
+        _confirmCoordinatorVisibilityTrade(
+          revoke,
+          null,
+          url,
+          fetchOpts,
+          selected,
+        )
+      )
+        return;
     } else {
       const perms = _collectPermCheckboxes("role");
       url = "/v1/api/admin/roles/" + roleId;
@@ -662,8 +680,91 @@ function _submitRoleShelf() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ display_name: dname, permissions: perms }),
       };
+      // Custom roles replace their whole permission set (no overrides), so
+      // the "before" side is the role's current effective permissions and
+      // the "after" side is the rendered checkbox selection.
+      let currentRole = null;
+      for (let i = 0; i < _govRoles.length; i++) {
+        if (_govRoles[i].role_id === roleId) currentRole = _govRoles[i];
+      }
+      const before = currentRole ? _effectivePerms(currentRole) : [];
+      const after = perms.split(",").filter(Boolean);
+      if (
+        _confirmCoordinatorVisibilityTrade(
+          before.filter(function (p) {
+            return after.indexOf(p) === -1;
+          }),
+          null,
+          url,
+          fetchOpts,
+          after,
+        )
+      )
+        return;
     }
   }
+  _submitRoleShelfNow(url, fetchOpts);
+}
+
+// Revoking workstreams.view_all is a visibility change, not a capability
+// one: a role that keeps admin.coordinator still drives coordinators (which
+// never implies the flag — no backdoor) but switches to exclusive mode on
+// unfiled workstreams it did not create.  Confirm before saving when that
+// exact trade is about to happen, so the operator sees both sides.  Purely
+// advisory — the server applies whatever the operator confirms.
+//
+//   revoked   permissions leaving the role's set in this edit
+//   before    the role's pre-edit permission set — read ONLY when `after` is
+//             omitted
+//   after     the post-edit permission set, i.e. what the role will hold.
+//             BOTH callers supply it: custom roles pass the rendered
+//             selection, builtins pass their own toggle selection.
+//             It must be an EFFECTIVE set, never a builtin's baseline
+//             column: an override that GRANTS admin.coordinator leaves the
+//             shipped `permissions` untouched, so a baseline-derived answer
+//             reads "no coordinator" for a role that plainly has one and
+//             skips the warning for exactly the role that needs it.  Note
+//             the toggles cannot supply a pre-edit set either — by submit
+//             time `.checked` already holds the operator's edit.
+//
+// When after is null the coordinator test reads `before`; when supplied it
+// reads `after` (an operator may also be REMOVING coordinator in the same
+// edit — then no warning).
+//
+// Returns true when the confirm modal was shown (the save is deferred to the
+// modal callback); false when no warning applies and the caller should save
+// straight away.
+function _confirmCoordinatorVisibilityTrade(
+  revoked,
+  before,
+  url,
+  fetchOpts,
+  after,
+) {
+  if (revoked.indexOf("workstreams.view_all") === -1) return false;
+  const keepsCoordinator = after
+    ? after.indexOf("admin.coordinator") !== -1
+    : !!(before && before["admin.coordinator"]);
+  if (!keepsCoordinator) return false;
+  showConfirmModal(
+    "Restrict unfiled-workstream visibility",
+    "This role can still drive coordinators (admin.coordinator \u2611), but will only see unfiled workstreams it created itself (workstreams.view_all \u2612). Continue?",
+    "Continue",
+    function () {
+      _submitRoleShelfNow(url, fetchOpts);
+    },
+  );
+  return true;
+}
+
+// The save half of _submitRoleShelf.  Split out so the coordinator-visibility
+// confirm (above) can re-enter it after the operator approves — the modal
+// fires from inside the builtin diff, so the URL and payload are already
+// built by the time we get here.
+function _submitRoleShelfNow(url, fetchOpts) {
+  const shelf = document.getElementById("role-shelf");
+  const errEl = document.getElementById("role-shelf-error");
+  const roleId = document.getElementById("role-id").value;
   errEl.classList.remove("is-visible");
   window.TurnstoneHatch.setBusy(shelf, true);
   authFetch(url, fetchOpts)

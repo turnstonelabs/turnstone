@@ -4132,6 +4132,18 @@ def _coordinator_tenant_check(request: Request, ws_id: str, mgr: Any) -> JSONRes
     non-member (even an ``admin.coordinator`` holder) is 404-masked, same as
     a missing row.
 
+    ``workstreams.view_all`` interacts with that ideology deliberately, and
+    with NO backdoor: the visibility gate below is the single choke point,
+    so revoking ``workstreams.view_all`` from a role ALSO revokes its view
+    of UNFILED coordinators it did not create (exclusive mode) — including
+    coordinators an ``admin.coordinator`` holder would otherwise drive.  The
+    "any operator may drive any coordinator" guarantee therefore holds only
+    while the role keeps ``workstreams.view_all``; migration 092 grants it
+    to every existing role, but an operator who revokes it accepts exactly
+    that restriction.  No capability implies the other — a permission that
+    silently sidesteps another gives admins false confidence that revoking
+    it does what it says.
+
     The ladder is manager-first, storage-fallback, coordinator-kind (the
     in-memory manager is the existence/kind authority; a storage row covers
     saved/closed coordinators) plus the project-visibility gate.  Everything
@@ -8227,6 +8239,11 @@ _VALID_PERMISSIONS = frozenset(
         "workstreams.create",
         "workstreams.close",
         "conversation.modify",
+        # See other unfiled workstreams beyond your own (the trusted-team
+        # default).  Granted to every existing role via migration 092;
+        # revoking it restricts unfiled workstreams to their creators.
+        # Absence = exclusive mode (see WorkstreamProjectVisibility).
+        "workstreams.view_all",
         # Direct node filesystem browsing, distinct from tool execution.
         "files.read",
         "files.write",

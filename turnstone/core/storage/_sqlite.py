@@ -1057,6 +1057,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
         descending: bool = True,
         limit: int = SAVED_PAGE_DEFAULT_LIMIT,
         offset: int = 0,
+        view_all: bool = True,
     ) -> SavedWorkstreamPage:
         with self._conn() as conn:
             return query_saved_workstreams(
@@ -1070,6 +1071,7 @@ class SQLiteBackend(_KeyedAttachmentSaveWrappers):
                 descending=descending,
                 limit=limit,
                 offset=offset,
+                view_all=view_all,
             )
 
     def _delete_prune_candidate(

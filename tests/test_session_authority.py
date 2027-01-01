@@ -186,3 +186,36 @@ async def test_nonempty_permission_floor_and_scope_hierarchy_are_preserved(
     refresh = await history_apps.node.post("/v1/api/auth/refresh")
     assert refresh.status_code == 200
     assert refresh.json()["scopes"] == scopes
+
+
+async def test_visibility_flag_never_alone_constitutes_mint_authority(history_apps):
+    """workstreams.view_all is a visibility modifier, not a mint authority.
+
+    A role holding ONLY the flag must not be able to mint (otherwise an
+    operator could build a login-only zombie role — the same side-door the
+    no-backdoor visibility rule forbids).  But when a real authority is
+    present, the flag still rides along in the minted permission set, so
+    the request-time visibility gate sees it.
+    """
+    storage = history_apps.storage
+    storage.unassign_role("viewer", "builtin-viewer")
+
+    # Sole-authority flag: mint refused.
+    storage.create_role("flagonly", "flagonly", "Flag only", "workstreams.view_all", False)
+    storage.assign_role("viewer", "flagonly")
+    login = await history_apps.node.post(
+        "/v1/api/auth/login", json={"username": "viewer", "password": "history-test-password"}
+    )
+    assert login.status_code == 403, login.text
+    assert "jwt" not in login.json()
+
+    # Flag + real authority: mints, and the flag is in the minted set.
+    # (Overrides apply to builtin roles only, so the custom role carries
+    # the flag in its baseline - the minted set must include both.)
+    storage.unassign_role("viewer", "flagonly")
+    storage.create_role(
+        "readplus", "readplus", "Read plus flag", "read,workstreams.view_all", False
+    )
+    storage.assign_role("viewer", "readplus")
+    login = await _login(history_apps.node, "/v1/api")
+    assert "workstreams.view_all" in login.json()["permissions"].split(",")

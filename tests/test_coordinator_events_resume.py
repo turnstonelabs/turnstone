@@ -53,8 +53,15 @@ if TYPE_CHECKING:
 
 #: The event id of the last conversation row the first manager persisted.
 _SEED = 7
-_WRITER = {"X-Test-User": "user-1"}
-_READER = {"X-Test-User": "user-1", "X-Test-Scopes": "read"}
+# Trusted-team baseline: admin.coordinator WITH the explicit workstreams.view_all
+# grant — no backdoor implies it, so fixtures that mean "an admin who sees the
+# whole team's coordinators" must ask for both.
+_WRITER = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
+_READER = {
+    "X-Test-User": "user-1",
+    "X-Test-Scopes": "read",
+    "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+}
 _PREFIX = "/v1/api/workstreams"
 
 
@@ -113,7 +120,10 @@ class _Auth:
         user = headers.get("x-test-user", "")
         if scope["type"] == "http" and user:
             scopes = headers.get("x-test-scopes", "read,write,approve")
-            perms = headers.get("x-test-perms", "admin.coordinator")
+            perms = headers.get(
+                "x-test-perms",
+                "admin.coordinator,workstreams.view_all",  # trusted-team baseline
+            )
             scope.setdefault("state", {})["auth_result"] = AuthResult(
                 user_id=user,
                 scopes=frozenset(s for s in scopes.split(",") if s),
@@ -616,7 +626,11 @@ def _seed_masked_row(storage: Any, case: str) -> tuple[str, dict[str, str]]:
         storage.register_workstream(
             ws_id, kind="coordinator", user_id="alice", project_id="proj-secret", state="idle"
         )
-        return ws_id, {"X-Test-User": "stranger"}
+        # The stranger deliberately holds admin.coordinator WITHOUT
+        # workstreams.view_all: a private project must mask them on the
+        # coordinator surface too (the exclusive-mode restriction the
+        # _coordinator_tenant_check docstring documents).
+        return ws_id, {"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"}
     return ws_id, _WRITER
 
 
@@ -651,7 +665,12 @@ def test_a_project_member_resumes_a_private_coordinator(
     owners: list[str] = []
 
     async def scenario() -> _Exchange:
-        stream = _Exchange(app, "GET", f"{_PREFIX}/{ws_id}/events", {"X-Test-User": "member-bob"})
+        stream = _Exchange(
+            app,
+            "GET",
+            f"{_PREFIX}/{ws_id}/events",
+            {"X-Test-User": "member-bob", "X-Test-Perms": "admin.coordinator,workstreams.view_all"},
+        )
         await stream.wait_until(lambda: len(stream.data()) >= 3)
         resumed = second.loaded(ws_id)
         assert resumed is not None
@@ -1028,7 +1047,12 @@ def test_two_streams_on_one_unloaded_coordinator_build_once_and_post_load_once(
         first = _Exchange(app, "GET", url, _WRITER)
         try:
             await _until(snapshot_entered.is_set)
-            other = _Exchange(app, "GET", url, {"X-Test-User": "user-2"})
+            other = _Exchange(
+                app,
+                "GET",
+                url,
+                {"X-Test-User": "user-2", "X-Test-Perms": "admin.coordinator,workstreams.view_all"},
+            )
             # Both requests are in the open: one holds the lane, the other waits on it.
             await _until(lambda: _lane_waiters(second, ws_id) >= 2)
         finally:

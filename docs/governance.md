@@ -39,6 +39,21 @@ viewers do not receive it. File browsing also requires `write` scope and access 
 an active interactive workstream on the selected node. Role overrides can revoke
 direct browsing without changing the role's other conversation capabilities.
 
+The `workstreams.view_all` permission controls whether unfiled workstreams (no
+project link) are visible cluster-wide or only to their creator. Migration `092`
+grants it to every existing role (builtins and custom alike) so the upgrade cannot
+silently strip any role of rows it could see before; a fresh install seeds it the
+same way. Revoking it from a role puts that role in exclusive mode: unfiled
+workstreams are visible only to the user who created them. Project-attached rows
+keep the project rules unchanged either way. No permission implies another —
+`admin.coordinator` and friends gate their own surfaces but never re-grant
+`view_all`, so a role that keeps `admin.coordinator` while losing
+`workstreams.view_all` really does lose cluster-wide view of unfiled coordinators.
+The consequence is deliberate: a permission that silently sidesteps another gives
+admins false confidence that revoking it does what it says. See
+[Security → Workstream visibility](security.md#workstream-visibility-workstreamsview_all)
+for the full model.
+
 **Auth flow:**
 1. User logs in (password or API token) → `_load_user_permissions()` aggregates
    permissions from all assigned roles

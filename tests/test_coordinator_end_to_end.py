@@ -188,7 +188,7 @@ def _make_client(
 # Test 1 — Create + list + detail round-trip
 # ---------------------------------------------------------------------------
 
-_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator"}
+_COORD_HEADERS = {"X-Test-User": "user-1", "X-Test-Perms": "admin.coordinator,workstreams.view_all"}
 
 
 def test_opening_six_coordinators_keeps_every_session_loaded(tmp_path, sqlite_backend_factory):
@@ -507,7 +507,10 @@ def test_lazy_rehydration_on_detail_get(tmp_path, sqlite_backend_factory):
     # the coordinator's detail, regardless of ``user_id``.
     resp_stranger = client.get(
         "/v1/api/workstreams/persisted-coord",
-        headers={"X-Test-User": "stranger", "X-Test-Perms": "admin.coordinator"},
+        headers={
+            "X-Test-User": "stranger",
+            "X-Test-Perms": "admin.coordinator,workstreams.view_all",
+        },
     )
     assert resp_stranger.status_code == 200
     assert resp_stranger.json()["user_id"] == "user-1"

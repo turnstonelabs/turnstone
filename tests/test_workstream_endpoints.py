@@ -64,7 +64,10 @@ class _InjectAuthMiddleware(BaseHTTPMiddleware):
             user_id="test-user",
             scopes=frozenset({"read", "write", "approve"}),
             token_source="config",
-            permissions=frozenset({"read", "write", "approve"}),
+            # ``workstreams.view_all`` is granted explicitly (never implied)
+            # so this trusted-team fixture passes the unfiled-workstream
+            # visibility gate on rows it does not own.
+            permissions=frozenset({"read", "write", "approve", "workstreams.view_all"}),
         )
         return await call_next(request)
 

@@ -151,8 +151,26 @@ async def test_unified_saved_queries_admitted_kinds_as_one_list() -> None:
             "descending": True,
             "limit": 50,
             "offset": 0,
+            # The permission-less caller is in exclusive mode; the flag
+            # reaches SQL through the same call (no backdoor implies it).
+            "view_all": False,
         }
     ]
+
+
+async def test_saved_view_all_flag_follows_the_permission() -> None:
+    """A caller holding ``workstreams.view_all`` pages unfiled rows of every
+    creator; the flag reaches storage as ``view_all=True`` — the exclusive
+    branch stays opt-in, never implied by another permission."""
+    storage = _FakeStorage()
+    handler = make_saved_handler(_interactive_cfg())
+    await handler(_request(storage, permissions=("workstreams.view_all",)))
+    assert storage.calls[0]["view_all"] is True
+    # ... and a caller WITHOUT it gets the exclusive predicate, even holding
+    # a surface permission (no permission implies another).
+    storage2 = _FakeStorage()
+    await handler(_request(storage2, permissions=("read",)))
+    assert storage2.calls[0]["view_all"] is False
 
 
 async def test_saved_passes_page_search_and_sort() -> None:

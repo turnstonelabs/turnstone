@@ -78,7 +78,14 @@ def _cmd_create_user(args: argparse.Namespace) -> None:
     storage.create_user(user_id, args.username, args.name, pw_hash)
     try:
         storage.assign_role(user_id, "builtin-viewer", "")
-        if not storage.get_user_permissions(user_id):
+        # Provisioning fails closed unless the viewer role holds at least one
+        # ACTION authority.  Visibility modifiers (NON_AUTHORITY_PERMISSIONS)
+        # do not count: an operator who revoked ``read`` from builtin-viewer
+        # would otherwise create a user who could log in but do nothing —
+        # the zombie-role side-door the session mint gate also refuses.
+        from turnstone.core.auth import NON_AUTHORITY_PERMISSIONS
+
+        if not storage.get_user_permissions(user_id) - NON_AUTHORITY_PERMISSIONS:
             raise RuntimeError("Viewer role has no active permissions")
     except Exception:
         try:
