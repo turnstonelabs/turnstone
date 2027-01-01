@@ -82,6 +82,31 @@ describe("TurnstoneServer", () => {
     });
   });
 
+  it("listSavedWorkstreams asks for the children of one workstream", async () => {
+    const child = {
+      ws_id: "sub",
+      created: "2026-01-01",
+      updated: "2026-01-02",
+      message_count: 2,
+      parent_ws_id: "chat",
+      sub_agent: true,
+    };
+    const fetchFn = mockFetch({
+      workstreams: [child],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    const client = new TurnstoneServer({
+      baseUrl: "http://test",
+      fetch: fetchFn,
+    });
+    const resp = await client.listSavedWorkstreams({ parent: "chat" });
+    expect(resp.workstreams).toEqual([child]);
+    const url = new URL((fetchFn as ReturnType<typeof vi.fn>).mock.calls[0][0]);
+    expect(Object.fromEntries(url.searchParams)).toEqual({ parent: "chat" });
+  });
+
   it("listSavedWorkstreams leaves defaults to the server", async () => {
     const fetchFn = mockFetch({
       workstreams: [],

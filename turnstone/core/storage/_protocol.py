@@ -871,6 +871,7 @@ class StorageBackend(Protocol):
         descending: bool = True,
         limit: int = SAVED_PAGE_DEFAULT_LIMIT,
         offset: int = 0,
+        parent: str | None = None,
     ) -> SavedWorkstreamPage:
         """One page of saved workstreams, plus the total across all pages.
 
@@ -879,6 +880,15 @@ class StorageBackend(Protocol):
         process has it loaded, so it can be resumed. A workstream left behind
         by a crashed process qualifies once its lease expires, whatever state
         it was last stored in.
+
+        Without ``parent`` and ``search`` the list has the top-level rows: a
+        saved row whose parent this same query lists is left out, and
+        ``total`` doesn't count it. ``parent`` asks for the saved rows
+        directly below that workstream instead. The caller must have checked
+        that the viewer may see it, because its sub-agents are returned on
+        the strength of that and not judged by their own rows. A search
+        without ``parent`` is flat: it leaves out no row for its parent's
+        sake. Sub-agents are listed only below a parent.
 
         ``kinds`` lists the kinds to include; an empty list matches nothing.
         ``viewer`` is the caller's user id for project visibility (``""`` is
@@ -895,10 +905,13 @@ class StorageBackend(Protocol):
         Each row is a dict with ``ws_id``, ``alias``, ``title``, ``name``,
         ``created``, ``updated``, ``message_count``, ``node_id``, ``state``,
         ``kind``, ``model_alias`` and ``launch_skill`` (from
-        ``workstream_config``), ``child_count``, ``context_tokens`` (the
-        latest usage event's prompt size), ``context_ratio`` (that size over
-        the model's ``model_definitions`` window; 0 when either is unknown),
-        ``project_id`` and ``persona``.
+        ``workstream_config``), ``child_count`` (the total that the same
+        ``kinds`` and ``viewer`` get with this row as ``parent``),
+        ``context_tokens`` (the latest usage event's prompt size),
+        ``context_ratio`` (that size over the model's ``model_definitions``
+        window; 0 when either is unknown), ``project_id``, ``persona``,
+        ``parent_ws_id`` and ``sub_agent`` (whether a call of the parent
+        started it).
         """
         ...
 

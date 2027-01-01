@@ -1458,12 +1458,16 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
             "interactive and coordinator rows sorted and paged as one list. Requires "
             "read scope. Interactive rows use creator/project visibility; coordinator "
             "rows additionally require admin.coordinator. A caller without that "
-            "permission receives only interactive rows. total counts every matching "
-            "row across pages. A malformed parameter returns 400."
+            "permission receives only interactive rows. A coordinator's child is left "
+            "out where the same list has its coordinator, and is then listed with "
+            "parent; sub-agents are listed only with parent, and a search (q) is flat. "
+            "total counts every matching row across pages. A malformed parameter "
+            "returns 400; a parent that doesn't exist, isn't visible or is a "
+            "coordinator the caller may not list returns 404."
         ),
         response_model=ListSavedWorkstreamsResponse,
         query_params=SAVED_WORKSTREAMS_QUERY_PARAMS,
-        error_codes=[400, 503],
+        error_codes=[400, 404, 503],
         tags=["Workstreams"],
     ),
     EndpointSpec(

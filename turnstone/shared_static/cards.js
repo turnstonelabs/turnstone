@@ -69,6 +69,11 @@ function _projectName(projectId) {
   return tp.projectName(projectId) || "";
 }
 
+/* What a row is called wherever the whole name fits. */
+function _sessName(sess) {
+  return sess.alias || sess.title || sess.name || sess.ws_id;
+}
+
 function _personaLabel(name) {
   if (!name) return "";
   var tp = window.TurnstonePersonas;
@@ -78,19 +83,97 @@ function _personaLabel(name) {
   return tp.personaLabel(name) || name;
 }
 
-/* The skill chip is visual, and its title reaches only a pointer, so a
-   row's accessible name carries the skill too. */
-function _skillNote(sess) {
-  return sess.launch_skill ? " (skill: " + sess.launch_skill + ")" : "";
+/* What a row is to the one it belongs to; empty for a row of its own. */
+function _childKind(sess) {
+  if (sess.sub_agent) return "sub-agent";
+  return sess.parent_ws_id ? "child" : "";
 }
 
-function _nameCell(sess) {
+function _childCount(count) {
+  return count === 1
+    ? "1 sub-agent or child"
+    : count + " sub-agents and children";
+}
+
+/* The skill chip, the indent and the count are visual, and the chip's title
+   reaches only a pointer, so a row's accessible name says them too. */
+function _rowNote(sess) {
+  var notes = [];
+  if (sess.launch_skill) notes.push("skill: " + sess.launch_skill);
+  if (_childKind(sess)) notes.push(_childKind(sess));
+  if (sess.child_count > 0) notes.push(_childCount(sess.child_count));
+  return notes.length ? " (" + notes.join(", ") + ")" : "";
+}
+
+/* The number of a row's children, and the button that folds them when the
+   table gives the row a `fold` ({open, toggle}).  The click stays here: the
+   row's own opens the conversation.  It has room for three characters beside
+   the arrow (see .saved-slot); the label has the whole number. */
+function _childCountPill(sess, fold) {
+  var pill = document.createElement(fold ? "button" : "span");
+  pill.className = "saved-count";
+  if (fold) {
+    pill.type = "button";
+    pill.classList.add("saved-fold");
+    pill.dataset.focusKey = "fold:" + sess.ws_id;
+    pill.setAttribute("aria-expanded", String(fold.open));
+    pill.setAttribute(
+      "aria-label",
+      "Show " +
+        _childCount(sess.child_count) +
+        " of " +
+        _sessName(sess),
+    );
+    var caret = document.createElement("span");
+    caret.className = "saved-fold-caret";
+    caret.setAttribute("aria-hidden", "true");
+    caret.textContent = fold.open ? "▾" : "▸";
+    pill.appendChild(caret);
+    pill.onclick = function (e) {
+      e.stopPropagation();
+      fold.toggle();
+    };
+  }
+  /* A button's label isn't shown, so a shortened number needs the title too. */
+  if (!fold || sess.child_count > 999) {
+    pill.title = _childCount(sess.child_count);
+  }
+  pill.appendChild(
+    document.createTextNode(
+      sess.child_count > 999 ? "1k+" : String(sess.child_count),
+    ),
+  );
+  return pill;
+}
+
+/* `row` is what renderSessionRow knows of the row around the cell: its `fold`,
+   in a row that is no button itself `nameButton` ({label, open}), and whether
+   the row is `selecting`. */
+function _nameCell(sess, row) {
   var wrap = document.createElement("div");
   wrap.className = "scell-name";
-  var nm = document.createElement("span");
+  /* Left of the name, in a slot that takes none of its room.  While rows are
+     selected the checkbox is there, and only the spoken label has the count. */
+  if (sess.child_count > 0 && !(row && row.selecting)) {
+    var slot = document.createElement("span");
+    slot.className = "saved-slot";
+    slot.appendChild(_childCountPill(sess, row && row.fold));
+    wrap.appendChild(slot);
+  }
+  var nameButton = row && row.nameButton;
+  var nm = document.createElement(nameButton ? "button" : "span");
   nm.className = "scell-nm";
   nm.textContent =
     sess.alias || sess.title || sess.name || sess.ws_id.substring(0, 12);
+  if (nameButton) {
+    nm.type = "button";
+    nm.classList.add("scell-nm-btn");
+    nm.setAttribute("aria-label", nameButton.label);
+    nm.onclick = function (e) {
+      e.stopPropagation();
+      nameButton.open();
+    };
+  }
   wrap.appendChild(nm);
   if (sess.launch_skill) {
     var chip = document.createElement("span");
@@ -112,7 +195,8 @@ function _nameCell(sess) {
 }
 
 /* Column factory — shared descriptors.  Each: {key, label, width, align,
-   cell(sess)->Node|string}.  `key` doubles as the column's sort key on
+   cell(sess, row)->Node|string}, `row` being for NAME alone.  `key` doubles
+   as the column's sort key on
    GET /v1/api/workstreams/saved (the server sorts every page), and `order`
    "asc" makes a column's first click sort A to Z (the rest start highest or
    newest first).  The only difference between the two surfaces is
@@ -222,13 +306,20 @@ export var SavedColumns = {
   },
 };
 
+/* Levels of children that still move to the right; deeper ones line up. */
+var MAX_INDENT = 3;
+
 /* Builds one saved-list .dash-row from a column spec.
    Saved rows reuse the dash-table chrome but opt OUT of the active table's
    live-state styling — only an `error` state is carried (for the red
    left-edge); idle/running/etc. are not, so a terminal, mostly-idle saved
    list isn't dimmed by base.css's `[data-state="idle"]` rule.  The grid
    template comes from the `--saved-grid` CSS var that createSavedTable sets
-   once per render (not rebuilt per row). */
+   once per render (not rebuilt per row).
+   A row with a `fold` holds a button, so it can't be one: it is a group, its
+   name is the button that opens it, and the pointer may still click anywhere.
+   `depth` indents the name of a row shown under its parent, and `selecting`
+   says that rows are being selected for deletion. */
 export function renderSessionRow(sess, opts) {
   opts = opts || {};
   var columns = opts.columns || [];
@@ -236,53 +327,64 @@ export function renderSessionRow(sess, opts) {
   row.className = "dash-row saved-row" + (opts.busy ? " is-busy" : "");
   row.dataset.wsId = sess.ws_id;
   if (sess.state === "error") row.dataset.state = "error";
+  if (opts.depth) {
+    row.style.setProperty("--saved-depth", Math.min(opts.depth, MAX_INDENT));
+  }
   var canActivate = opts.canActivate !== false;
-  row.setAttribute("role", canActivate ? "button" : "group");
-  if (canActivate) row.setAttribute("tabindex", "0");
-  row.setAttribute(
-    "aria-label",
-    (!canActivate
-      ? sess.alias || sess.title || sess.name || sess.ws_id
-      : typeof opts.ariaLabel === "function"
-        ? opts.ariaLabel(sess)
-        : "Resume: " + (sess.alias || sess.title || sess.name || sess.ws_id)) +
-      _skillNote(sess),
-  );
+  var isButton = canActivate && !opts.fold;
+  var name = _sessName(sess);
+  var openLabel =
+    (typeof opts.ariaLabel === "function"
+      ? opts.ariaLabel(sess)
+      : "Resume: " + name) + _rowNote(sess);
+  row.setAttribute("role", isButton ? "button" : "group");
+  if (isButton) row.setAttribute("tabindex", "0");
+  row.setAttribute("aria-label", isButton ? openLabel : name + _rowNote(sess));
+  var activate = function () {
+    if (!canActivate) return;
+    if (row.classList.contains("is-busy")) return;
+    if (typeof opts.onActivate === "function") opts.onActivate(sess, row);
+  };
+  var nameContext = { fold: opts.fold, selecting: opts.selecting };
+  if (canActivate && opts.fold) {
+    row.classList.add("is-clickable");
+    nameContext.nameButton = { label: openLabel, open: activate };
+  }
   var main = document.createElement("div");
   main.className = "dash-row-main";
   columns.forEach(function (col) {
     var cell = document.createElement("div");
     cell.className = "scell" + (col.align === "right" ? " scell-r" : "");
     if (col.cls) cell.classList.add(col.cls);
-    var content = col.cell(sess);
+    var content = col.cell(sess, nameContext);
     if (content instanceof Node) cell.appendChild(content);
     else cell.textContent = content;
     main.appendChild(cell);
   });
   row.appendChild(main);
-  var activate = function () {
-    if (!canActivate) return;
-    if (row.classList.contains("is-busy")) return;
-    if (typeof opts.onActivate === "function") opts.onActivate(sess, row);
-  };
   row.onclick = activate;
-  row.onkeydown = function (e) {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      activate();
-    }
-  };
+  /* Keys pressed on the buttons of a row that folds would reach it here. */
+  if (!opts.fold) {
+    row.onkeydown = function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        activate();
+      }
+    };
+  }
   return row;
 }
 
 /* URL for one page of GET /v1/api/workstreams/saved — the query the table
-   asks for.  Sort and order always go along, so the server's defaults never
-   have to match the table's. */
+   asks for, or with `parent` for one page of that row's children.  Sort and
+   order always go along, so the server's defaults never have to match the
+   table's. */
 export function savedListUrl(query) {
   var params = new URLSearchParams();
   params.set("limit", String(query.limit));
   if (query.offset) params.set("offset", String(query.offset));
   if (query.q) params.set("q", query.q);
+  if (query.parent) params.set("parent", query.parent);
   params.set("sort", query.sort);
   params.set("order", query.order);
   return "/v1/api/workstreams/saved?" + params.toString();
@@ -290,6 +392,232 @@ export function savedListUrl(query) {
 
 /* Rows per saved-list page. */
 var PAGE_SIZE = 20;
+
+/* Children fetched at once when a row unfolds, and by each "Show more".  A
+   refresh fetches as many such steps as are on screen, up to the most that
+   the server gives in one answer. */
+var CHILDREN_SIZE = 50;
+var CHILDREN_MAX = 200;
+
+/* createChildStore — the children of a saved table's rows: which rows are
+   unfolded, and what was fetched for them.  The table draws them.
+
+   One request is out per parent.  A refresh that comes meanwhile asks once
+   more when the answer lands, however many came.
+
+   opts:
+     isFlat      — () => boolean; the page is a search, in which nothing folds
+     inMode      — () => boolean; rows are being selected for deletion, so
+                   none may change
+     onHeld      — () => void; an answer was dropped for that.  The table
+                   fetches its page again after the mode, which asks anew.
+     pageFollows — () => boolean; another page comes right after this one,
+                   and would ask for the same children again
+     redraw      — () => void; the rows changed
+
+   An entry, by the parent's id:
+     parent   — its row
+     rows     — the children fetched, and `total`, how many there are
+     status   — "loading", "loaded", "failed", or "retrying" after that
+     out      — a request is out.  Not the same as "loading", which stays
+                when an answer is dropped.
+     again    — ask once more when the answer lands
+     stale    — the answer still out may name deleted rows
+     added    — the first row that "Show more" brought, until it is drawn
+     announce — the failure hasn't been drawn yet */
+function createChildStore(opts) {
+  /* It outlives the page: a row that comes back is still unfolded. */
+  var unfolded = {};
+  var entries = {};
+
+  /* Whether a row's children belong below it. */
+  function isUnfolded(sess) {
+    return !!unfolded[sess.ws_id] && sess.child_count > 0 && !opts.isFlat();
+  }
+
+  /* visit(child) for the children on screen, in their order. */
+  function each(rows, visit) {
+    rows.forEach(function (sess) {
+      var entry = isUnfolded(sess) && entries[sess.ws_id];
+      if (!entry) return;
+      entry.rows.forEach(function (child) {
+        visit(child);
+        each([child], visit);
+      });
+    });
+  }
+
+  function askUnfolded(rows) {
+    rows.filter(isUnfolded).forEach(function (sess) {
+      var entry = entries[sess.ws_id];
+      if (entry) entry.parent = sess;
+      /* With another page to follow, a row waits for that one if a request is
+         out or what it shows is settled.  One whose answer was dropped has
+         neither, and would go on saying that it loads. */
+      var waits =
+        entry &&
+        (entry.out ||
+          entry.status === "failed" ||
+          (entry.status === "loaded" && entry.rows.length > 0));
+      if (!waits || !opts.pageFollows()) ask(sess);
+      /* Its answer would look at the rows below it, and none is coming. */
+      else if (!entry.out) askUnfolded(entry.rows);
+    });
+  }
+
+  /* A page landed: forget the children that are no longer on screen, and ask
+     again for the rest, which stay until the answer.  Each answer asks for
+     the level below it. */
+  function refresh(rows) {
+    var kept = {};
+    var keep = function (sess) {
+      if (isUnfolded(sess) && entries[sess.ws_id]) {
+        kept[sess.ws_id] = entries[sess.ws_id];
+      }
+    };
+    rows.forEach(keep);
+    each(rows, keep);
+    entries = kept;
+    askUnfolded(rows);
+  }
+
+  /* Ask for the children of a row: as many as are on screen, or with `more`
+     the ones after those. */
+  function ask(sess, more) {
+    var id = sess.ws_id;
+    var entry = entries[id];
+    if (!entry) entry = entries[id] = { rows: [], total: 0 };
+    entry.parent = sess;
+    if (entry.out) {
+      entry.again = true;
+      return;
+    }
+    entry.out = true;
+    entry.again = false;
+    entry.stale = false;
+    var failed = entry.status === "failed" || entry.status === "retrying";
+    entry.status = failed ? "retrying" : "loading";
+    /* What stays on screen if this fails: an old answer must not pass for
+       the one that didn't come. */
+    var before = more ? entry.rows : [];
+    var pages = more ? 1 : Math.ceil(entry.rows.length / CHILDREN_SIZE) || 1;
+
+    /* `data` is the answer, or null when the request failed. */
+    function landed(data) {
+      entry.out = false;
+      /* Folded, reset or off the page since. */
+      if (entries[id] !== entry) return;
+      if (opts.inMode()) {
+        opts.onHeld();
+        return;
+      }
+      if (entry.stale || (!data && entry.again)) {
+        ask(entry.parent);
+        return;
+      }
+      if (!data) {
+        entry.rows = before;
+        entry.status = "failed";
+        entry.announce = true;
+        opts.redraw();
+        return;
+      }
+      /* Children that moved between two requests come twice. */
+      var seen = {};
+      before.forEach(function (s) {
+        seen[s.ws_id] = true;
+      });
+      var fresh = (data.workstreams || []).filter(function (s) {
+        return !seen[s.ws_id];
+      });
+      /* The list moved under the offset: start over. */
+      if (more && !fresh.length) {
+        ask(entry.parent);
+        return;
+      }
+      entry.rows = before.concat(fresh);
+      entry.total = fresh.length
+        ? Math.max(data.total || 0, entry.rows.length)
+        : 0;
+      entry.status = "loaded";
+      if (more) entry.added = fresh[0].ws_id;
+      /* The newer of the two counts. */
+      entry.parent.child_count = entry.total;
+      askUnfolded(fresh);
+      if (entry.again) ask(entry.parent);
+      opts.redraw();
+    }
+
+    authFetch(
+      savedListUrl({
+        limit: Math.min(pages * CHILDREN_SIZE, CHILDREN_MAX),
+        offset: before.length,
+        parent: id,
+        sort: "updated",
+        order: "desc",
+      }),
+    )
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(
+        function (data) {
+          landed(data || {});
+        },
+        function () {
+          landed(null);
+        },
+      );
+  }
+
+  return {
+    isUnfolded: isUnfolded,
+    each: each,
+    refresh: refresh,
+    ask: ask,
+    get: function (id) {
+      return entries[id];
+    },
+    toggle: function (sess) {
+      var id = sess.ws_id;
+      if (unfolded[id]) {
+        delete unfolded[id];
+        /* Folding drops a request that is out, and what it was to replace. */
+        if (entries[id] && entries[id].status !== "loaded") delete entries[id];
+      } else {
+        unfolded[id] = true;
+        if (!entries[id]) ask(sess);
+      }
+    },
+    /* Take deleted rows, {id: true}, off the screen and out of the counts. */
+    remove: function (gone) {
+      Object.keys(entries).forEach(function (id) {
+        if (gone[id]) {
+          delete entries[id];
+          return;
+        }
+        var entry = entries[id];
+        var left = entry.rows.filter(function (s) {
+          return !gone[s.ws_id];
+        });
+        var deleted = entry.rows.length - left.length;
+        entry.rows = left;
+        entry.total -= deleted;
+        entry.parent.child_count -= deleted;
+        entry.stale = true;
+      });
+    },
+    /* Forget the children, or with reset() also what is unfolded. */
+    clear: function () {
+      entries = {};
+    },
+    reset: function () {
+      entries = {};
+      unfolded = {};
+    },
+  };
+}
 
 /* Shared saved-list table: the server pages, searches and sorts
    (GET /v1/api/workstreams/saved), so the table holds only the query — page,
@@ -310,6 +638,12 @@ var PAGE_SIZE = 20;
    it ends.  Pages, sorts and searches mark the rows pending until their
    answer arrives.
 
+   A row with children has a button that unfolds them below it, to any depth.
+   They are fetched on their own (createChildStore), and are no part of the
+   page: the count line, the pager and the total are about its top rows.  A
+   search shows every match as a row of its own, so nothing folds in it, and
+   neither does anything change while rows are selected for deletion.
+
    opts:
      headerEl, bodyEl  — the .dash-colheaders + .dash-table elements
      filterEl          — optional <input> for the search box
@@ -326,6 +660,10 @@ var PAGE_SIZE = 20;
                          page lands or fails to load
      onActivate        — sess => void (resume); gated by delete mode
      canActivate       — optional sess => boolean (default true)
+     nodeOf            — optional sess => node id, on a page that reaches its
+                         sessions through their nodes.  A sub-agent opens
+                         here, not in onActivate, and whoever sees it may
+                         read it.
      canDelete         — optional sess => boolean (default true)
      canDeleteAny      — () => boolean: whether the viewer may delete saved
                          items at all.  The Delete button follows it and the
@@ -364,7 +702,7 @@ export function createSavedTable(opts) {
     activateLabel:
       opts.activateLabel ||
       function (s) {
-        return "Resume: " + (s.alias || s.title || s.name || s.ws_id);
+        return "Resume: " + _sessName(s);
       },
     buildDeleteRequest: opts.delete.buildDeleteRequest,
     canDelete: opts.canDelete,
@@ -388,6 +726,7 @@ export function createSavedTable(opts) {
         state.total - (state.rows.length - kept.length),
       );
       state.rows = kept;
+      children.remove(gone);
       /* Deleting a whole last page leaves it past the end: the fetch asks
          for the last page that still exists instead, and the pager never
          names a page past it. */
@@ -400,6 +739,28 @@ export function createSavedTable(opts) {
       inFlight = null;
       deferredFetch = true;
     },
+    /* A sub-agent has no box; its row follows its conversation's. */
+    onToggle: function (id, selected) {
+      opts.bodyEl
+        .querySelectorAll('[data-conversation="' + cssEscape(id) + '"]')
+        .forEach(function (row) {
+          row.classList.toggle("ws-selected", selected);
+        });
+    },
+  });
+
+  var children = createChildStore({
+    isFlat: function () {
+      return !!state.shownFilter;
+    },
+    inMode: controller.inMode,
+    onHeld: function () {
+      deferredFetch = true;
+    },
+    pageFollows: function () {
+      return changed;
+    },
+    redraw: renderSoon,
   });
 
   function query() {
@@ -428,6 +789,11 @@ export function createSavedTable(opts) {
   /* Set while a fetch waits for delete mode to end: a new page would drop
      the selections on this one.  render() asks again once the mode ends. */
   var deferredFetch = false;
+
+  /* Whether a row with children was listed since the last reset.  From then
+     on every row leaves room for the button left of its name, so that the
+     names of a list start at one x, whatever page or search comes next. */
+  var hasFolds = false;
 
   /* The request out: its query key (null when none), whether the list may
      have changed since it was sent, and the generation it belongs to: a
@@ -495,6 +861,7 @@ export function createSavedTable(opts) {
       state.rows = [];
       state.total = 0;
       state.loaded = true;
+      children.clear();
       setError(
         (error && error.message) || "Could not load saved " + opts.noun + "s.",
       );
@@ -521,11 +888,168 @@ export function createSavedTable(opts) {
       state.shownPage = state.page;
       state.shownFilter = state.filter;
       state.loaded = true;
+      children.refresh(state.rows);
       setPending(false);
       notifyLoad(false);
       render();
     }
     if (changed) fetchPage(true);
+  }
+
+  /* The line after an unfolded row's children: that they are loading, that
+     they couldn't be loaded, or that there are more of them. */
+  function childrenLine(sess, entry, depth) {
+    var shown = entry.rows.length;
+    var failed = entry.status === "failed";
+    if (!failed && shown && shown >= entry.total) return null;
+    var deleting = controller.inMode();
+    var loading = entry.status === "loading" || entry.status === "retrying";
+    var name = _sessName(sess);
+    var count = shown + " of " + entry.total;
+    var line = document.createElement("div");
+    line.className = "saved-children-line";
+    line.style.setProperty("--saved-depth", Math.min(depth, MAX_INDENT));
+    /* After a failure the button stays while it tries again, and so does the
+       focus on it. */
+    var hasButton = !deleting && (shown || entry.status !== "loading");
+    var text = "";
+    if (failed && shown) text = "Could not load more.";
+    else if (failed) text = "Could not load the sub-agents and children.";
+    else if (deleting && shown) text = count + " shown";
+    else if (!hasButton) text = "Loading…";
+    if (text) line.appendChild(document.createTextNode(text));
+    /* Said once: every redraw builds the line anew. */
+    if (failed && entry.announce) {
+      line.setAttribute("role", "alert");
+      entry.announce = false;
+    }
+    /* Nothing is fetched while rows are selected for deletion. */
+    if (!hasButton) return line;
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "saved-more";
+    button.dataset.focusKey = "more:" + sess.ws_id;
+    button.textContent = failed
+      ? "Retry"
+      : loading
+        ? "Loading…"
+        : "Show more (" + count + ")";
+    button.setAttribute(
+      "aria-label",
+      failed
+        ? "Retry loading the children of " + name
+        : loading
+          ? "Loading… children of " + name
+          : button.textContent + " of " + name,
+    );
+    /* Not disabled while it loads: that would drop the focus. */
+    if (loading) button.setAttribute("aria-disabled", "true");
+    button.onclick = function () {
+      if (loading) return;
+      children.ask(sess, shown > 0);
+      render();
+    };
+    line.appendChild(button);
+    return line;
+  }
+
+  /* A finished sub-agent opens to be read, as from its card.  Its tab closes
+     with its conversation, so it has to know which that is. */
+  function openSubAgent(sess, conversationId) {
+    var panes = window.TS_SHELL && window.TS_SHELL.panes;
+    if (!panes) return;
+    panes.openPane("interactive", sess.ws_id, {
+      nodeId: (opts.nodeOf && opts.nodeOf(sess)) || null,
+      name: sess.alias || sess.title || sess.name,
+      subAgent: true,
+      conversationId: conversationId,
+    });
+  }
+
+  function openSubAgentLabel(sess) {
+    return "Open: " + _sessName(sess);
+  }
+
+  /* Draw rows and, below each that is unfolded, its children.
+     `conversationId` is the nearest row above that is no sub-agent. */
+  function drawRows(rows, cols, depth, conversationId) {
+    var deleting = controller.inMode();
+    rows.forEach(function (sess) {
+      var canOpen = sess.sub_agent
+        ? !deleting
+        : !opts.canActivate || opts.canActivate(sess);
+      var open = children.isUnfolded(sess);
+      var foldable = sess.child_count > 0 && !deleting && !state.shownFilter;
+      var row = renderSessionRow(sess, {
+        columns: cols,
+        canActivate: canOpen,
+        ariaLabel: sess.sub_agent ? openSubAgentLabel : controller.ariaLabel,
+        depth: depth,
+        selecting: deleting,
+        fold: foldable
+          ? {
+              open: open,
+              toggle: function () {
+                children.toggle(sess);
+                render();
+              },
+            }
+          : null,
+        onActivate: function (s, el) {
+          if (controller.blockActivate()) return;
+          if (s.sub_agent) {
+            openSubAgent(s, conversationId);
+            return;
+          }
+          if (opts.canActivate && !opts.canActivate(s)) return;
+          if (typeof opts.onActivate === "function") opts.onActivate(s, el);
+        },
+      });
+      var target = row.querySelector(".scell-nm-btn") || row;
+      target.dataset.focusKey = "row:" + sess.ws_id;
+      /* A sub-agent is deleted with its conversation, so it has no box. */
+      if (!sess.sub_agent) controller.decorateCard(row, sess);
+      else if (deleting) {
+        row.dataset.conversation = conversationId;
+        row.title = "Deleted with its conversation";
+        if (controller.isSelected(conversationId)) {
+          row.classList.add("ws-selected");
+        }
+      }
+      opts.bodyEl.appendChild(row);
+      var entry = open && children.get(sess.ws_id);
+      if (!entry) return;
+      entry.added = null;
+      entry.rows.forEach(function (child) {
+        drawnBelow[child.ws_id] = sess.ws_id;
+      });
+      drawRows(
+        entry.rows,
+        cols,
+        depth + 1,
+        sess.sub_agent ? conversationId : sess.ws_id,
+      );
+      var line = childrenLine(sess, entry, depth + 1);
+      if (line) opts.bodyEl.appendChild(line);
+    });
+  }
+
+  /* The parent of each child on screen, by id, from the last draw. */
+  var drawnBelow = {};
+
+  /* Where the focus goes, best first: the control that had it, or what took
+     its place.  "Show more" gives way to the first row it brought; any
+     control of a row that is gone, or of its line, to the nearest row above
+     that is still there.  Asked before the rows are drawn anew. */
+  function focusAfter(key) {
+    var at = key ? key.indexOf(":") : 0;
+    var kind = key ? key.slice(0, at) : "";
+    if (kind !== "more" && kind !== "fold" && kind !== "row") return [key];
+    var id = key.slice(at + 1);
+    var entry = kind === "more" && children.get(id);
+    var keys = [key, entry && entry.added && "row:" + entry.added];
+    for (; id; id = drawnBelow[id]) keys.push("fold:" + id, "row:" + id);
+    return keys;
   }
 
   /* Tell the app before the page is drawn: a section it shows for the page
@@ -588,8 +1112,8 @@ export function createSavedTable(opts) {
   /* Re-rendering replaces the headers, pager buttons and rows, which would
      drop keyboard focus to the page.  focusedKey() names the focused control
      inside `container` by its data-focus-key, which its replacement carries
-     too; refocus() then focuses the first of `keys` that is there and
-     enabled. */
+     too; refocus() then focuses the first of `keys` that is there and can
+     take it. */
   function focusedKey(container) {
     var key = null;
     for (var el = document.activeElement; el; el = el.parentNode) {
@@ -607,7 +1131,8 @@ export function createSavedTable(opts) {
       );
       if (el && !el.disabled) {
         el.focus({ preventScroll: true });
-        return;
+        /* A row that is no control, to this viewer, doesn't take it. */
+        if (document.activeElement === el) return;
       }
     }
   }
@@ -689,6 +1214,7 @@ export function createSavedTable(opts) {
        columns stay registered while multi-selecting. */
     var deleting = controller.inMode();
     opts.headerEl.classList.toggle("saved-cols-delete", deleting);
+    opts.headerEl.classList.toggle("has-folds", hasFolds);
     var focused = focusedKey(opts.headerEl);
     opts.headerEl.replaceChildren();
     cols.forEach(function (col) {
@@ -901,14 +1427,29 @@ export function createSavedTable(opts) {
     }
   }
 
+  /* Redraw on the next frame, once for all that happens before it. */
+  var renderDue = false;
+  function renderSoon() {
+    renderDue = true;
+    requestAnimationFrame(function () {
+      if (renderDue) render();
+    });
+  }
+
   function render() {
+    renderDue = false;
     /* Measured here as well, so a page lands in the columns that fit. */
     var measured = opts.bodyEl && opts.bodyEl.clientWidth;
     if (measured) state.width = measured;
     var cols = visibleColumns();
     var rows = state.rows;
     var pages = Math.max(1, Math.ceil(state.total / PAGE_SIZE));
-    controller.setItems(rows);
+    /* Every row with a box of its own. */
+    var items = rows.slice();
+    children.each(rows, function (child) {
+      if (!child.sub_agent) items.push(child);
+    });
+    controller.setItems(items);
     var deleting = controller.inMode();
     /* Rows being selected stay as they are; their fetch waits (see
        requestPage). */
@@ -930,6 +1471,12 @@ export function createSavedTable(opts) {
       opts.filterEl.disabled = deleting;
       opts.filterEl.title = deleting ? pauseHint : "";
     }
+    hasFolds =
+      hasFolds ||
+      rows.some(function (sess) {
+        return sess.child_count > 0;
+      });
+    if (opts.bodyEl) opts.bodyEl.classList.toggle("has-folds", hasFolds);
     var focused = focusedKey(opts.bodyEl);
     /* One grid write per render: rows read it from the inherited CSS var. */
     if (opts.bodyEl) {
@@ -957,22 +1504,10 @@ export function createSavedTable(opts) {
     } else {
       if (opts.headerEl) opts.headerEl.style.display = "";
       renderHeaders(cols);
-      rows.forEach(function (sess) {
-        var row = renderSessionRow(sess, {
-          columns: cols,
-          canActivate: !opts.canActivate || opts.canActivate(sess),
-          ariaLabel: controller.ariaLabel,
-          onActivate: function (s, el) {
-            if (controller.blockActivate()) return;
-            if (opts.canActivate && !opts.canActivate(s)) return;
-            if (typeof opts.onActivate === "function") opts.onActivate(s, el);
-          },
-        });
-        row.dataset.focusKey = "row:" + sess.ws_id;
-        controller.decorateCard(row, sess);
-        opts.bodyEl.appendChild(row);
-      });
-      refocus(opts.bodyEl, [focused]);
+      var focusKeys = focusAfter(focused);
+      drawnBelow = {};
+      drawRows(rows, cols, 0, null);
+      refocus(opts.bodyEl, focusKeys);
     }
     if (deleting) controller.refreshBar();
     renderPagination(pages);
@@ -1019,7 +1554,6 @@ export function createSavedTable(opts) {
      its own width and re-renders only when that changes which columns fit.
      A hidden table measures 0 and keeps its last width. */
   if (typeof ResizeObserver === "function" && opts.bodyEl) {
-    var refit = false;
     new ResizeObserver(function (entries) {
       var width = Math.round(entries[0].contentRect.width);
       if (!width || width === state.width) return;
@@ -1030,12 +1564,7 @@ export function createSavedTable(opts) {
       /* Redraw on the next frame, not inside the observer: new rows change
          the body's height, which the browser would otherwise report as a
          resize loop. */
-      if (refit) return;
-      refit = true;
-      requestAnimationFrame(function () {
-        refit = false;
-        render();
-      });
+      renderSoon();
     }).observe(opts.bodyEl);
   }
 
@@ -1058,6 +1587,8 @@ export function createSavedTable(opts) {
       setError("");
       state.rows = [];
       state.total = 0;
+      children.reset();
+      hasFolds = false;
       state.filter = "";
       state.page = 0;
       state.shownPage = 0;
@@ -1108,6 +1639,8 @@ export function createSavedTable(opts) {
                          the controller on mode start/cancel and Select-
                          All toggle.  Caller is responsible for calling
                          setItems(items) + decorateCard() inside it.
+     onToggle          — optional (wsId, selected) => void; called when one
+                         box is ticked or cleared, which redraws nothing.
      onDeleted         — optional ids => void; called once when the user
                          closes the post-delete results modal, with the
                          ids that were deleted, just before delete mode
@@ -1168,7 +1701,7 @@ export function createSavedCardsController(opts) {
   }
 
   function ariaLabel(sess) {
-    var label = sess.alias || sess.title || sess.name || sess.ws_id;
+    var label = _sessName(sess);
     if (state.mode) return "Select " + opts.noun + ": " + label;
     return typeof opts.activateLabel === "function"
       ? opts.activateLabel(sess)
@@ -1186,10 +1719,10 @@ export function createSavedCardsController(opts) {
     chk.type = "checkbox";
     chk.className = "ws-card-check";
     chk.checked = !!state.selected[sess.ws_id];
-    var label = sess.alias || sess.title || sess.name || sess.ws_id;
+    var label = _sessName(sess);
     chk.setAttribute(
       "aria-label",
-      "Select " + label + _skillNote(sess) + " for deletion",
+      "Select " + label + _rowNote(sess) + " for deletion",
     );
     chk.dataset.focusKey = "check:" + sess.ws_id;
     chk.onclick = function (e) {
@@ -1197,6 +1730,7 @@ export function createSavedCardsController(opts) {
       if (chk.checked) state.selected[sess.ws_id] = true;
       else delete state.selected[sess.ws_id];
       card.classList.toggle("ws-selected", chk.checked);
+      if (opts.onToggle) opts.onToggle(sess.ws_id, chk.checked);
       refreshBar();
     };
     card.insertBefore(chk, card.firstChild);
@@ -1334,6 +1868,28 @@ export function createSavedCardsController(opts) {
         div.textContent = name;
         listEl.appendChild(div);
       });
+      /* Not for coordinators alone: they have no sub-agents, and their
+         children stay. */
+      var note = null;
+      if (
+        selected.some(function (wsId) {
+          return !byId[wsId] || byId[wsId].kind !== "coordinator";
+        })
+      ) {
+        note = document.createElement("p");
+        note.id = opts.idPrefix + "-note";
+        note.className = "sh-prose ws-delete-note";
+        note.textContent =
+          selected.length === 1
+            ? "Its sub-agents are deleted with it."
+            : "Their sub-agents are deleted with them.";
+        listEl.appendChild(note);
+      }
+      /* Read out as the dialog opens, with the line above the names. */
+      dlg.setAttribute(
+        "aria-describedby",
+        opts.idPrefix + "-count" + (note ? " " + note.id : ""),
+      );
     }
     var delBtn = $("confirm-btn");
     if (delBtn) {

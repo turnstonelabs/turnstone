@@ -36,6 +36,7 @@ from tests._coord_test_helpers import (
     _seed_children,
 )
 from tests._helpers import opaque_png
+from turnstone.console.collector import ClusterCollector
 from turnstone.console.coordinator_ui import ConsoleCoordinatorUI
 from turnstone.console.server import (
     _COORDINATOR_COMMANDS,
@@ -52,11 +53,12 @@ from turnstone.console.server import (
     cluster_ws_detail,
     coordinator_children,
     coordinator_tasks,
+    create_app,
 )
 from turnstone.core.attachments import (
     classify_upload as _coord_test_classify_upload,
 )
-from turnstone.core.auth import AuthResult
+from turnstone.core.auth import JWT_AUD_CONSOLE, AuthResult, create_jwt
 from turnstone.core.model_registry import UnknownModelAliasError
 from turnstone.core.session_routes import (
     AttachmentUploadHelpers,
@@ -1242,6 +1244,131 @@ def test_saved_excludes_rows_another_process_holds(saved_storage):
     assert resp.status_code == 200
     assert resp.json()["workstreams"] == []
     assert resp.json()["total"] == 0
+
+
+_SAVED_SECRET = "saved-children-test-secret-at-least-32-characters"
+
+
+def _console_saved(storage, user_id: str, *permissions: str) -> Callable[..., httpx2.Response]:
+    """``GET /v1/api/workstreams/saved`` of the real console app, as *user_id*."""
+    app = create_app(
+        collector=MagicMock(spec=ClusterCollector),
+        jwt_secret=_SAVED_SECRET,
+        auth_storage=storage,
+        router=MagicMock(),
+    )
+    client = TestClient(app)
+    token = create_jwt(
+        user_id=user_id,
+        scopes=frozenset({"read"}),
+        permissions=frozenset(permissions),
+        source="test",
+        secret=_SAVED_SECRET,
+        audience=JWT_AUD_CONSOLE,
+    )
+
+    def get(**params: Any) -> httpx2.Response:
+        return client.get(
+            "/v1/api/workstreams/saved",
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    return get
+
+
+def _pages(get: Callable[..., httpx2.Response], **params: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    while True:
+        response = get(limit=50, offset=len(rows), **params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        rows.extend(body["workstreams"])
+        if not body["workstreams"] or len(rows) >= body["total"]:
+            assert len(rows) == body["total"]
+            return rows
+
+
+@pytest.mark.parametrize(
+    ("user_id", "permissions", "top", "refused"),
+    [
+        (
+            "owner",
+            ["admin.coordinator"],
+            {"coord", "secret", "open-kid", "chat", "secret-chat"},
+            [],
+        ),
+        # The children of the private coordinator that are public stand alone.
+        (
+            "stranger",
+            ["admin.coordinator"],
+            {"coord", "secret-kid", "open-kid", "chat"},
+            ["secret", "secret-chat", "secret-chat-sub"],
+        ),
+        # Without the coordinators every child stands alone.
+        (
+            "owner",
+            [],
+            {"secret-kid", "open-kid", "chat", "secret-chat"}
+            | {f"kid-{i:03d}" for i in range(201)},
+            ["coord", "secret", "open"],
+        ),
+    ],
+)
+def test_every_saved_row_is_reached_through_the_console(
+    saved_storage, user_id: str, permissions: list[str], top: set[str], refused: list[str]
+) -> None:
+    """Paging and unfolding reach each row of the flat list once, and beyond those only
+    sub-agents, whoever asks. What the caller can't list can't be unfolded either."""
+    storage = saved_storage
+    storage.create_project("p-priv", "Private", "owner")
+    private = {"project_id": "p-priv"}
+
+    def seed(ws_id: str, **fields: Any) -> None:
+        token = f"token-{ws_id}"
+        fields = {"user_id": "alice", "fork_reservation_token": token, **fields}
+        assert storage.register_workstream(ws_id, name=f"walrus {ws_id}", **fields)
+        storage.save_message(ws_id, "user", "hello")
+
+    seed("coord", kind="coordinator")
+    for i in range(201):
+        seed(f"kid-{i:03d}", parent_ws_id="coord")
+    seed("kid-sub", parent_ws_id="kid-000", parent_call_id="c1")
+    seed("secret", kind="coordinator", **private)
+    seed("secret-kid", parent_ws_id="secret")
+    seed("open", kind="coordinator", **private)
+    seed("open-kid", parent_ws_id="open")
+    assert storage.acquire_workstream_lease(
+        "open", incarnation_token="token-open", holder="console", node_id="console", ttl_seconds=600
+    )
+    seed("chat")
+    seed("chat-sub", parent_ws_id="chat", parent_call_id="c1")
+    seed("chat-sub-sub", parent_ws_id="chat-sub", parent_call_id="c1")
+    seed("secret-chat", **private)
+    seed("secret-chat-sub", parent_ws_id="secret-chat", parent_call_id="c1", **private)
+
+    get = _console_saved(storage, user_id, *permissions)
+    first = _pages(get)
+    assert {row["ws_id"] for row in first} == top
+
+    reached, waiting = [], first
+    while waiting:
+        row = waiting.pop()
+        reached.append(row)
+        below = _pages(get, parent=row["ws_id"])
+        assert row["child_count"] == len(below), row["ws_id"]
+        waiting.extend(below)
+
+    flat = [row["ws_id"] for row in _pages(get, q="walrus")]
+    assert sorted(row["ws_id"] for row in reached if not row["sub_agent"]) == sorted(flat)
+    sub_agents = ["chat-sub", "chat-sub-sub", "kid-sub"]
+    if "secret-chat" in top:
+        sub_agents.append("secret-chat-sub")
+    assert sorted(row["ws_id"] for row in reached if row["sub_agent"]) == sub_agents
+
+    for ws_id in refused:
+        response = get(parent=ws_id)
+        assert (response.status_code, response.json()) == (404, {"error": "Workstream not found"})
 
 
 def test_send_any_admin_coordinator_caller_can_send(storage):

@@ -9,9 +9,16 @@ provisional create nor deleted, and holds no live owner lease: no process has
 it loaded. A workstream left behind by a crashed process becomes saved once its
 lease expires, whatever state it was last stored in.
 
-A page is read in two steps: the first orders the matching rows by the sort key
-alone and keeps one page of ids, and the second computes the display columns
-(message and child counts, context use, model and skill) for those ids only.
+A saved child stands below its parent instead of in the list when the same list
+has the parent, and a sub-agent is only ever below the workstream it works for.
+:func:`_saved_predicate` says what is saved for a viewer, and the rows, the test
+for a listed parent and the count of children all read it, so that the count is
+the number of rows that unfold and no row is lost between the two places.
+
+A page is read in two steps: the first counts the matching rows, orders them by
+the sort key alone and keeps one page of ids, and the second computes the
+display columns (message and child counts, context use, model and skill) for
+those ids only. Both are one statement, so the conditions run once.
 
 :func:`workstream_visible_predicate` is the SQL form of
 :meth:`turnstone.core.auth.WorkstreamProjectVisibility.ws_visibility`, which
@@ -42,6 +49,14 @@ from turnstone.core.workstream import SAVED_WORKSTREAM_SORT_KEYS, WorkstreamKind
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+#: The parent and the children of a listed row.
+_PARENT = workstreams.alias("parent")
+_CHILD = workstreams.alias("child")
+
+#: The largest offset both databases take (a signed 64-bit integer). A larger one is past the end
+#: of any list, and binding it would fail as if the database were at fault.
+_MAX_OFFSET = 2**63 - 1
 
 #: SQLite function the SQLite backend registers on every connection, because
 #: SQLite's own ``lower()`` folds ASCII letters only.
@@ -121,8 +136,10 @@ def _project_grants(project: sa.FromClause, viewer: str) -> sa.ColumnElement[boo
     return sa.or_(public, project.c.owner_id == viewer, _member(project, viewer))
 
 
-def workstream_visible_predicate(dialect_name: str, viewer: str) -> sa.ColumnElement[bool]:
-    """Rows of ``workstreams`` that *viewer* may see, as a SQL predicate.
+def workstream_visible_predicate(
+    dialect_name: str, viewer: str, row: sa.FromClause = workstreams
+) -> sa.ColumnElement[bool]:
+    """Rows of ``workstreams``, or of its alias *row*, that *viewer* may see, as a SQL predicate.
 
     Mirrors ``WorkstreamProjectVisibility(viewer).ws_visible`` for a viewer
     without service scope: a workstream with no project link, or a link to a
@@ -135,7 +152,7 @@ def workstream_visible_predicate(dialect_name: str, viewer: str) -> sa.ColumnEle
     "no such project" because project ids are never NULL and neither is the
     trimmed link.
     """
-    project_id = _trim(dialect_name, sa.func.coalesce(workstreams.c.project_id, ""))
+    project_id = _trim(dialect_name, sa.func.coalesce(row.c.project_id, ""))
     linked = projects.alias("visible_project")
     clauses: list[sa.ColumnElement[bool]] = [
         project_id == "",
@@ -143,8 +160,37 @@ def workstream_visible_predicate(dialect_name: str, viewer: str) -> sa.ColumnEle
         project_id.in_(sa.select(linked.c.project_id).where(_project_grants(linked, viewer))),
     ]
     if viewer:
-        clauses.append(workstreams.c.user_id == viewer)
+        clauses.append(row.c.user_id == viewer)
     return sa.or_(*clauses)
+
+
+def _saved_predicate(
+    dialect_name: str,
+    row: sa.FromClause,
+    kinds: Sequence[WorkstreamKind | str],
+    viewer: str | None,
+) -> sa.ColumnElement[bool]:
+    """Whether *row*, ``workstreams`` or an alias of it, is saved and *viewer*'s to list.
+
+    A sub-agent passes the viewer's rule unasked. Its own row names the person whose turn started
+    it, who may have left the project since; whoever may see its conversation may see it. So this
+    holds for a sub-agent only below a parent that was checked for the same viewer, and everything
+    else has to leave sub-agents out.
+    """
+    conditions: list[sa.ColumnElement[bool]] = [
+        sa.exists().where(conversations.c.ws_id == row.c.ws_id),
+        row.c.state.not_in(("creating", "deleted")),
+        row.c.kind.in_([WorkstreamKind(kind).value for kind in kinds]),
+        unleased_predicate(dialect_name, row),
+    ]
+    if viewer is not None:
+        conditions.append(
+            sa.or_(
+                row.c.parent_call_id.is_not(None),
+                workstream_visible_predicate(dialect_name, viewer, row),
+            )
+        )
+    return sa.and_(*conditions)
 
 
 def _listed_project(project: sa.FromClause, viewer: str | None) -> sa.ColumnElement[bool]:
@@ -172,6 +218,7 @@ def query_saved_workstreams(
     descending: bool,
     limit: int,
     offset: int,
+    parent: str | None = None,
 ) -> SavedWorkstreamPage:
     """Run one saved-list page and its total on *conn*.
 
@@ -185,7 +232,6 @@ def query_saved_workstreams(
     model_def = model_definitions.alias("model_def")
     persona = personas.alias("persona_row")
     project = projects.alias("project_row")
-    child = workstreams.alias("child")
 
     def joined(needs: frozenset[str], base: sa.FromClause = workstreams) -> sa.FromClause:
         """*base* with the lookups *needs* names, so each statement joins only
@@ -222,11 +268,10 @@ def query_saved_workstreams(
     )
     child_count = (
         sa.select(sa.func.count())
-        .select_from(child)
+        .select_from(_CHILD)
         .where(
-            child.c.parent_ws_id == workstreams.c.ws_id,
-            child.c.state != "creating",
-            child.c.parent_call_id.is_(None),
+            _CHILD.c.parent_ws_id == workstreams.c.ws_id,
+            _saved_predicate(dialect_name, _CHILD, kinds, viewer),
         )
         .scalar_subquery()
         .label("child_count")
@@ -256,18 +301,24 @@ def query_saved_workstreams(
     )
     project_needs = frozenset({"project"}) if project_names else frozenset()
 
-    conditions: list[sa.ColumnElement[bool]] = [
-        sa.exists().where(conversations.c.ws_id == workstreams.c.ws_id),
-        workstreams.c.state.not_in(("creating", "deleted")),
-        workstreams.c.parent_call_id.is_(None),
-        workstreams.c.kind.in_([WorkstreamKind(kind).value for kind in kinds]),
-        unleased_predicate(dialect_name),
-    ]
+    needle = search.strip()
+    conditions = [_saved_predicate(dialect_name, workstreams, kinds, viewer)]
+    if parent is not None:
+        conditions.append(workstreams.c.parent_ws_id == parent)
+    else:
+        conditions.append(workstreams.c.parent_call_id.is_(None))
+        if not needle:
+            # A listed parent shows the row below itself. A sub-agent is never listed, so it
+            # can't be that parent.
+            conditions.append(
+                ~sa.exists().where(
+                    _PARENT.c.ws_id == workstreams.c.parent_ws_id,
+                    _PARENT.c.parent_call_id.is_(None),
+                    _saved_predicate(dialect_name, _PARENT, kinds, viewer),
+                )
+            )
     # The lookups the conditions read, for the count as much as the page.
     condition_needs: frozenset[str] = frozenset()
-    if viewer is not None:
-        conditions.append(workstream_visible_predicate(dialect_name, viewer))
-    needle = search.strip()
     if needle:
         # The fields the browser's filter matched, joined the same way. Each
         # field and the search fold through one function, so text typed
@@ -325,17 +376,17 @@ def query_saved_workstreams(
     sort_key, sort_needs = sort_keys[sort]
     direction = sa.desc if descending else sa.asc
 
-    total = int(
-        conn.execute(
-            sa.select(sa.func.count()).select_from(joined(condition_needs)).where(*conditions)
-        ).scalar_one()
-    )
-    if not limit or offset >= total:
-        return SavedWorkstreamPage(rows=[], total=total)
+    def count_matches() -> int:
+        matches = sa.select(sa.func.count()).select_from(joined(condition_needs)).where(*conditions)
+        return int(conn.execute(matches).scalar_one())
 
-    keys = sa.select(workstreams.c.ws_id, sort_key.label("sort_key")).select_from(
-        joined(condition_needs | sort_needs)
-    )
+    if not limit or offset > _MAX_OFFSET:
+        return SavedWorkstreamPage(rows=[], total=count_matches())
+
+    # Each row carries the total, so the conditions are worked out once for both.
+    keys = sa.select(
+        workstreams.c.ws_id, sort_key.label("sort_key"), sa.func.count().over().label("total")
+    ).select_from(joined(condition_needs | sort_needs))
     order_by = [direction(keys.selected_columns.sort_key)]
     if sort != "ws_id":
         # A total order keeps rows from repeating or vanishing between pages.
@@ -363,6 +414,9 @@ def query_saved_workstreams(
             context_ratio,
             workstreams.c.project_id,
             workstreams.c.persona,
+            workstreams.c.parent_ws_id,
+            workstreams.c.parent_call_id.is_not(None).label("sub_agent"),
+            page_keys.c.total,
         )
         .select_from(
             joined(
@@ -373,4 +427,8 @@ def query_saved_workstreams(
         .order_by(*final_order)
     )
     rows = [dict(row._mapping) for row in conn.execute(page)]
+    if not rows:
+        # No row to read it from: nothing matches, or the page starts past the end.
+        return SavedWorkstreamPage(rows=[], total=count_matches() if offset else 0)
+    total = [row.pop("total") for row in rows][0]
     return SavedWorkstreamPage(rows=rows, total=total)

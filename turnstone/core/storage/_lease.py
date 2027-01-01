@@ -425,13 +425,17 @@ def end_foreign_node_watches_on_connection(
     return sorted((dict(row._mapping) for row in ended), key=lambda watch: watch["watch_id"])
 
 
-@functools.cache
-def unleased_predicate(dialect_name: str) -> sa.ColumnElement[bool]:
-    """Rows offline maintenance may touch: no holder, or an expired lease."""
+def unleased_predicate(
+    dialect_name: str, row: sa.FromClause = workstreams
+) -> sa.ColumnElement[bool]:
+    """Rows offline maintenance may touch: no holder, or an expired lease.
+
+    *row* is ``workstreams`` or an alias of it.
+    """
     return sa.or_(
-        workstreams.c.lease_holder.is_(None),
-        workstreams.c.lease_expires_ms.is_(None),
-        workstreams.c.lease_expires_ms <= db_now_ms(dialect_name),
+        row.c.lease_holder.is_(None),
+        row.c.lease_expires_ms.is_(None),
+        row.c.lease_expires_ms <= db_now_ms(dialect_name),
     )
 
 

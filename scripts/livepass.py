@@ -112,6 +112,17 @@ Task-agent harness (/taskagent/livepass.html): the task_agent card — a task
   TASKAGENT-READY-<steps> on
   success, TASKAGENT-FAILED-... / TASKAGENT-ERROR when routing breaks, so a
   broken card can't screenshot green.
+Lists harness (/lists/livepass.html): the saved table of each page, its real
+  markup and its real set-up from app.js, over a stubbed server that answers
+  GET /v1/api/workstreams/saved with and without ?parent=.
+  ?state=folded (default) · unfolded (every level of one conversation)
+  · failed (its children couldn't be loaded) · more (50 of 162 children)
+  · search (flat, with the counts) · delete (the unfolded rows selected)
+  · ticked (one conversation selected, and its sub-agents with it)
+  + &page=node (default: console) · &theme=light · &scope=read.
+  document.title stamps LISTS-READY-<state>, LISTS-FAILED-<state> (the console
+  says what isn't there as expected, or which count is cut off) or
+  LISTS-ERROR.
 Sub-agent harness (/subagent/livepass.html): the card of a sub-agent and its
   own tab, on the WHOLE real pane over a stubbed fetch and event stream.
   ?state=running (default: a batch waits for one answer) · nested (questions
@@ -213,6 +224,26 @@ def extract_admin_fragment() -> str:
     start = html.index('<div id="admin-layout"')
     end = html.index("<!-- /admin-layout -->") + len("<!-- /admin-layout -->")
     return html[start:end]
+
+
+def extract_section(index: Path, section_id: str) -> str:
+    """One <section>, verbatim from the tree.  It must hold no other."""
+    html = index.read_text(encoding="utf-8")
+    start = html.rindex("<section", 0, html.index(f'id="{section_id}"'))
+    end = html.index("</section>", start) + len("</section>")
+    return html[start:end]
+
+
+def extract_functions(script: Path, names: tuple[str, ...]) -> str:
+    """Top-level functions of a classic script, verbatim from the tree."""
+    source = script.read_text(encoding="utf-8")
+    found = []
+    for name in names:
+        match = re.search(rf"^function {re.escape(name)}\(.*?^}}\n", source, re.S | re.M)
+        if not match:
+            raise SystemExit(f"livepass: no function {name} in {script}")
+        found.append(match.group(0))
+    return "".join(found)
 
 
 def extract_proxy_shim(prefix: str = "/node/livepass-node") -> str:
@@ -1749,6 +1780,210 @@ SUBAGENT_TEMPLATE = """<!doctype html>
 
 
 # --------------------------------------------------------------------------
+# Lists harness — the saved table of the node's page and of the console, each
+# with its markup from index.html and its set-up from app.js, over a stubbed
+# server that keeps to the endpoint's contract: what is left out of the list,
+# what ?parent= answers, and child_count.
+# --------------------------------------------------------------------------
+LISTS_TEMPLATE = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>lists livepass</title>
+    <link rel="stylesheet" href="/shared/fonts.css" />
+    <link rel="stylesheet" href="shared/base.css" />
+    <link rel="stylesheet" href="shared/ui-base.css" />
+    <link rel="stylesheet" href="shared/chat.css" />
+    <link rel="stylesheet" href="shared/conversation.css" />
+    <link rel="stylesheet" href="shared/cards.css" />
+    <script>
+      const q = new URLSearchParams(location.search);
+      const NODE = q.get("page") === "node";
+      const sheet = document.createElement("link");
+      sheet.rel = "stylesheet";
+      sheet.href = NODE ? "ui-static/style.css" : "console-static/style.css";
+      document.currentScript.after(sheet);
+    </script>
+    <link rel="stylesheet" href="shared/shell.css" />
+    <link rel="stylesheet" href="shared/interactive.css" />
+    <link rel="stylesheet" href="shared/hatch.css" />
+    <style>
+      /* Harness-only framing (NOT under review): the page that scrolls. */
+      html, body { height: auto; overflow: auto; }
+      body { display: block; margin: 0; background: var(--bg); color: var(--ink); }
+      #cell { padding: 16px; }
+    </style>
+  </head>
+  <body>
+    <div id="cell">
+      <!-- SECTIONS:BEGIN -->
+      <!-- SECTIONS:END -->
+    </div>
+    <!-- DIALOGS:BEGIN -->
+    <!-- DIALOGS:END -->
+    <div id="toast" role="status" aria-live="polite"></div>
+    <script>
+      const state = q.get("state") || "folded";
+      if (q.get("theme") === "light") document.documentElement.dataset.theme = "light";
+      const SCOPES = q.get("scope") || "read,write";
+      sessionStorage.setItem("turnstone_scopes", SCOPES);
+      document.getElementById(NODE ? "saved-coordinators" : "dashboard-saved-ws").remove();
+
+      // Every saved row, parents and children alike.
+      const hours = (n) => new Date(Date.now() - n * 3600000).toISOString().slice(0, 19);
+      let ROWS = [];
+      const add = (ws_id, name, parent_ws_id, extra) => ROWS.push(Object.assign({
+        ws_id, name, title: name, alias: null, parent_ws_id: parent_ws_id || null,
+        sub_agent: false, kind: "interactive", node_id: "node-1", state: "idle",
+        launch_skill: null, model_alias: "sonnet-4-6", project_id: null, persona: "engineer",
+        context_ratio: 0.31, message_count: 14, updated: hours(ROWS.length + 1),
+      }, extra));
+      const agent = (ws_id, name, parent, extra) =>
+        add(ws_id, name, parent, Object.assign({ sub_agent: true, persona: null }, extra));
+      add("c0a1", "Nightly triage of the open issues", null,
+        { kind: "coordinator", node_id: "console", launch_skill: "issue-triage" });
+      add("b1a1", "Why did the backup fail last night?", "c0a1", { context_ratio: 0.72 });
+      agent("a1a1", "Read the logs of the last night", "b1a1");
+      agent("a2a1", "Check the old logs for the same error", "a1a1");
+      agent("a3a1", "Unpack the logs from March", "a2a1", { launch_skill: "log-analysis" });
+      agent("a1a2", "Check the disks of the three hosts", "b1a1", { state: "error" });
+      add("b1a2", "Close what was fixed", "c0a1", { launch_skill: "issue-triage" });
+      add("e1a1", "Import the March invoices", null, { launch_skill: "spreadsheet-import" });
+      for (let n = 1; n <= 162; n += 1)
+        agent("f" + String(n).padStart(3, "0"), "Invoice " + (1000 + n), "e1a1");
+      add("d1a1", "Draft the release notes", "0pen", { context_ratio: 0 });
+      add("d1a2", "A very long name that somebody gave to a conversation about logs, "
+        + "without thinking of the lists that it has to fit in");
+      add("d1a3", "Say hello", null, { state: "error", message_count: 2 });
+
+      const admitted = () => ROWS.filter((row) => !NODE || row.kind === "interactive");
+      const childrenOf = (id) => admitted().filter((row) => row.parent_ws_id === id);
+      const saved = (params) => {
+        const rows = admitted();
+        const text = (params.get("q") || "").toLowerCase();
+        const parent = params.get("parent");
+        const at = Number(params.get("offset") || 0);
+        const found = parent ? childrenOf(parent) : rows.filter((row) => !row.sub_agent && (text
+          ? row.name.toLowerCase().includes(text)
+          : !rows.some((other) => other.ws_id === row.parent_ws_id)));
+        const limit = Number(params.get("limit"));
+        return { total: found.length, limit, offset: at,
+          workstreams: found.slice(at, at + limit).map((row) =>
+            Object.assign({ child_count: childrenOf(row.ws_id).length }, row)) };
+      };
+      window.fetch = async (url, options) => {
+        const { pathname, searchParams } = new URL(url, location.href);
+        let status = 200;
+        let body = {};
+        if (pathname.endsWith("/workstreams/saved")) {
+          if (searchParams.get("parent") && state === "failed") status = 503;
+          else body = saved(searchParams);
+        } else if (pathname.endsWith("/whoami")) {
+          body = { user_id: "u1", username: "you", scopes: SCOPES, permissions: "" };
+        } else if (pathname.endsWith("/delete")) {
+          const id = NODE ? pathname.split("/").at(-2) : JSON.parse(options.body).ws_id;
+          for (let gone = [id]; gone.length; ) {
+            ROWS = ROWS.filter((row) => !gone.includes(row.ws_id));
+            gone = ROWS.filter((row) => row.sub_agent && gone.includes(row.parent_ws_id))
+              .map((row) => row.ws_id);
+          }
+        }
+        return new Response(JSON.stringify(body),
+          { status, headers: { "Content-Type": "application/json" } });
+      };
+      window.TS_SHELL = {
+        panes: { openPane: (...args) => console.log("openPane", JSON.stringify(args)) },
+        notifySessionClosed() {},
+      };
+      // What app.js has around the functions below.
+      let _wsTable = null;
+      let _coordTable = null;
+      const _hasCoordPermission = () => true;
+      const dashboardResumeSession = (id) => console.log("resume", id);
+      const loadDashboard = () => _wsTable.load();
+      const loadSavedWorkstreams = loadDashboard;
+      const loadSavedCoordinators = () => _coordTable.load();
+    </script>
+    <script>
+      /* APP */
+    </script>
+    <script type="module">
+      import "./shared/hatch.js";
+      import "./shared/cards.js";
+      const settled = (ms) => new Promise((done) => setTimeout(done, ms || 60));
+      const cell = document.getElementById("cell");
+      const row = (id) => cell.querySelector('[data-ws-id="' + id + '"]');
+      const unfold = async (...ids) => {
+        for (const id of ids) {
+          row(id).querySelector(".saved-fold").click();
+          await settled();
+        }
+      };
+      const LEVELS = NODE ? ["b1a1", "a1a1", "a2a1"] : ["c0a1", "b1a1", "a1a1", "a2a1"];
+
+      // Every scene: what happens on the page, and how many of what a person
+      // has to see at the end, on the console and on the node.
+      const SCENES = {
+        folded: { want: { ".saved-row": [5, 6], ".saved-fold": [2, 2] }, play() {} },
+        unfolded: { want: { ".saved-row": [11, 10], '.saved-fold[aria-expanded="true"]': [4, 3] },
+          play: () => unfold(...LEVELS) },
+        failed: { want: { ".saved-row": [5, 6], ".saved-children-line .saved-more": [1, 1] },
+          play: () => unfold(LEVELS[0]) },
+        more: { want: { ".saved-row": [55, 56], ".saved-more": [1, 1] }, play: () => unfold("e1a1") },
+        search: { want: { ".saved-row": [5, 4], ".saved-fold": [0, 0], ".saved-count": [3, 2] },
+          async play() {
+          const box = cell.querySelector(".saved-filter");
+          box.value = "the";
+          box.dispatchEvent(new Event("input"));
+          await settled(400);
+        } },
+        delete: { want: { ".saved-row": [11, 10], ".ws-card-check": [7, 6], ".saved-fold": [0, 0],
+          ".ws-selected": [11, 10] }, async play() {
+          await unfold(...LEVELS);
+          cell.querySelector(".ws-delete-btn").click();
+          cell.querySelector(".ws-delete-selectall-btn").click();
+        } },
+        ticked: { want: { ".ws-card-check:checked": [1, 1], ".ws-selected": [5, 5] }, async play() {
+          await unfold(...LEVELS);
+          cell.querySelector(".ws-delete-btn").click();
+          row("b1a1").click();
+        } },
+      };
+
+      const scene = SCENES[state];
+      try {
+        if (NODE) _initSavedWsTable();
+        else _initSavedCoordTable();
+        (NODE ? _wsTable : _coordTable).load();
+        await settled(120);
+        await scene.play();
+        await settled(120);
+        const wrong = [];
+        for (const [selector, counts] of Object.entries(scene.want)) {
+          const n = cell.querySelectorAll(selector).length;
+          if (n !== counts[NODE ? 1 : 0])
+            wrong.push(selector + ": " + n + ", not " + counts[NODE ? 1 : 0]);
+        }
+        for (const count of cell.querySelectorAll(".saved-count")) {
+          const room = count.closest(".scell").getBoundingClientRect();
+          const at = count.getBoundingClientRect();
+          if (at.right > room.right + 0.5 || at.left < room.left - 0.5)
+            wrong.push("cut off: " + (count.getAttribute("aria-label") || count.title));
+        }
+        if (wrong.length) console.error(wrong.join("\\n"));
+        document.title = "LISTS-" + (wrong.length ? "FAILED-" : "READY-") + state;
+      } catch (e) {
+        cell.textContent = "HARNESS ERROR: " + e.message + "\\n" + (e.stack || "");
+        document.title = "LISTS-ERROR";
+      }
+    </script>
+  </body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------
 # Copy harness — the copy-to-clipboard affordances over the REAL pane.  The
 # bubbles come from the REAL replayHistory / handleEvent paths so the copy
 # sources are the ones production stashes (_copySource, the mermaid / table
@@ -2520,6 +2755,43 @@ def build(out: Path) -> None:
     symlink(sub / "shared", ROOT / "turnstone/shared_static")
     (sub / "livepass.html").write_text(SUBAGENT_TEMPLATE, encoding="utf-8")
     print(f"{sub}/livepass.html — a sub-agent's card and tab (whole real pane)")
+
+    ls = out / "lists"
+    ls.mkdir(parents=True, exist_ok=True)
+    symlink(ls / "shared", ROOT / "turnstone/shared_static")
+    symlink(ls / "ui-static", ROOT / "turnstone/ui/static")
+    symlink(ls / "console-static", ROOT / "turnstone/console/static")
+    sections = [
+        extract_section(UI_INDEX, "dashboard-saved-ws"),
+        extract_section(CONSOLE_INDEX, "saved-coordinators"),
+    ]
+    dialogs = extract_dialogs(UI_INDEX, only_id="ws-delete-dialog")
+    dialogs += extract_dialogs(CONSOLE_INDEX, only_id="coord-delete-dialog")
+    set_up = extract_functions(
+        ROOT / "turnstone/ui/static/app.js",
+        (
+            "_initSavedWsTable",
+            "startWsDeleteMode",
+            "cancelWsDeleteMode",
+            "toggleSelectAll",
+            "confirmWsDeleteSelection",
+        ),
+    ) + extract_functions(
+        ROOT / "turnstone/console/static/app.js",
+        (
+            "_canActOnSavedSession",
+            "_initSavedCoordTable",
+            "startCoordDeleteMode",
+            "cancelCoordDeleteMode",
+            "toggleCoordSelectAll",
+            "confirmCoordDeleteSelection",
+        ),
+    )
+    page = inject(LISTS_TEMPLATE, "SECTIONS", "\n".join(sections))
+    page = inject(page, "DIALOGS", "\n".join(dialogs))
+    page = page.replace("/* APP */", set_up)
+    (ls / "livepass.html").write_text(page, encoding="utf-8")
+    print(f"{ls}/livepass.html — the saved table of both pages (real set-up)")
 
     cp = out / "copy"
     cp.mkdir(parents=True, exist_ok=True)

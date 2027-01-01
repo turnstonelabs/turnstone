@@ -652,20 +652,25 @@ class SavedWorkstreamInfo(BaseModel):
     node_id: str = ""
     model_alias: str | None = None
     launch_skill: str | None = None
+    #: The total that ``parent=<this row>`` gives the same caller, sub-agents included.
     child_count: int = 0
     context_tokens: int = 0
     context_ratio: float = 0.0
     project_id: str | None = None
     persona: str | None = None
+    parent_ws_id: str | None = None
+    #: A call of the parent started it; otherwise a row with a parent is a coordinator's child.
+    sub_agent: bool = False
 
 
 class ListSavedWorkstreamsResponse(BaseModel):
     """One page of saved workstreams.
 
-    ``total`` counts every row matching the request's search, across all
-    pages; ``limit`` and ``offset`` echo the page the server applied. A server
-    older than paging sends only ``workstreams``; the defaults keep a newer
-    SDK reading it.
+    ``total`` counts every row matching the request, across all pages: the
+    top-level rows, the matches of a search, or the children of ``parent``.
+    ``limit`` and ``offset`` echo the page the server applied. A server older
+    than paging sends only ``workstreams``; the defaults keep a newer SDK
+    reading it.
     """
 
     workstreams: list[SavedWorkstreamInfo]

@@ -147,9 +147,11 @@ def _ids(rows: list[Any]) -> list[str]:
     return sorted(str(row._mapping["ws_id"]) for row in rows)
 
 
-def _saved(backend: Any) -> tuple[int, dict[str, int]]:
-    page = backend.list_saved_workstreams(kinds=["interactive"], viewer=None)
-    return page.total, {row["ws_id"]: row["child_count"] for row in page.rows}
+def _saved(backend: Any) -> tuple[int, list[str]]:
+    """A search, which is flat: in the list itself even an ordinary child of ``chat`` would
+    stand below it. The count of children isn't read, because sub-agents are in it."""
+    page = backend.list_saved_workstreams(kinds=["interactive"], viewer=None, search="chat")
+    return page.total, sorted(row["ws_id"] for row in page.rows)
 
 
 _LISTS: dict[str, Callable[[Any], Any]] = {
@@ -163,7 +165,7 @@ _LISTS: dict[str, Callable[[Any], Any]] = {
         _LONG_AGO, parent_ws_id="chat"
     ),
     "with history": lambda b: sorted(row[0] for row in b.list_workstreams_with_history()),
-    "saved, with the count of children": _saved,
+    "saved, searched": _saved,
     "search": lambda b: sorted(row[1] for row in b.search_history("walrus", 50)),
     "search of a person": lambda b: sorted(
         row[1] for row in b.search_history("walrus", 50, user_id="alice")

@@ -277,7 +277,9 @@ async function findSubAgent(caps, wsId, nodeId) {
       wsId,
     ),
   });
-  const found = await at(nodeId);
+  // The console holds no sub-agent itself: without a node only the route can say.
+  const found =
+    nodeId || !caps.cluster ? await at(nodeId) : { nodeId, state: null };
   if (found.state || !caps.cluster) return found;
   const node = await authFetch(
     "/v1/api/route?ws_id=" + encodeURIComponent(wsId),

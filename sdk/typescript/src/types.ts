@@ -360,16 +360,22 @@ export interface SavedWorkstreamInfo {
   node_id?: string;
   model_alias?: string | null;
   launch_skill?: string | null;
+  /** The total that `parent` with this row gives, sub-agents included. */
   child_count?: number;
   context_tokens?: number;
   context_ratio?: number;
   project_id?: string | null;
   /** Persona slug the workstream was created with (empty/absent = pre-persona). */
   persona?: string | null;
+  parent_ws_id?: string | null;
+  /** A call of the parent started it; otherwise a row with a parent is a
+   *  coordinator's child. */
+  sub_agent?: boolean;
 }
 
-/** One page of saved workstreams; `total` counts every matching row. A server
- *  older than paging sends only `workstreams`. */
+/** One page of saved workstreams; `total` counts every matching row: the
+ *  top-level ones, the matches of a search, or the children of `parent`. A
+ *  server older than paging sends only `workstreams`. */
 export interface ListSavedWorkstreamsResponse {
   workstreams: SavedWorkstreamInfo[];
   total?: number;
@@ -377,7 +383,7 @@ export interface ListSavedWorkstreamsResponse {
   offset?: number;
 }
 
-/** Page, search and sort for `listSavedWorkstreams`; omitted fields take the
+/** Page, search, sort and parent for `listSavedWorkstreams`; omitted fields take the
  *  server defaults (its page size, newest first). `limit: 0` returns only
  *  `total`. */
 export interface ListSavedWorkstreamsOptions {
@@ -397,6 +403,9 @@ export interface ListSavedWorkstreamsOptions {
     | "context_ratio"
     | "ws_id";
   order?: "asc" | "desc";
+  /** Only the saved workstreams directly below this ws_id: its sub-agents and a
+   *  coordinator's children. */
+  parent?: string;
 }
 
 // ---------------------------------------------------------------------------

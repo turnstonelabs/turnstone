@@ -13,6 +13,38 @@ retired. See [the release process](docs/releasing.md).
 
 ## [2027-01-01]
 
+### Added
+
+- **The saved lists show children below their parent (#1727).** On both pages, a
+  saved row with children has their number and a button that unfolds them, to any
+  depth. So finished sub-agents can be found in the list for the first time, and a
+  click opens one to read. A search stays flat and finds no sub-agents.
+- **Deleting from a saved list says that sub-agents go too.** The question before
+  the delete now mentions them, unless only coordinators are ticked. What a delete
+  takes is the same as before.
+- **`GET /v1/api/workstreams/saved` takes `parent`**, and so does
+  `list_saved_workstreams` in the SDKs (`listSavedWorkstreams` in TypeScript). It
+  returns the saved children of one workstream, sub-agents included. Every saved
+  row has `parent_ws_id` and `sub_agent`.
+
+### Changed
+
+- **The saved list counts and pages top-level rows.** A coordinator's saved child
+  is no row of its own any more where the same list has its coordinator. A program
+  that reads the whole list gets those children with `parent`. A child whose
+  coordinator is open, or not visible to the caller, keeps its row, and so does
+  every one on a node. A row is sorted by its own last change, not by its
+  children's, so a child that was used just now can be below a coordinator further
+  down the list, or on a later page. A search finds it.
+- **Custom storage backends must accept `parent` in `list_saved_workstreams`**,
+  return `parent_ws_id` and `sub_agent` with each row, and leave out rows whose
+  parent the same list has. With one that lacks the argument or the fields, the
+  saved lists answer 503.
+- **CHILDREN and `child_count` count what unfolds:** the saved children that the
+  caller can see, sub-agents included. A child that is open or has no messages
+  counts no longer. A closed coordinator with three children, one of them open,
+  said 3 and now says 2.
+
 ### Fixed
 
 - **A deleted conversation stays out of the saved list.** One deleted while the

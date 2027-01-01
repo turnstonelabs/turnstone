@@ -1016,6 +1016,24 @@ equal(tab().meta, {nodeId: 'new', name: NAME, subAgent: true}, 'and remembered f
     )
 
 
+def test_a_tab_without_a_node_asks_where_the_sub_agent_is() -> None:
+    """One made in the terminal has no node.  The console doesn't know sub-agents itself, and its
+    404 would pass for a deletion."""
+    _run(
+        r"""
+page();
+pm.openPane('interactive', SUB, {...EXTRA, nodeId: null});
+await flush();
+equal(network.requests.filter(r => r.url === path('', '')).length, 0, 'not the console itself');
+await network.reply('/v1/api/route', {node_id: 'lab', node_url: 'http://lab'});
+await says(...FINISHED);
+await loaded();
+assert(bar(), 'there to read');
+equal(tab().meta.nodeId, 'lab', 'and remembered for the next time');
+"""
+    )
+
+
 @on_both_hosts
 def test_a_sub_agent_that_nobody_can_say_anything_about(cluster: bool) -> None:
     """The node is down: that is not the end of the sub-agent, and one can ask again."""

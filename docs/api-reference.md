@@ -1041,6 +1041,13 @@ workstreams. On the console, it includes interactive workstreams and also coordi
 caller has `admin.coordinator`, sorted and paged as one list. A malformed parameter returns 400; a
 failed storage query returns 503 rather than an empty list.
 
+Without `parent` and `q`, the list has the top-level rows. A coordinator's child is left out where
+the same list has its coordinator, and otherwise keeps a row of its own: while the coordinator is
+open, when the caller can't see it, and always on a node. A sub-agent is never a row of the list.
+To read what is below a row, ask again with its `ws_id` as `parent`; a child can have children
+itself. A row is sorted by its own `updated`, not by its children's: a child that was used just now
+stands below its coordinator, wherever that one's own last change puts it.
+
 **Query parameters:**
 
 | Parameter | Default   | Description                                                                 |
@@ -1050,6 +1057,10 @@ failed storage query returns 503 rather than an empty list.
 | `q`       |           | Case-insensitive substring of the alias, title, name, project name or ws_id, at most 256 characters and no NUL |
 | `sort`    | `updated` | `updated`, `name`, `kind`, `persona`, `project`, `model`, `message_count`, `child_count`, `context_ratio` or `ws_id`; `ws_id` breaks ties |
 | `order`   | `desc`    | `asc` or `desc`                                                             |
+| `parent`  |           | Only the saved workstreams directly below this `ws_id`: its sub-agents, and a coordinator's children that this caller can see. Returns 404 when the workstream doesn't exist, isn't visible or is of a kind this list doesn't have for the caller, and also while the database can't say whether it is visible, so a 404 can pass |
+
+A search with `q` is flat: it finds children like any other row, and no sub-agents. Together with
+`parent` it searches the children of that one workstream.
 
 The project name counts for `q` and `sort=project` only when the caller holds `project.read` (the
 permission `GET /v1/api/projects` needs) and the caller's own project list includes the project.
@@ -1068,7 +1079,10 @@ Case folding covers letters beyond ASCII on SQLite; on PostgreSQL it follows the
       "title": "JWT Authentication Refactor",
       "created": "2026-03-01 10:00:00",
       "updated": "2026-03-01 11:30:00",
-      "message_count": 42
+      "message_count": 42,
+      "parent_ws_id": null,
+      "sub_agent": false,
+      "child_count": 3
     }
   ],
   "total": 137,
@@ -1077,7 +1091,8 @@ Case folding covers letters beyond ASCII on SQLite; on PostgreSQL it follows the
 }
 ```
 
-`total` counts every row matching `q` across all pages.
+`total` counts every matching row across all pages: the top-level rows, the matches of `q`, or the
+children of `parent`.
 
 Each saved workstream object:
 
@@ -1089,6 +1104,9 @@ Each saved workstream object:
 | `created`       | string      | ISO timestamp of workstream creation       |
 | `updated`       | string      | ISO timestamp of the last conversation change (a message saved or removed) |
 | `message_count` | int         | Number of messages in the workstream       |
+| `parent_ws_id`  | string/null | The workstream it is a child or a sub-agent of |
+| `sub_agent`     | bool        | Whether a call of the parent started it; otherwise a row with a parent is a coordinator's child |
+| `child_count`   | int         | The `total` that `parent` with this `ws_id` gives the same caller, sub-agents included |
 
 ---
 
