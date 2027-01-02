@@ -157,6 +157,10 @@ function patchClusterState(data) {
       (node.workstreams || []).forEach(function (ws) {
         if (ws.id === data.ws_id) {
           if ("state" in data) ws.state = data.state;
+          // The turn is over.  Its sub-agents are too, or end in a moment after
+          // a forced stop, and the event that says so may be lost.
+          if (data.state === "idle" || data.state === "error")
+            ws.running_sub_agents = [];
           if ("tokens" in data) ws.tokens = data.tokens;
           if ("context_ratio" in data) ws.context_ratio = data.context_ratio;
           if ("activity" in data) ws.activity = data.activity;
@@ -166,6 +170,17 @@ function patchClusterState(data) {
         }
       });
     }
+  } else if (t === "ws_sub_agents") {
+    // The whole list, each time.  It can come after the conversation's
+    // ws_closed, so it never makes a row.
+    const node = clusterState.nodes[data.node_id];
+    const ws = ((node && node.workstreams) || []).find(function (row) {
+      return row.id === data.ws_id;
+    });
+    if (!ws) return;
+    ws.running_sub_agents = data.running_sub_agents || [];
+    scheduleRailRender();
+    return;
   } else if (t === "ws_created") {
     const targetNode = clusterState.nodes[data.node_id];
     if (targetNode) {
@@ -273,6 +288,17 @@ function scheduleRender() {
     _renderTimer = null;
     recomputeOverview();
     renderFromState();
+  });
+}
+
+// For what only the rail shows: the table and the counts stay as they are, and
+// so does the focus in the table.
+let _railRenderTimer = null;
+function scheduleRailRender() {
+  if (_railRenderTimer) return;
+  _railRenderTimer = requestAnimationFrame(function () {
+    _railRenderTimer = null;
+    _fireRenderSubs();
   });
 }
 
@@ -501,6 +527,7 @@ function handleClusterEvent(data) {
   }
   if (
     data.type === "cluster_state" ||
+    data.type === "ws_sub_agents" ||
     data.type === "ws_created" ||
     data.type === "ws_unloaded" ||
     data.type === "ws_closed" ||

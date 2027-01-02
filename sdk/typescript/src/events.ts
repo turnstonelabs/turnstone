@@ -2,6 +2,7 @@ import type {
   ClusterOverviewResponse,
   ClusterSnapshotNode,
   ConversationPersistenceState,
+  RunningSubAgentInfo,
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -320,6 +321,16 @@ export interface WsUnloadedEvent {
   ws_id: string;
 }
 
+/**
+ * The sub-agents at work below a conversation changed: the whole list. A `ws_state` with `idle`
+ * or `error` empties it too.
+ */
+export interface WsSubAgentsEvent {
+  type: "ws_sub_agents";
+  ws_id: string;
+  running_sub_agents: RunningSubAgentInfo[];
+}
+
 /** Discriminated union of all server SSE event types. */
 export type ServerEvent =
   | ConnectedEvent
@@ -350,7 +361,8 @@ export type ServerEvent =
   | WsActivityEvent
   | WsRenameEvent
   | WsClosedEvent
-  | WsUnloadedEvent;
+  | WsUnloadedEvent
+  | WsSubAgentsEvent;
 
 // ---------------------------------------------------------------------------
 // Console cluster SSE events
@@ -411,6 +423,17 @@ export interface ClusterWsRenameEvent {
   name: string;
 }
 
+/**
+ * The sub-agents at work below a conversation changed: the whole list. A `cluster_state` with
+ * `idle` or `error` empties it too.
+ */
+export interface ClusterWsSubAgentsEvent {
+  type: "ws_sub_agents";
+  ws_id: string;
+  node_id: string;
+  running_sub_agents: RunningSubAgentInfo[];
+}
+
 export interface ClusterSnapshotEvent {
   type: "snapshot";
   nodes: ClusterSnapshotNode[];
@@ -428,6 +451,7 @@ export type ClusterEvent =
   | ClusterWsClosedEvent
   | ClusterWsUnloadedEvent
   | ClusterWsRenameEvent
+  | ClusterWsSubAgentsEvent
   | ClusterSnapshotEvent;
 
 // ---------------------------------------------------------------------------

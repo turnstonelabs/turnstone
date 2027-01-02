@@ -5,12 +5,26 @@ The riskiest part first: a result, a question, *Always*, Stop and close, each th
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests._sub_agent_node import by_prompt, call, hand_on, lines, nodes, wait_for
+from tests._sub_agent_console import console_of
+from tests._sub_agent_node import (
+    Hang,
+    Reply,
+    by_prompt,
+    call,
+    hand_on,
+    lines,
+    nodes,
+    wait_for,
+    wait_longer,
+)
+from tests._sub_agents import PATIENCE
 from turnstone.api.server_schemas import DashboardWorkstream
+from turnstone.core import sub_agents
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -165,3 +179,148 @@ def test_close_takes_both_levels_along(node: Node) -> None:
     node.quiet()
     assert wait_for(lambda: command.poll() is not None)
     assert lines(node.result(chat)["content"], "UNKNOWN")
+
+
+# -- the console's list of the sub-agents at work ------------------------------------------------
+
+
+def _said(event: dict[str, Any]) -> Any:
+    """A list by what its items are called, another event by its state or type."""
+    if event["type"] == "ws_sub_agents":
+        return [item["name"][:1] for item in event["running_sub_agents"]]
+    return event.get("state") or event["type"]
+
+
+@pytest.mark.parametrize("how", ["finish", "cancel", "close", "delete"])
+def test_a_page_of_the_console_sees_both_levels_come_and_go(node: Node, how: str) -> None:
+    go_on = threading.Event()
+    last = (
+        Hang(go_on, Reply("G's answer")) if how == "finish" else call("bash", command="sleep 300")
+    )
+    _two_levels(node, last)
+    chat = node.chat(approve=True)
+    with console_of(node) as console:
+        page = console.open("alice")
+        node.send(chat)
+        assert wait_for(lambda: len(chat.ui._running_sub_agents) == 2)
+        c, g = _levels(node, chat)
+        console.follow()
+        at_work = [
+            {
+                "ws_id": c.id,
+                "parent_ws_id": chat.id,
+                "name": "C: the first part",
+                "state": "running",
+            },
+            {
+                "ws_id": g.id,
+                "parent_ws_id": c.id,
+                "name": "G: the lowest part",
+                "state": "running",
+            },
+        ]
+        assert page.told(chat.id)[-1] == {
+            "type": "ws_sub_agents",
+            "ws_id": chat.id,
+            "node_id": "node-a",
+            "running_sub_agents": at_work,
+            "project_id": "",
+            "user_id": "alice",
+        }
+        # One who opens the page now, and the console after its connection broke.
+        [row] = console.open("alice").rows()
+        assert row["running_sub_agents"] == at_work
+        console.reconnect()
+        [row] = console.open("alice").rows()
+        assert row["running_sub_agents"] == at_work
+
+        if how == "finish":
+            go_on.set()
+            node.finish(chat)
+        elif how == "cancel":
+            assert node.post(chat, "cancel").status_code == 200
+            node.finish(chat)
+        else:
+            node.end(chat, how)
+        node.quiet(*([chat] if how in ("finish", "cancel") else []))
+        console.follow()
+
+    shown = [_said(event) for event in page.told(chat.id)]
+    began = shown.index(["C", "G"])
+    assert shown[began - 1 : began] == [["C"]]
+    rest = shown[began + 1 :]
+    if how == "delete":
+        # Some of the ends can come before the close.  Nobody hears of those after it.
+        assert (rest[-1], rest.count("ws_closed")) == ("ws_closed", 1)
+    else:
+        lists = [said for said in rest if isinstance(said, list)]
+        assert lists[-1] == []
+        over = rest.index([])
+        after = {"finish": ["thinking", "idle"], "cancel": ["idle"], "close": ["ws_closed"]}
+        assert rest[over + 1 :] == after[how]
+        assert "idle" not in rest[:over]
+    assert not any(e.get("ws_id") in (c.id, g.id) for e in page.events)
+
+
+@pytest.mark.parametrize("hung", [False, True], ids=["in-a-command", "hung"])
+def test_no_list_follows_a_forced_stop(
+    node: Node, monkeypatch: pytest.MonkeyPatch, hung: bool
+) -> None:
+    """It says that the conversation is idle and doesn't wait for its sub-agents, which end a
+    moment later.  A page would show those once more."""
+    never = threading.Event()
+    if hung:
+        wait_longer(monkeypatch, but_on=2)
+    _two_levels(node, Hang(never, deaf=True) if hung else call("bash", command="sleep 300"))
+    chat = node.chat(approve=True)
+    with console_of(node) as console:
+        page = console.open("alice")
+        node.send(chat)
+        assert wait_for(lambda: len(chat.ui._running_sub_agents) == 2)
+        console.follow()
+
+        assert node.post(chat, "cancel", {"force": True}).status_code == 200
+        assert wait_for(lambda: not chat.ui._sub_agents), "its sub-agent didn't end"
+        never.set()
+        node.quiet(chat)
+        console.follow()
+
+        assert [_said(event) for event in page.told(chat.id)][-1] == "idle"
+        [row] = console.open("alice").rows()
+        assert row["running_sub_agents"] == []
+
+
+def test_no_list_follows_a_forced_stop_that_overtakes_a_start(
+    node: Node, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sub-agent is created, and the conversation is idle before it can say that it works."""
+    created, go_on = threading.Event(), threading.Event()
+    record_audit = sub_agents.record_audit
+
+    def slow(*args: Any, **kwargs: Any) -> None:
+        created.set()
+        assert go_on.wait(PATIENCE)
+        record_audit(*args, **kwargs)
+
+    monkeypatch.setattr(sub_agents, "record_audit", slow)
+    c = [hand_on("G: the lowest part"), "C's answer"]
+    start = hand_on("C: the first part")
+    node.model.script = by_prompt({"go": [start, start, "done"], "C:": c, "G:": ["G's answer"]})
+    chat = node.chat(approve=True)
+    with console_of(node) as console:
+        page = console.open("alice")
+        node.send(chat)
+        assert created.wait(PATIENCE)
+        assert node.post(chat, "cancel", {"force": True}).status_code == 200
+        go_on.set()
+        node.quiet(chat)
+        console.follow()
+        told = [_said(event) for event in page.told(chat.id)]
+        assert told[-1] == "idle"
+        assert not [said for said in told if isinstance(said, list)]
+
+        # The next turn's are listed as ever.
+        assert node.ask(chat, "go again") == "done"
+        node.quiet(chat)
+        console.follow()
+        assert ["C", "G"] in [_said(event) for event in page.told(chat.id)]

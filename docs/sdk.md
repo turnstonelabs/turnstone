@@ -264,6 +264,7 @@ retain any existing transcript and do not open a tokenless replacement stream.
 | `ws_rename` | `WsRenameEvent` | `ws_id`, `name` |
 | `ws_closed` | `WsClosedEvent` | `ws_id` |
 | `ws_unloaded` | `WsUnloadedEvent` | `ws_id` (this node let go of the workstream: another process took it over, or its lease lapsed; drop it from this node only) |
+| `ws_sub_agents` | `WsSubAgentsEvent` | `ws_id` (the conversation), `running_sub_agents` |
 
 **Cluster events** (from `stream_cluster_events()`):
 
@@ -277,6 +278,7 @@ retain any existing transcript and do not open a tokenless replacement stream.
 | `ws_closed` | `ClusterWsClosedEvent` | `ws_id` |
 | `ws_unloaded` | `ClusterWsUnloadedEvent` | `ws_id`, `node_id` (that node let go of the workstream; drop it from that node only) |
 | `ws_rename` | `ClusterWsRenameEvent` | `ws_id`, `name` |
+| `ws_sub_agents` | `ClusterWsSubAgentsEvent` | `ws_id` (the conversation), `node_id`, `running_sub_agents` |
 | `snapshot` | `ClusterSnapshotEvent` | `nodes`, `overview`, `timestamp` |
 
 Operator-facing workstream rows and rich state events expose only the sanitized
@@ -284,6 +286,12 @@ Operator-facing workstream rows and rich state events expose only the sanitized
 treat it as optional for compatibility with older nodes; an omitted value means
 `healthy`. Retry counts, storage errors, commit keys, and conversation content
 are never part of this status surface.
+
+`ws_sub_agents` always has the whole list of the sub-agents at work below a
+conversation, and each live row carries the same list. Replace yours with it, and
+ignore the event for a workstream you don't have. Empty the list as well when the
+conversation's state becomes `idle` or `error`. The
+[API reference](api-reference.md#get-v1apieventsglobal) describes the items.
 
 ### TurnResult
 

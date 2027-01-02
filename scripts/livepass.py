@@ -112,6 +112,15 @@ Task-agent harness (/taskagent/livepass.html): the task_agent card — a task
   TASKAGENT-READY-<steps> on
   success, TASKAGENT-FAILED-... / TASKAGENT-ERROR when routing breaks, so a
   broken card can't screenshot green.
+Rail harness (/rail/livepass.html): the rail in the REAL shell, over a made-up
+  cluster: a coordinator whose child has sub-agents on two levels, a
+  conversation with some, one with twelve that stay folded, and a project group
+  where one waits for approval.
+  ?state=folded (default) · unfolded (every level)
+  + &rail=strip (folded to glyphs) · &theme=light.  Below 769px the rail is the
+  drawer, and the page opens it.  document.title stamps RAIL-READY-<state>,
+  RAIL-FAILED-<state> (the console says which count is off or which button
+  covers something) or RAIL-ERROR.
 Lists harness (/lists/livepass.html): the saved table of each page, its real
   markup and its real set-up from app.js, over a stubbed server that answers
   GET /v1/api/workstreams/saved with and without ?parent=.
@@ -1984,6 +1993,148 @@ LISTS_TEMPLATE = """<!doctype html>
 
 
 # --------------------------------------------------------------------------
+# Rail harness — the live rail in the real shell, over the cluster state that
+# the console's page would hold.
+# --------------------------------------------------------------------------
+RAIL_TEMPLATE = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>rail livepass</title>
+    <link rel="stylesheet" href="/shared/fonts.css" />
+    <link rel="stylesheet" href="shared/base.css" />
+    <link rel="stylesheet" href="shared/ui-base.css" />
+    <link rel="stylesheet" href="shared/chat.css" />
+    <link rel="stylesheet" href="shared/conversation.css" />
+    <link rel="stylesheet" href="shared/cards.css" />
+    <link rel="stylesheet" href="static/style.css" />
+    <link rel="stylesheet" href="shared/shell.css" />
+    <link rel="stylesheet" href="shared/interactive.css" />
+  </head>
+  <body>
+    <div id="header"><div id="status-bar"></div><button id="theme-toggle">☾</button></div>
+    <div id="breadcrumb"></div>
+    <div id="main" style="padding: 18px"></div>
+    <div id="view-admin" style="display: none"></div>
+    <script>
+      const q = new URLSearchParams(location.search);
+      if (q.get("theme") === "light") document.documentElement.dataset.theme = "light";
+      sessionStorage.clear();
+      localStorage.clear();
+      window.fetch = async (url) => new Response(JSON.stringify(
+        String(url).includes("/v1/api/projects")
+          ? { projects: [{ project_id: "p1", name: "Web shop" }] } : {}),
+        { headers: { "Content-Type": "application/json" } });
+
+      // The live rows, each with its list of sub-agents at work.
+      const agent = (ws_id, parent_ws_id, name, state) =>
+        ({ ws_id, parent_ws_id, name, state: state || "running" });
+      const live = (node, id, name, state, extra) =>
+        Object.assign({ id, node, name, state, kind: "interactive" }, extra);
+      const CLUSTER = { overview: { states: { running: 3, thinking: 1, attention: 2 } }, nodes: {
+        console: { node_id: "console", workstreams: [
+          live("console", "c0", "Nightly triage of the open issues", "idle",
+            { kind: "coordinator" }),
+        ] },
+        "node-1": { node_id: "node-1", workstreams: [
+          live("node-1", "b1", "Import the March orders", "running", { parent_ws_id: "c0" }),
+          live("node-1", "b2", "Check the backup logs", "attention", {
+            parent_ws_id: "c0",
+            running_sub_agents: [
+              agent("s1", "b2", "Read the logs of the last night and list every error"),
+              agent("s2", "b2", "Compare the sizes of the last ten backups", "attention"),
+              agent("s3", "s2", "Add up what is on the second disk", "attention"),
+            ],
+          }),
+          live("node-1", "d1", "Fix the login page", "running", {
+            running_sub_agents: [
+              agent("t1", "d1", "Find out which change broke the form on the phone"),
+              agent("t2", "d1", "Try the page in an old browser"),
+              agent("t3", "d1", "Write a test for the form", "evaluation"),
+            ],
+          }),
+          live("node-1", "d2", "Ask every supplier for the new prices", "running", {
+            running_sub_agents: Array.from({ length: 12 }, (_, n) =>
+              agent("w" + n, "d2", "Write to supplier " + (n + 1))),
+          }),
+          live("node-1", "d3", "Say hello", "idle"),
+          live("node-1", "e1", "Clean up the product pictures", "attention", {
+            project_id: "p1",
+            running_sub_agents: [
+              agent("u1", "e1", "Delete the pictures nobody uses", "attention"),
+            ],
+          }),
+          live("node-1", "e2", "Translate the shipping terms", "thinking", { project_id: "p1" }),
+        ] },
+      } };
+      // What app.js has around the functions below.
+      const STATE_DISPLAY = { running: 1, thinking: 1, attention: 1, evaluation: 1, idle: 1, error: 1 };
+    </script>
+    <script>
+      /* APP */
+    </script>
+    <script>
+      const draws = [];
+      window.TURNSTONE_SHELL_CAPS = { cluster: true, brandSub: "console" };
+      window.TS_APP = {
+        boot() {},
+        getClusterState: () => CLUSTER,
+        bucketByParent: _bucketByParent,
+        buildNodeInfo: buildNodeInfoFromSnapshot,
+        onRender: (draw) => draws.push(draw),
+      };
+      window.TS_ADMIN = {};
+    </script>
+    <script type="module" src="shared/shell.js"></script>
+    <script type="module">
+      const state = q.get("state") || "folded";
+      const settled = (ms) => new Promise((done) => setTimeout(done, ms));
+      const shown = (selector) =>
+        [...document.querySelectorAll(selector)].filter((el) => el.getClientRects().length);
+      const STRIP = q.get("rail") === "strip" && innerWidth > 768;
+      // How many rows with a name and how many fold buttons a person has to see.
+      const SCENES = { folded: [8, 4], unfolded: [15, 5] };
+      try {
+        const [rows, folds] = SCENES[state];
+        for (let i = 0; i < 100 && !(window.TS_SHELL && shown(".proj-grp, .rail-burger").length); i++)
+          await settled(20);
+        if (innerWidth <= 768) document.querySelector(".rail-burger").click();
+        if (state === "unfolded")
+          for (const id of ["b2", "s2", "d1", "e1"])
+            document.querySelector('[data-focus-key="fold:node-1/' + id + '"]').click();
+        if (STRIP) document.querySelector(".rail-collapse").click();
+        // As after any state event: what is unfolded stays so.
+        draws.forEach((draw) => draw());
+        await settled(300);
+        const wrong = [];
+        const count = (what, selector, want) => {
+          const n = shown(selector).length;
+          if (n !== want) wrong.push(what + ": " + n + ", not " + want);
+        };
+        count("rows", ".nav [data-focus-key^='row:']", rows);
+        count("fold buttons", ".row-fold", STRIP ? 0 : folds);
+        for (const fold of shown(".row-fold")) {
+          const at = fold.getBoundingClientRect();
+          const line = fold.parentNode;
+          const glyph = line.querySelector(".ui-glyph").getBoundingClientRect();
+          const name = line.querySelector(".nm").getBoundingClientRect();
+          if (at.left < glyph.right || at.right > name.left || at.width < 24 || at.height < 24)
+            wrong.push("no room: " + fold.getAttribute("aria-label"));
+        }
+        if (wrong.length) console.error(wrong.join("\\n"));
+        document.title = "RAIL-" + (wrong.length ? "FAILED-" : "READY-") + state;
+      } catch (e) {
+        console.error(e);
+        document.title = "RAIL-ERROR";
+      }
+    </script>
+  </body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------
 # Copy harness — the copy-to-clipboard affordances over the REAL pane.  The
 # bubbles come from the REAL replayHistory / handleEvent paths so the copy
 # sources are the ones production stashes (_copySource, the mermaid / table
@@ -2792,6 +2943,17 @@ def build(out: Path) -> None:
     page = page.replace("/* APP */", set_up)
     (ls / "livepass.html").write_text(page, encoding="utf-8")
     print(f"{ls}/livepass.html — the saved table of both pages (real set-up)")
+
+    rl = out / "rail"
+    rl.mkdir(parents=True, exist_ok=True)
+    symlink(rl / "shared", ROOT / "turnstone/shared_static")
+    symlink(rl / "static", ROOT / "turnstone/console/static")
+    nesting = extract_functions(
+        ROOT / "turnstone/console/static/app.js",
+        ("zeroStateCounts", "buildNodeInfoFromSnapshot", "_bucketByParent"),
+    )
+    (rl / "livepass.html").write_text(RAIL_TEMPLATE.replace("/* APP */", nesting), encoding="utf-8")
+    print(f"{rl}/livepass.html — the live rail in the real shell")
 
     cp = out / "copy"
     cp.mkdir(parents=True, exist_ok=True)

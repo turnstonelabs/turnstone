@@ -603,6 +603,17 @@ export interface ClusterNodesResponse {
   total: number;
 }
 
+/** A sub-agent at work below a live conversation. */
+export interface RunningSubAgentInfo {
+  ws_id: string;
+  /** What started it: the conversation, or another sub-agent in the same list. */
+  parent_ws_id: string;
+  /** What to show: the start of its task. */
+  name: string;
+  /** `attention` or `evaluation` while it waits for a decision. */
+  state: "running" | "attention" | "evaluation";
+}
+
 export interface ClusterWorkstreamInfo {
   id: string;
   name: string;
@@ -616,6 +627,8 @@ export interface ClusterWorkstreamInfo {
   tool_calls?: number;
   /** Defaults to `healthy` when omitted by an older node. */
   persistence_state?: ConversationPersistenceState;
+  /** At every level, in the order they began. Absent means none. */
+  running_sub_agents?: RunningSubAgentInfo[];
 }
 
 export interface ClusterWorkstreamsResponse {

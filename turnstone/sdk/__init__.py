@@ -25,6 +25,7 @@ from turnstone.sdk.events import (
     ClusterWsClosedEvent,
     ClusterWsCreatedEvent,
     ClusterWsRenameEvent,
+    ClusterWsSubAgentsEvent,
     ClusterWsUnloadedEvent,
     ConnectedEvent,
     ContentEvent,
@@ -51,6 +52,7 @@ from turnstone.sdk.events import (
     WsClosedEvent,
     WsRenameEvent,
     WsStateEvent,
+    WsSubAgentsEvent,
     WsUnloadedEvent,
 )
 from turnstone.sdk.server import AsyncTurnstoneServer, TurnstoneServer
@@ -95,6 +97,7 @@ __all__ = [
     "WsRenameEvent",
     "WsClosedEvent",
     "WsUnloadedEvent",
+    "WsSubAgentsEvent",
     # Cluster events
     "ClusterEvent",
     "NodeJoinedEvent",
@@ -105,4 +108,5 @@ __all__ = [
     "ClusterWsClosedEvent",
     "ClusterWsUnloadedEvent",
     "ClusterWsRenameEvent",
+    "ClusterWsSubAgentsEvent",
 ]

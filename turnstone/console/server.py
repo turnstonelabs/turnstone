@@ -1422,8 +1422,8 @@ class _ClusterTenancyFilter:
             return True
         etype = event.get("type")
         wid = str(event.get("ws_id") or "")
-        if etype in ("ws_created", "ws_unloaded"):
-            # Both carry the row's project and owner: judged afresh, never let
+        if etype in ("ws_created", "ws_unloaded", "ws_sub_agents"):
+            # Each carries the row's project and owner: judged afresh, never let
             # through just because a close cleared the id from the hidden set.
             return self._judge(wid, event.get("project_id") or "", event.get("user_id") or "")
         if etype == "ws_closed" and wid:
@@ -1445,7 +1445,10 @@ class _ClusterTenancyFilter:
         if self._bypass:
             return False
         wid = str(event.get("ws_id") or "")
-        return event.get("type") in ("ws_created", "ws_unloaded") or wid in self._unresolved
+        return (
+            event.get("type") in ("ws_created", "ws_unloaded", "ws_sub_agents")
+            or wid in self._unresolved
+        )
 
 
 async def cluster_snapshot(request: Request) -> JSONResponse:

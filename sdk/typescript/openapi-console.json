@@ -464,7 +464,7 @@
         "tags": [
           "Streaming"
         ],
-        "description": "Server-Sent Events stream for real-time cluster updates. First event is a 'snapshot' with full cluster state, followed by incremental events including node_joined, node_lost, node_updated (a node's snapshot entry without its workstreams, sent when its health, reachability or version changes; its aggregate, server_url and max_ws are as of that moment), cluster_state, ws_created, ws_closed, ws_unloaded and ws_rename.",
+        "description": "Server-Sent Events stream for real-time cluster updates. First event is a 'snapshot' with full cluster state, followed by incremental events including node_joined, node_lost, node_updated (a node's snapshot entry without its workstreams, sent when its health, reachability or version changes; its aggregate, server_url and max_ws are as of that moment), cluster_state, ws_created, ws_closed, ws_unloaded, ws_rename and ws_sub_agents (the whole list of the sub-agents at work below a workstream; a cluster_state with idle or error also empties that list).",
         "responses": {
           "200": {
             "description": "Success"
@@ -9934,12 +9934,57 @@
             ],
             "title": "Persistence State",
             "type": "string"
+          },
+          "running_sub_agents": {
+            "description": "The sub-agents at work below this conversation, at every level, in the order they began. They are no rows of their own and no count includes them. Absent means none.",
+            "items": {
+              "$ref": "#/components/schemas/RunningSubAgentInfo"
+            },
+            "title": "Running Sub Agents",
+            "type": "array"
           }
         },
         "required": [
           "id"
         ],
         "title": "ClusterWorkstreamInfo",
+        "type": "object"
+      },
+      "RunningSubAgentInfo": {
+        "description": "A sub-agent at work below a live conversation.",
+        "properties": {
+          "ws_id": {
+            "title": "Ws Id",
+            "type": "string"
+          },
+          "parent_ws_id": {
+            "description": "What started it: the conversation, or another sub-agent in the same list.",
+            "title": "Parent Ws Id",
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "description": "What to show: the start of its task.",
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "default": "running",
+            "description": "`attention` or `evaluation` while it waits for a decision.",
+            "enum": [
+              "running",
+              "attention",
+              "evaluation"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ws_id",
+          "parent_ws_id"
+        ],
+        "title": "RunningSubAgentInfo",
         "type": "object"
       },
       "NodeDetailResponse": {

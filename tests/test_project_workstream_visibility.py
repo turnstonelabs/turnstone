@@ -10,13 +10,19 @@ direct access.
 
 from __future__ import annotations
 
+import queue
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
+from tests._coord_test_helpers import MockStorage
 from tests._storage_fakes import stamp_updated_newest_first
+from tests._sub_agent_console import console_of
+from tests._sub_agent_node import by_prompt, call, hand_on, nodes, wait_for
+from turnstone.console.collector import ClusterCollector, NodeSnapshot
+from turnstone.console.server import _ClusterTenancyFilter
 from turnstone.core.auth import (
     WorkstreamProjectVisibility,
     ensure_project_attachable,
@@ -602,6 +608,74 @@ class TestClusterTenancyFilter:
         filt._retry_after["w1"] = 0.0
         assert filt.event_visible({"type": "cluster_state", "ws_id": "w1"}) is False
         assert "w1" in filt._hidden and "w1" not in filt._unresolved
+
+
+class TestSubAgentsOfAPrivateConversation:
+    def test_nothing_of_them_follows_a_delete(
+        self, storage_backend: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A list that comes behind the close reaches nobody."""
+        storage_backend.create_project("secret", "Secret", "alice", "private")
+        with nodes(storage_backend, monkeypatch) as make_node:
+            node = make_node()
+            node.model.script = by_prompt(
+                {
+                    "go": [hand_on("C: one", "C: two"), "done"],
+                    "C:": [hand_on("G: low"), "C"],
+                    "G:": [call("bash", command="sleep 300"), "G"],
+                }
+            )
+            chat = node.chat(approve=True, project_id="secret")
+            with console_of(node) as console:
+                member, outsider = console.open("alice"), console.open("eve")
+                node.send(chat)
+                assert wait_for(lambda: len(chat.ui._running_sub_agents) == 4)
+                console.follow()
+                before = member.told(chat.id)[-1]
+                late = console.open("eve")
+
+                node.end(chat, "delete")
+                node.quiet()
+                # One that surely comes behind the close, whatever the order was above.
+                node.events.put(
+                    {
+                        "type": "ws_sub_agents",
+                        "ws_id": chat.id,
+                        "running_sub_agents": before["running_sub_agents"],
+                    }
+                )
+                console.follow()
+
+        for page in (outsider, late):
+            assert (page.rows(), page.events) == ([], [])
+        assert [item["name"][:2] for item in before["running_sub_agents"]].count("G:") == 2
+        assert member.told(chat.id)[-1] == {
+            "type": "ws_closed",
+            "ws_id": chat.id,
+            "reason": "deleted",
+        }
+
+    def test_a_list_is_judged_by_the_project_and_owner_it_carries(self) -> None:
+        """Whatever the filter of a page has recorded about the conversation."""
+        collector = ClusterCollector(storage=MockStorage(), discovery_interval=999)
+        row = {"id": "w1", "state": "running", "project_id": "p1", "user_id": "alice"}
+        collector._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a", server_url="http://node-a.example", workstreams={"w1": row}
+        )
+        page: queue.Queue[dict[str, Any]] = queue.Queue()
+        collector.register_listener(page)
+        item = {"ws_id": "s1", "parent_ws_id": "w1", "name": "the task", "state": "running"}
+        collector._apply_delta(
+            "node-a", {"type": "ws_sub_agents", "ws_id": "w1", "running_sub_agents": [item]}
+        )
+        event = page.get_nowait()
+
+        storage = _fake_storage(owner="carol", members=("bob",))
+        for user_id, sees in (("alice", True), ("bob", True), ("carol", True), ("eve", False)):
+            filt = _ClusterTenancyFilter(WorkstreamProjectVisibility(user_id, storage=storage))
+            # Judging can ask the storage, which the event loop must not wait for.
+            assert filt.event_touches_storage(event) is True
+            assert filt.event_visible(event) is sees, user_id
 
 
 class TestCreateValidatorProjectGate:

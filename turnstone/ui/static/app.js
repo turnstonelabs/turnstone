@@ -1660,7 +1660,9 @@ function dashboardResumeSession(wsId) {
     })
     .then(function (data) {
       if (!data.ws_id) return;
-      workstreams[data.ws_id] = { name: data.name, state: "idle" };
+      // It may be loaded and at work: the saved list can be out of date.
+      if (!workstreams[data.ws_id])
+        workstreams[data.ws_id] = { name: data.name, state: "idle" };
       switchTab(data.ws_id);
       hideDashboard();
     })
@@ -2099,6 +2101,14 @@ function connectGlobalSSE() {
         );
         const sub = row && row.querySelector(".dash-row-sub");
         if (sub) renderDashboardSubline(sub, roster);
+      }
+    } else if (data.type === "ws_sub_agents") {
+      // The whole list, each time.  Membership-gated like ws_activity: it can
+      // come after the conversation's ws_closed.
+      const roster = workstreams[data.ws_id];
+      if (roster) {
+        roster.running_sub_agents = data.running_sub_agents || [];
+        fireRender();
       }
     } else if (data.type === "ws_rename") {
       if (workstreams[data.ws_id]) workstreams[data.ws_id].name = data.name;
@@ -2641,6 +2651,12 @@ function applyRosterSnapshot(list, opts) {
     cur.persona = "persona" in ws ? ws.persona || "" : cur.persona || "";
     cur.persistence_state =
       "persistence_state" in ws ? ws.persistence_state || "healthy" : "healthy";
+    // No list goes with a turn that is over (see updateTabIndicator).  The REST
+    // list doesn't have this field, so it says nothing about the others.
+    if (cur.state === "idle" || cur.state === "error")
+      cur.running_sub_agents = [];
+    else if (evict || "running_sub_agents" in ws)
+      cur.running_sub_agents = ws.running_sub_agents || [];
     workstreams[ws.id] = cur;
   });
   if (evict) {
@@ -2912,6 +2928,9 @@ function updateTabIndicator(wsId, state, extra) {
   const roster = workstreams[wsId];
   if (roster) {
     roster.state = state;
+    // The turn is over.  Its sub-agents are too, or end in a moment after a
+    // forced stop, and the event that says so may be lost.
+    if (state === "idle" || state === "error") roster.running_sub_agents = [];
     if (extra) {
       if (extra.activity !== undefined) roster.activity = extra.activity || "";
       if (extra.activity_state !== undefined)
@@ -2985,6 +3004,7 @@ function getClusterState() {
       parent_ws_id: w.parent_ws_id || null,
       project_id: w.project_id || null,
       persona: w.persona || "",
+      running_sub_agents: w.running_sub_agents || [],
     });
   }
   return { nodes: { local: { workstreams: list } }, overview: {} };

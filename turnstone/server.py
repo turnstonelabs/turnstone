@@ -316,6 +316,18 @@ class WebUI(SessionUIBase):
                     }
                 )
 
+    def _broadcast_sub_agents_locked(self, running: list[dict[str, str]]) -> None:
+        """Send the sub-agents at work below this conversation to the global SSE channel."""
+        if WebUI._global_queue is not None:
+            with contextlib.suppress(queue.Full):
+                WebUI._global_queue.put_nowait(
+                    {
+                        "type": "ws_sub_agents",
+                        "ws_id": self.ws_id,
+                        "running_sub_agents": running,
+                    }
+                )
+
     def _broadcast_intent_verdict(self, verdict: dict[str, Any]) -> None:
         """Send an LLM intent-judge verdict to the global SSE channel.
 
@@ -575,6 +587,10 @@ class SubAgentWebUI(SubAgentUI, WebUI):
         include_content: bool,
     ) -> None:
         """Nothing on the node's stream: the workstream above shows that this one waits."""
+
+    def on_rename(self, name: str) -> None:
+        super().on_rename(name)
+        self.sub_agent_changed(self.ws_id, name=name)
 
 
 def workstream_ui(ws: Workstream) -> WebUI:
@@ -1219,7 +1235,9 @@ def _build_node_snapshot(app_state: Any) -> dict[str, Any]:
                 ctx = ui._ws_context_ratio  # type: ignore[union-attr]
                 activity = ui._ws_current_activity  # type: ignore[union-attr]
                 activity_state = ui._ws_activity_state  # type: ignore[union-attr]
+                running_sub_agents = ui._running_sub_agents_locked()  # type: ignore[union-attr]
         else:
+            running_sub_agents = []
             tok = tc = 0
             ctx = 0.0
             activity = activity_state = ""
@@ -1260,6 +1278,7 @@ def _build_node_snapshot(app_state: Any) -> dict[str, Any]:
                 "project_id": ws.project_id,
                 "persona": ws.persona,
                 "pending_approval_details": approval_details,
+                "running_sub_agents": running_sub_agents,
             }
         )
     return {
