@@ -1984,6 +1984,35 @@
                     </select>
                   </div>
                 </div>
+                <div class="field-pair">
+                  <div id="model-service-tier-field" hidden>
+                    <label for="model-service-tier"
+                      >Speed
+                      <span class="label-hint"
+                        >Fast and Ultrafast cost more per token</span
+                      ></label
+                    >
+                    <select id="model-service-tier">
+                      <option value="">OpenAI project setting</option>
+                      <option value="default">Standard</option>
+                      <option value="fast">Fast</option>
+                      <option value="ultrafast">Ultrafast</option>
+                    </select>
+                  </div>
+                  <div id="model-prompt-cache-ttl-field" hidden>
+                    <label for="model-prompt-cache-ttl"
+                      >Cache lifetime
+                      <span class="label-hint"
+                        >12 hours doubles the price of cache writes</span
+                      ></label
+                    >
+                    <select id="model-prompt-cache-ttl">
+                      <option value="">Provider default</option>
+                      <option value="30m">30 minutes</option>
+                      <option value="12h">12 hours</option>
+                    </select>
+                  </div>
+                </div>
               </div>
 
               <div id="model-server-compat-section" hidden>

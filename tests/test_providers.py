@@ -6562,7 +6562,7 @@ class TestOpenAIPromptCaching:
             "gpt-5-pro",
         ):
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert kwargs.get("prompt_cache_retention") == "24h", f"Failed for {model}"
             assert "prompt_cache_options" not in kwargs
 
@@ -6570,7 +6570,7 @@ class TestOpenAIPromptCaching:
         """GPT-5.6 uses the replacement cache API introduced in SDK 2.45."""
         for model in ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert kwargs.get("prompt_cache_options") == {"ttl": "30m"}, model
             assert "prompt_cache_retention" not in kwargs
 
@@ -6590,7 +6590,7 @@ class TestOpenAIPromptCaching:
         } <= set(tiers)
         for model in tiers:
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert kwargs.get("prompt_cache_options") == {"ttl": "30m"}, model
             assert "prompt_cache_retention" not in kwargs, model
 
@@ -6598,7 +6598,7 @@ class TestOpenAIPromptCaching:
         """Non-GPT-5 models do not get cache retention."""
         for model in ("o3", "o4-mini", "local-model", "gpt-4o"):
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert "prompt_cache_retention" not in kwargs, f"Unexpected retention for {model}"
             assert "prompt_cache_options" not in kwargs, f"Unexpected options for {model}"
 

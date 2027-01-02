@@ -810,6 +810,13 @@ class ModelCapabilities:
     # cached prefix when effort changes. Standard single-agent requests only;
     # pro mode and requests with sampling parameters retain request-level reasoning.
     supports_reasoning_config_updates: bool = False
+    # Speed and prompt-cache lifetime, set by the operator on the model definition and sent to
+    # OpenAI's own API only.  ``service_tier`` is "default", "fast" or "ultrafast", "" = omit, so
+    # the setting of the OpenAI project applies.  ``prompt_cache_ttl`` is "30m" or "12h", "" =
+    # what ``apply_cache_retention`` picks for the model.  Neither has a ``supports_*`` flag: a
+    # model that lacks the value refuses the request, and the operator sees that.
+    service_tier: str = ""
+    prompt_cache_ttl: str = ""
 
 
 # The session effort knob is ORDINAL — snapping must respect this order.

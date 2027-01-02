@@ -22,6 +22,7 @@ from turnstone.core.providers._openai_common import (
     REASONING_MODES,
     RETRYABLE_ERROR_NAMES,
     apply_cache_retention,
+    apply_service_tier,
     apply_temperature,
     apply_tool_search,
     apply_verbosity,
@@ -645,9 +646,11 @@ class OpenAIResponsesProvider:
             kwargs["reasoning"] = reasoning
 
         apply_verbosity(kwargs, caps)
-        if not self._compat:
-            apply_cache_retention(kwargs, model)
-        if instructions and not self._compat and self.provider_name == "openai":
+        openai_api = not self._compat and self.provider_name == "openai"
+        if openai_api:
+            apply_service_tier(kwargs, caps)
+            apply_cache_retention(kwargs, model, caps)
+        if instructions and openai_api:
             # Up to GPT-6.1 the API takes this and ``instructions`` for the same
             # prompt (checked live); from GPT-6.2 on, it caches only this form.
             # Last, because the effort updates above go by position in ``input``.

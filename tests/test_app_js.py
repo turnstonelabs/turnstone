@@ -898,7 +898,8 @@ def test_model_response_controls_are_capability_driven_and_sparse() -> None:
     # The dirty flag (select touched) may only override Advanced JSON for
     # the identity that made it dirty — a stale flag from a renamed row
     # must not delete a hand-typed JSON key.
-    assert "if (_modelResponseDirty[spec.key] && sameIdentity) delete caps[spec.key]" in merge
+    # Speed and Cache lifetime keep their choice under another model, so they are exempt.
+    assert "if (_modelResponseDirty[spec.key] && (spec.provider || sameIdentity))" in merge
     # The captured-value fallback is load-bearing, not a gating bug: a value
     # lifted out of the row JSON on edit-open must stay visible and re-save
     # for the same identity even when the baseline table says unsupported.

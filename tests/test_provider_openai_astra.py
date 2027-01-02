@@ -485,6 +485,69 @@ def test_pro_mode_on_a_definition_follows_the_row(sdk_boundary, model, sent_mode
     assert requests[0]["reasoning"].get("mode") == sent_mode
 
 
+def _send(client, overrides, *, provider_name="openai", model="gpt-6.2-sol"):
+    """One request of a definition that has *overrides* in its capabilities JSON."""
+    provider = create_provider(provider_name, api_surface="responses")
+    caps = apply_capability_overrides(provider.get_capabilities(model), overrides)
+    model_turn(ModelLane(provider, client, model, capabilities=caps), [Turn.user("Hello")])
+
+
+@pytest.mark.parametrize("tier", ["default", "fast", "ultrafast"])
+@pytest.mark.parametrize("model", ["gpt-5.4", "gpt-6.2-sol", "gpt-6.3-astra", "chat-latest"])
+def test_a_speed_on_a_definition_is_sent_for_every_model(sdk_boundary, model, tier):
+    """GPT-6.3 Astra refuses "ultrafast", and the operator has to see that."""
+    client, requests, _ = sdk_boundary
+    _send(client, {}, model=model)
+    _send(client, {"service_tier": tier}, model=model)
+    without, sent = requests
+    assert sent == {**without, "service_tier": tier}
+
+
+@pytest.mark.parametrize("ttl", ["30m", "12h"])
+@pytest.mark.parametrize("model", ["gpt-5.4", "gpt-5.6-luna", "gpt-6.3-astra", "chat-latest"])
+def test_a_cache_lifetime_on_a_definition_replaces_the_models_own(sdk_boundary, model, ttl):
+    """GPT-5.4 gets this field alone, without its own ``prompt_cache_retention`` beside it."""
+    client, requests, _ = sdk_boundary
+    _send(client, {}, model=model)
+    _send(client, {"prompt_cache_ttl": ttl}, model=model)
+    without, sent = requests
+    without.pop("prompt_cache_retention", None)
+    assert sent == {**without, "prompt_cache_options": {"ttl": ttl}}
+
+
+@pytest.mark.parametrize(
+    "model,cache",
+    [
+        ("gpt-5.4", {"prompt_cache_retention": "24h"}),
+        ("gpt-6.2-sol", {"prompt_cache_options": {"ttl": "30m"}}),
+        ("chat-latest", {}),
+    ],
+)
+@pytest.mark.parametrize(
+    "tier,ttl,warnings", [("", "", 0), ("fastt", "12 hours", 2), (None, ["12h"], 2)]
+)
+def test_without_a_known_value_nothing_changes(
+    sdk_boundary, caplog, model, cache, tier, ttl, warnings
+):
+    client, requests, _ = sdk_boundary
+    _send(client, {"service_tier": tier, "prompt_cache_ttl": ttl}, model=model)
+    assert "service_tier" not in requests[0]
+    assert {k: v for k, v in requests[0].items() if k.startswith("prompt_cache")} == cache
+    assert sum("ignoring unknown" in record.getMessage() for record in caplog.records) == warnings
+
+
+@pytest.mark.parametrize(
+    "provider_name,model", [("openai-compatible", "gpt-6.2-sol"), ("xai", "grok-4.3")]
+)
+def test_other_apis_get_no_speed_and_no_cache_lifetime(sdk_boundary, provider_name, model):
+    client, requests, _ = sdk_boundary
+    _send(client, {}, provider_name=provider_name, model=model)
+    overrides = {"service_tier": "fast", "prompt_cache_ttl": "12h"}
+    _send(client, overrides, provider_name=provider_name, model=model)
+    assert requests[0] == requests[1]
+    assert not {"service_tier", "prompt_cache_options", "prompt_cache_retention"} & set(requests[1])
+
+
 @pytest.mark.parametrize(
     "provider_name,model,in_input",
     [
