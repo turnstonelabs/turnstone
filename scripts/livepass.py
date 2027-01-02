@@ -114,13 +114,11 @@ Task-agent harness (/taskagent/livepass.html): the task_agent card — a task
   broken card can't screenshot green.
 Rail harness (/rail/livepass.html): the rail in the REAL shell, over a made-up
   cluster: a coordinator whose child has sub-agents on two levels, a
-  conversation with some, one with twelve that stay folded, and a project group
-  where one waits for approval.
-  ?state=folded (default) · unfolded (every level)
-  + &rail=strip (folded to glyphs) · &theme=light.  Below 769px the rail is the
-  drawer, and the page opens it.  document.title stamps RAIL-READY-<state>,
-  RAIL-FAILED-<state> (the console says which count is off or which button
-  covers something) or RAIL-ERROR.
+  conversation with some, one with four, and a project group where one waits for
+  approval.  ?rail=strip (folded to glyphs) · &theme=light.  Below 769px the rail
+  is the drawer, and the page opens it.  document.title stamps RAIL-READY,
+  RAIL-FAILED (the console says how many rows there are or which one stands at
+  the wrong step) or RAIL-ERROR.
 Lists harness (/lists/livepass.html): the saved table of each page, its real
   markup and its real set-up from app.js, over a stubbed server that answers
   GET /v1/api/workstreams/saved with and without ?parent=.
@@ -2055,7 +2053,7 @@ RAIL_TEMPLATE = """<!doctype html>
             ],
           }),
           live("node-1", "d2", "Ask every supplier for the new prices", "running", {
-            running_sub_agents: Array.from({ length: 12 }, (_, n) =>
+            running_sub_agents: Array.from({ length: 4 }, (_, n) =>
               agent("w" + n, "d2", "Write to supplier " + (n + 1))),
           }),
           live("node-1", "d3", "Say hello", "idle"),
@@ -2088,42 +2086,32 @@ RAIL_TEMPLATE = """<!doctype html>
     </script>
     <script type="module" src="shared/shell.js"></script>
     <script type="module">
-      const state = q.get("state") || "folded";
       const settled = (ms) => new Promise((done) => setTimeout(done, ms));
       const shown = (selector) =>
         [...document.querySelectorAll(selector)].filter((el) => el.getClientRects().length);
       const STRIP = q.get("rail") === "strip" && innerWidth > 768;
-      // How many rows with a name and how many fold buttons a person has to see.
-      const SCENES = { folded: [8, 4], unfolded: [15, 5] };
+      // The rows a person has to see, each with its level.
+      const LEVELS = { c0: 0, b1: 1, b2: 1, s1: 2, s2: 2, s3: 3, d1: 0, t1: 1, t2: 1, t3: 1,
+        d2: 0, w0: 1, w1: 1, w2: 1, w3: 1, d3: 0, e1: 0, u1: 1, e2: 0 };
       try {
-        const [rows, folds] = SCENES[state];
         for (let i = 0; i < 100 && !(window.TS_SHELL && shown(".proj-grp, .rail-burger").length); i++)
           await settled(20);
         if (innerWidth <= 768) document.querySelector(".rail-burger").click();
-        if (state === "unfolded")
-          for (const id of ["b2", "s2", "d1", "e1"])
-            document.querySelector('[data-focus-key="fold:node-1/' + id + '"]').click();
         if (STRIP) document.querySelector(".rail-collapse").click();
-        // As after any state event: what is unfolded stays so.
-        draws.forEach((draw) => draw());
         await settled(300);
         const wrong = [];
-        const count = (what, selector, want) => {
-          const n = shown(selector).length;
-          if (n !== want) wrong.push(what + ": " + n + ", not " + want);
-        };
-        count("rows", ".nav [data-focus-key^='row:']", rows);
-        count("fold buttons", ".row-fold", STRIP ? 0 : folds);
-        for (const fold of shown(".row-fold")) {
-          const at = fold.getBoundingClientRect();
-          const line = fold.parentNode;
-          const glyph = line.querySelector(".ui-glyph").getBoundingClientRect();
-          const name = line.querySelector(".nm").getBoundingClientRect();
-          if (at.left < glyph.right || at.right > name.left || at.width < 24 || at.height < 24)
-            wrong.push("no room: " + fold.getAttribute("aria-label"));
-        }
+        // All but the Dashboard's.
+        const rows = shown(".nav .row").slice(1);
+        const levels = Object.values(LEVELS);
+        if (rows.length !== levels.length) wrong.push("rows: " + rows.length + ", not " + levels.length);
+        const left = (row) => row.querySelector(".ui-glyph").getBoundingClientRect().left;
+        rows.forEach((row, n) => {
+          // A level is a step of 14px, and a project group stands 8px in; the strip has one column.
+          const inset = STRIP ? 0 : levels[n] * 14 + (row.closest(".proj-grp") ? 8 : 0);
+          if (Math.abs(left(row) - left(rows[0]) - inset) > 0.5) wrong.push("step: " + row.title);
+        });
         if (wrong.length) console.error(wrong.join("\\n"));
-        document.title = "RAIL-" + (wrong.length ? "FAILED-" : "READY-") + state;
+        document.title = "RAIL-" + (wrong.length ? "FAILED" : "READY");
       } catch (e) {
         console.error(e);
         document.title = "RAIL-ERROR";

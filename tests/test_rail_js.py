@@ -13,7 +13,6 @@ import pytest
 from tests._js_harness_helpers import (
     BROWSER_FOCUS,
     FAKE_DOM,
-    FULL_SELECTORS,
     PANE_DOM,
     QUEUED_FRAMES,
     demodulize,
@@ -36,8 +35,6 @@ const refreshProjects = () => {};
 const refreshPersonas = () => {};
 const onProjectsChange = () => {};
 const onPersonasChange = () => {};
-let signInAsSomebodyElse = null;
-const onUserChange = fn => { signInAsSomebodyElse = fn; };
 const showToast = () => {};
 """
 
@@ -99,19 +96,9 @@ const paneManager = {
   onActiveChange: fn => { activated = fn; },
 };
 window.TS_SHELL = {notifySessionClosed() {}};
-FakeElement.prototype.blur = function() {
-  if (document.activeElement === this) document.activeElement = document.body;
-};
-// As in a browser, the press gives the focus unless a listener prevents it.
-const press = el => {
-  let prevented = false;
-  el.dispatchEvent({type: 'mousedown', bubbles: true, preventDefault() { prevented = true; }});
-  if (!prevented) el.focus();
-};
 const sections = {workspaces: document.createElement('div'), paneManager};
 if (caps.cluster) sections.cluster = document.createElement('div');
-const elsewhere = document.createElement('button');
-html.append(...[sections.cluster, sections.workspaces, elsewhere].filter(Boolean));
+html.append(...[sections.cluster, sections.workspaces].filter(Boolean));
 mountRail(sections, caps);
 
 // An item and the event as the contract has them; `ws_id` is the conversation.
@@ -121,14 +108,10 @@ const subAgents = (ws_id, ...running_sub_agents) => send({
   type: 'ws_sub_agents', ws_id, running_sub_agents,
   ...(NODE && {node_id: NODE, project_id: 'p9', user_id: 'u1'}),
 });
-const byKey = key => html.querySelector(`[data-focus-key="${key}"]`);
-// A node's own page names no node, and a coordinator is on the console's.
-const row = (id, node = NODE || '') => byKey(`row:${node}/${id}`);
-const fold = (id, node = NODE || '') => byKey(`fold:${node}/${id}`);
-const shown = el => { for (let at = el; at; at = at.parentNode) if (at.hidden) return false; return true; };
 const nameOf = el => el.querySelector('.nm').textContent;
-// The rows a person sees, each indented by its level.
-const tree = (root = sections.workspaces) => root.querySelectorAll('.row').filter(shown).map(el => {
+const row = name => sections.workspaces.querySelectorAll('.row').find(el => nameOf(el) === name);
+// The rows, each indented by its level.
+const tree = (root = sections.workspaces) => root.querySelectorAll('.row').map(el => {
   let level = 0;
   for (let at = el; at !== root; at = at.parentNode) if (at.classList.contains('children')) level += 1;
   return '  '.repeat(level) + nameOf(el);
@@ -206,7 +189,6 @@ def _run(page: str, steps: str) -> None:
         [
             FAKE_DOM,
             PANE_DOM,
-            FULL_SELECTORS,
             BROWSER_FOCUS,
             QUEUED_FRAMES,
             _SETUP,
@@ -228,107 +210,22 @@ subAgents('c1', item('s1', 'c1', 'Read the log'), item('t1', 's1', 'Unpack it'),
 """
 
 
-# -- Keyboard focus ------------------------------------------------------------------------------
+# -- Redraws -------------------------------------------------------------------------------------
 
 
 @_PAGES
-def test_the_focus_survives_a_redraw(page: str) -> None:
-    """The rail is rebuilt on every state event, so a key press would else land nowhere."""
+def test_a_redraw_leaves_the_focus_to_nobody(page: str) -> None:
+    """An approval question in the pane takes the cursor only where nobody has it."""
     _run(
         page,
-        _TWO_LEVELS
-        + r"""
-snapshot({id: 'c1', name: 'Fix the login page', running_sub_agents: [item('s1', 'c1', 'Read the log')]},
-  {id: 'c2', name: 'Other'}, {id: 'c3', name: 'Shoes', project_id: 'p1'});
-const keys = ['dashboard', 'project:p1', row('c2').dataset.focusKey, fold('c1').dataset.focusKey];
-if (NODE) keys.push('nodes', 'node:n1', 'state:running');
-for (const key of keys) {
-  const before = byKey(key);
-  before.focus();
-  equal(document.activeElement, before, key);
-  stateEvent('c2', 'thinking');
-  assert(!before.isConnected, 'the rail was not redrawn');
-  equal(document.activeElement, byKey(key), key);
-}
-elsewhere.focus();
-stateEvent('c2', 'running');
-equal(document.activeElement, elsewhere);
-""",
-    )
-
-
-@_PAGES
-def test_what_had_the_focus_is_gone_so_the_row_above_takes_it(page: str) -> None:
-    _run(
-        page,
-        _TWO_LEVELS
-        + r"""
-fold('c1').click();
-fold('s1').click();
-row('t1').focus();
-// What it stands below ended: both rows go at once.
-subAgents('c1', item('s2', 'c1', 'Try the form'));
-equal(document.activeElement, row('c1'));
-// A fold button goes with the last sub-agent, and its own row stays.
-fold('c1').focus();
-stateEvent('c1', 'idle');
-equal(document.activeElement, row('c1'));
-// Above c2 stands a folded sub-agent, which nobody sees.
-subAgents('c1', item('s2', 'c1', 'Try the form'));
-fold('c1').click();
-assert(row('s2') && !shown(row('s2')));
-row('c2').focus();
-send({type: 'ws_closed', ws_id: 'c2', ...(NODE && {node_id: NODE})});
-equal(document.activeElement, row('c1'));
-""",
-    )
-
-
-@_PAGES
-def test_a_mouse_click_leaves_no_focus_in_the_rail(page: str) -> None:
-    """An approval question takes the cursor only where nobody has it."""
-    _run(
-        page,
-        _TWO_LEVELS
-        + r"""
+        r"""
 snapshot({id: 'c1', name: 'Fix the login page', running_sub_agents: [item('s1', 'c1', 'Read the log')]},
   {id: 'c2', name: 'Other', project_id: 'p1'});
-for (const el of [() => row('c2'), () => fold('c1'), () => byKey('project:p1')]) {
-  // Also when the cursor was in an input line, or the keyboard had been here.
-  for (const before of [elsewhere, row('c1')]) {
-    before.focus();
-    press(el());
-    equal(document.activeElement, document.body);
-    // A redraw before the button is released: no click will come.
-    stateEvent('c2', 'thinking');
-    equal(document.activeElement, document.body);
-    el().click();
-    stateEvent('c2', 'running');
-    equal(document.activeElement, document.body);
-  }
-}
-""",
-    )
-
-
-@_PAGES
-def test_opening_a_pane_gives_the_focus_up_and_folding_keeps_it(page: str) -> None:
-    """Also with Enter, so that a question in the pane can take it."""
-    _run(
-        page,
-        _TWO_LEVELS
-        + r"""
-fold('c1').focus();
-fold('c1').click();
-stateEvent('c2', 'thinking');
-equal(document.activeElement, fold('c1'));
-// The page's pane manager tells the rail as soon as the pane is there.
-paneManager.openPane = () => activated();
-for (const id of ['c2', 's1']) {
-  row(id).focus();
-  row(id).click();
-  equal(document.activeElement, document.body);
-  stateEvent('c2', 'running');
+const head = () => sections.workspaces.querySelector('.grp-head');
+for (const control of [() => row('Other'), () => row('Read the log'), head]) {
+  control().focus();
+  equal(document.activeElement, control());
+  stateEvent('c1', 'attention');
   equal(document.activeElement, document.body);
 }
 """,
@@ -344,7 +241,7 @@ def test_a_list_leaves_the_consoles_table_alone() -> None:
 document.getElementById = () => document.createElement('div');
 currentView = 'filtered';
 subAgents('c1', item('s1', 'c1', 'Read the log'));
-equal(fold('c1').children[1].textContent, '1');
+deepEqual(tree(), ['Fix the login page', '  Read the log', 'Other']);
 equal(tablesDrawn, 0);
 stateEvent('c1', 'attention');
 equal(tablesDrawn, 1);
@@ -361,27 +258,17 @@ def test_the_event_shows_the_sub_agents_at_work_on_every_level(page: str) -> Non
         page,
         _TWO_LEVELS
         + r"""
-deepEqual(tree(), ['Fix the login page', 'Other']);
-equal(fold('c1').getAttribute('aria-expanded'), 'false');
-equal(fold('c1').getAttribute('aria-label'), 'Show 2 sub-agents of Fix the login page');
-equal(fold('c1').children[1].textContent, '2');
-fold('c1').click();
-equal(fold('c1').getAttribute('aria-expanded'), 'true');
-deepEqual(tree(), ['Fix the login page', '  Read the log', '  Try the form', 'Other']);
-equal(fold('s1').getAttribute('aria-label'), 'Show 1 sub-agent of Read the log');
-fold('s1').click();
-const open = ['Fix the login page', '  Read the log', '    Unpack it', '  Try the form', 'Other'];
-deepEqual(tree(), open);
-// The next event replaces the list, and what is unfolded stays so.
+const all = ['Fix the login page', '  Read the log', '    Unpack it', '  Try the form', 'Other'];
+deepEqual(tree(), all);
+equal(html.querySelectorAll('.rcount').length, 0);
+// The next event replaces the list.
 subAgents('c1', item('s1', 'c1', 'Read the log', 'attention'),
   item('t1', 's1', 'Unpack it', 'attention'), item('s2', 'c1', 'Try the form'));
-deepEqual(tree(), open);
-equal(row('t1').getAttribute('aria-label'), 'Unpack it, attention, sub-agent');
-// A screen reader and the tab order meet the button first, beside the row and not in it.
-equal(fold('c1').nextElementSibling, row('c1'));
-fold('c1').click();
-deepEqual(tree(), ['Fix the login page', 'Other']);
-deepEqual(opened, [], 'folding opened something');
+deepEqual(tree(), all);
+equal(row('Unpack it').getAttribute('aria-label'), 'Unpack it, attention, sub-agent');
+equal(row('Unpack it').children[0].className, 'ui-glyph ui-glyph-attention');
+subAgents('c1', item('s2', 'c1', 'Try the form'));
+deepEqual(tree(), ['Fix the login page', '  Try the form', 'Other']);
 """,
     )
 
@@ -409,11 +296,11 @@ def test_the_end_of_the_turn_empties_the_list(page: str, state: str) -> None:
         + f"const state = {json.dumps(state)};"
         + r"""
 stateEvent('c1', 'attention');
-assert(fold('c1'), 'a turn that waits keeps its sub-agents');
+assert(row('Read the log'), 'a turn that waits keeps its sub-agents');
 stateEvent('c1', state);
-equal(fold('c1'), null);
+deepEqual(tree(), ['Fix the login page', 'Other']);
 stateEvent('c1', 'running');
-equal(fold('c1'), null);
+deepEqual(tree(), ['Fix the login page', 'Other']);
 """,
     )
 
@@ -425,14 +312,12 @@ def test_a_snapshot_brings_the_list_and_an_absent_one_is_empty(page: str) -> Non
         r"""
 const c1 = {id: 'c1', name: 'Fix the login page'};
 snapshot({...c1, running_sub_agents: [item('s1', 'c1', 'Read the log'), item('x1', 'gone', 'Lost')]});
-fold('c1').click();
 deepEqual(tree(), ['Fix the login page', '  Read the log'], 'one without its parent is left out');
 for (const none of [{}, {running_sub_agents: []}]) {
   snapshot({...c1, running_sub_agents: [item('s1', 'c1', 'Read the log')]});
-  assert(fold('c1'));
+  assert(row('Read the log'));
   snapshot({...c1, ...none});
   deepEqual(tree(), ['Fix the login page']);
-  equal(fold('c1'), null);
 }
 """,
     )
@@ -447,16 +332,15 @@ def test_the_node_pages_refetch_says_nothing_about_sub_agents() -> None:
 restRows = [{ws_id: 'c1', name: 'Renamed', state: 'running'}];
 await resyncRoster();
 flushFrames();
-deepEqual(tree(), ['Renamed', 'Other']);
-assert(fold('c1'));
+deepEqual(tree(), ['Renamed', '  Read the log', '    Unpack it', '  Try the form', 'Other']);
 // But no sub-agent works once the turn is over, also if the event was lost.
 for (const state of ['idle', 'error']) {
   restRows = [{ws_id: 'c1', name: 'Renamed', state}];
   subAgents('c1', item('s1', 'c1', 'Read the log'));
-  assert(fold('c1'));
+  assert(row('Read the log'));
   await resyncRoster();
   flushFrames();
-  equal(fold('c1'), null);
+  deepEqual(tree(), ['Renamed', 'Other']);
 }
 """,
     )
@@ -474,9 +358,9 @@ for (const ws_id of ['c1', 'new1']) {
   await new Promise(setImmediate);
   flushFrames();
 }
-deepEqual(tree(), ['Fix the login page', 'Other', 'From the saved list']);
-assert(fold('c1'));
-equal(row('c1').getAttribute('aria-label'), 'Fix the login page, running, interactive');
+deepEqual(tree(), ['Fix the login page', '  Read the log', '    Unpack it', '  Try the form',
+  'Other', 'From the saved list']);
+equal(row('Fix the login page').getAttribute('aria-label'), 'Fix the login page, running, interactive');
 """,
     )
 
@@ -497,7 +381,7 @@ deepEqual(Object.values(state.nodes).flatMap(n => n.workstreams).map(ws => ws.id
     )
 
 
-def test_a_coordinator_is_always_open_and_its_child_folds() -> None:
+def test_sub_agents_stand_below_a_coordinators_child() -> None:
     _run(
         "console",
         r"""
@@ -509,17 +393,15 @@ snapshot(
   {id: 'b3', name: 'Of another list', parent_ws_id: 'gone', running_sub_agents: [
     item('s3', 'b3', 'Alone')]},
 );
-equal(fold('k1', 'console'), null);
-equal(row('k1', 'console').querySelector('.rcount').textContent, '2');
-deepEqual(tree(), ['Nightly triage', '  Import', '  Backups', 'Of another list']);
-for (const id of ['b2', 's1', 'b3']) fold(id).click();
 deepEqual(tree(), ['Nightly triage', '  Import', '  Backups', '    Read the log',
   '      Unpack it', 'Of another list', '  Alone']);
 // Only a row at the left edge says its kind: the others need the room for their names.
-const tags = ['k1', 'b1', 'b2', 's1', 't1', 'b3', 's3'].map(id =>
-  row(id, id === 'k1' ? 'console' : 'n1').querySelector('.tag')?.textContent);
+const tags = sections.workspaces.querySelectorAll('.row').slice(1)
+  .map(el => el.querySelector('.tag')?.textContent);
 deepEqual(tags, ['COORD', undefined, undefined, undefined, undefined, 'INT', undefined]);
-deepEqual(html.querySelectorAll('.rcount').length, 1);
+// And only a coordinator has a number.
+equal(row('Nightly triage').querySelector('.rcount').textContent, '2');
+equal(html.querySelectorAll('.rcount').length, 1);
 """,
     )
 
@@ -533,7 +415,6 @@ snapshot({id: 'c1', name: 'Fix the login page', project_id: 'p1', running_sub_ag
   item('s1', 'c1', 'One'), item('s2', 'c1', 'Two'), item('s3', 'c1', 'Three')]});
 const group = sections.workspaces.querySelector('.proj-grp');
 equal(group.querySelector('.gcount').textContent, '1');
-fold('c1').click();
 deepEqual(tree(group), ['Fix the login page', '  One', '  Two', '  Three']);
 deepEqual(tree(), tree(group), 'a sub-agent fell out of its project');
 """,
@@ -549,17 +430,7 @@ snapshot(
     item('s1', 'c1', 'Read the log'), item('t1', 's1', 'Unpack it')]},
   {on: 'n2', id: 'c1', name: 'There', running_sub_agents: [item('s1', 'c1', 'Read the log')]},
 );
-fold('c1', 'n1').click();
-activated();
-deepEqual(tree(), ['Here', '  Read the log', 'There', '  Read the log']);
-equal(fold('s1', 'n2'), null);
-const ids = html.querySelectorAll('.children').map(el => el.id);
-equal(new Set(ids).size, ids.length);
-for (const node of ['n1', 'n2']) {
-  fold('c1', node).focus();
-  stateEvent('c1', 'attention');
-  equal(document.activeElement, fold('c1', node));
-}
+deepEqual(tree(), ['Here', '  Read the log', '    Unpack it', 'There', '  Read the log']);
 """,
     )
 
@@ -573,9 +444,7 @@ def test_a_sub_agent_opens_as_from_its_card(page: str) -> None:
         page,
         _TWO_LEVELS
         + r"""
-fold('c1').click();
-fold('s1').click();
-for (const id of ['s1', 't1', 'c1']) row(id).click();
+for (const name of ['Read the log', 'Unpack it', 'Fix the login page']) row(name).click();
 deepEqual(opened, [
   ['interactive', 's1', {nodeId: NODE, subAgent: true, name: 'Read the log', conversationId: 'c1'}],
   ['interactive', 't1', {nodeId: NODE, subAgent: true, name: 'Unpack it', conversationId: 'c1'}],
@@ -598,28 +467,11 @@ snapshot(
   {on: 'n2', id: 'b1', name: 'Backups', parent_ws_id: 'k1', running_sub_agents: [
     item('s1', 'b1', 'Read the log'), item('t1', 's1', 'Unpack it')]},
 );
-fold('b1', 'n2').click();
-fold('s1', 'n2').click();
-for (const id of ['t1', 'b1']) row(id, 'n2').click();
-row('k1', 'console').click();
+for (const name of ['Unpack it', 'Backups', 'Nightly triage']) row(name).click();
 deepEqual(opened, [
   ['interactive', 't1', {nodeId: 'n2', subAgent: true, name: 'Unpack it', conversationId: 'b1'}],
   ['interactive', 'b1', {nodeId: 'n2'}],
   ['coordinator', 'k1'],
 ]);
-""",
-    )
-
-
-@_PAGES
-def test_somebody_elses_sign_in_folds_everything(page: str) -> None:
-    _run(
-        page,
-        _TWO_LEVELS
-        + r"""
-fold('c1').click();
-signInAsSomebodyElse();
-stateEvent('c2', 'thinking');
-deepEqual(tree(), ['Fix the login page', 'Other']);
 """,
     )
