@@ -1032,7 +1032,7 @@ _ANTHROPIC_CAPABILITIES = {
 _NEXT_VERSION_NUMBER = re.compile(r"-\d{1,2}(?![0-9A-Za-z])")
 
 
-def borrowed_capability_row(model: str) -> str | None:
+def borrowed_anthropic_row(model: str) -> str | None:
     """The row *model* borrows, "default" if no row matches, ``None`` if it has its own.
 
     A name can extend a row's key and still mean that row's model: the date of an

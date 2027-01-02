@@ -18,7 +18,7 @@ from turnstone.core.lowering import (
     fold_system_turns,
     repair_wire_messages,
 )
-from turnstone.core.model_turn import ModelLane, model_turn
+from turnstone.core.model_turn import ModelLane, apply_capability_overrides, model_turn
 from turnstone.core.providers import create_provider, list_known_models, lookup_model_capabilities
 from turnstone.core.providers._openai_responses import OpenAIResponsesProvider
 from turnstone.core.trajectory import Turn
@@ -128,15 +128,23 @@ def _prepare(messages, lane):
     )
 
 
-@pytest.mark.parametrize("model,unset_effort", [("gpt-6-astra", None), ("gpt-6.1-sol", "medium")])
+@pytest.mark.parametrize(
+    "model,unset_effort",
+    [
+        ("gpt-6-astra", None),
+        ("gpt-6.1-sol", "medium"),
+        ("gpt-6.2-astra", "medium"),
+        ("gpt-6.2-sol", "medium"),
+        ("gpt-6.3-astra", "medium"),
+    ],
+)
 @pytest.mark.parametrize(
     "effort", [None, "none", "minimal", "low", "medium", "high", "xhigh", "max"]
 )
 def test_sampling_on_real_responses_sdk(sdk_boundary, model, unset_effort, effort):
-    # Neither model has a "none" level, so the knob's none is omitted and
-    # minimal snaps to low.  An unset knob falls to the row's default effort:
-    # Astra's row declares no default (the server picks), while GPT-6.1 Sol's
-    # row declares the documented medium.
+    # None of these models has a "none" level, so the knob's none is omitted
+    # and minimal snaps to low.  An unset knob falls to the row's default
+    # effort, medium; GPT-6 Astra's row declares no default, so the server picks.
     client, requests, _ = sdk_boundary
     provider = create_provider("openai", api_surface="chat")
     caps = provider.get_capabilities(model)
@@ -271,8 +279,9 @@ def test_tool_continuation_preserves_reasoning_and_inline_instructions(sdk_bound
 
     sent = requests[1]
     assert turns == before
-    assert sent["instructions"] == requests[0]["instructions"] == "Base instructions"
+    assert sent["input"][:2] == requests[0]["input"]
     assert sent["input"] == [
+        {"type": "message", "role": "developer", "content": "Base instructions"},
         {"type": "message", "role": "user", "content": "Look it up"},
         {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "opaque"},
         {"type": "function_call", "call_id": "call_test", "name": "lookup", "arguments": "{}"},
@@ -373,6 +382,7 @@ def test_phased_replay_through_sdk(sdk_boundary, replay_reasoning):
     assert turns == before
     items = requests[1]["input"]
     expected = [
+        {"type": "message", "role": "developer", "content": "Base"},
         {"type": "message", "role": "user", "content": "Find it"},
         {"type": "message", "role": "assistant", "content": "Checking. ", "phase": "commentary"},
         {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "opaque"},
@@ -427,6 +437,7 @@ def test_a_reply_with_a_repeated_call_id_goes_back_as_it_was_written(sdk_boundar
     turns.extend([first.turn, Turn.tool(first.turn.tool_calls[0].id, "Found")])
     model_turn(lane, turns, prepare_wire=_prepare)
     assert requests[1]["input"] == [
+        {"type": "message", "role": "developer", "content": "Base"},
         {"type": "message", "role": "user", "content": "Find it"},
         {"type": "message", "role": "assistant", "content": "Checking.", "phase": "commentary"},
         {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
@@ -463,10 +474,58 @@ def test_instruction_position_and_content_parts(role, native):
         assert len(items) == 1
 
 
+@pytest.mark.parametrize("model,sent_mode", [("gpt-6.2-astra", "pro"), ("gpt-6.3-astra", None)])
+def test_pro_mode_on_a_definition_follows_the_row(sdk_boundary, model, sent_mode):
+    """GPT-6.3 Astra refuses a request that names the mode."""
+    client, requests, _ = sdk_boundary
+    provider = create_provider("openai")
+    caps = apply_capability_overrides(provider.get_capabilities(model), {"reasoning_mode": "pro"})
+    model_turn(ModelLane(provider, client, model, capabilities=caps), [Turn.user("Hello")])
+    assert requests[0]["reasoning"]["effort"] == "medium"
+    assert requests[0]["reasoning"].get("mode") == sent_mode
+
+
+@pytest.mark.parametrize(
+    "provider_name,model,in_input",
+    [
+        ("openai", "gpt-5.4", True),
+        ("openai", "gpt-6.2-sol", True),
+        # No row, and no version in the name.
+        ("openai", "chat-latest", True),
+        # Another API, whatever the model is called there.
+        ("openai-compatible", "gpt-6.2-sol", False),
+        ("xai", "gpt-6.2-sol", False),
+    ],
+)
+def test_system_prompt_is_an_input_item_on_openais_own_api(
+    sdk_boundary, provider_name, model, in_input
+):
+    client, requests, _ = sdk_boundary
+    provider = create_provider(provider_name, api_surface="responses")
+    lane = ModelLane(provider, client, model, capabilities=provider.get_capabilities(model))
+    model_turn(lane, [Turn.system("Base"), Turn.user("Hello")], prepare_wire=_prepare)
+    model_turn(lane, [Turn.user("Hello")], prepare_wire=_prepare)
+
+    sent, without_prompt = requests
+    user = {"type": "message", "role": "user", "content": "Hello"}
+    if in_input:
+        assert "instructions" not in sent
+        assert sent["input"] == [{"type": "message", "role": "developer", "content": "Base"}, user]
+    else:
+        assert sent["instructions"] == "Base"
+        assert sent["input"] == [user]
+    assert "instructions" not in without_prompt
+    assert without_prompt["input"] == [user]
+
+
 @pytest.mark.parametrize(
     "provider_name,model,native",
     [
         ("openai", "gpt-6-astra", True),
+        ("openai", "gpt-6.1-terra", True),
+        ("openai", "gpt-6.2-astra", True),
+        ("openai", "gpt-6.2-sol", True),
+        ("openai", "gpt-6.3-astra", True),
         ("openai", "gpt-5.6-sol", False),
         ("openai", "gpt-6-sol", False),
         ("openai", "gpt-6-luna", False),

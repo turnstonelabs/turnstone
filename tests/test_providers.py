@@ -25,6 +25,7 @@ from turnstone.core.providers._openai_common import (
     apply_cache_retention,
     apply_temperature_and_effort,
     apply_tool_search,
+    borrowed_openai_row,
     extract_usage,
     format_citations,
     lookup_openai_capabilities,
@@ -3117,11 +3118,11 @@ class TestAnthropicHelpers:
             == _ANTHROPIC_CAPABILITIES[f"claude-fable-{version}"]
         )
 
-    def test_borrowed_capability_row(self) -> None:
+    def test_borrowed_anthropic_row(self) -> None:
         """A further version number is another model; a date or a suffix is not."""
         from turnstone.core.providers._anthropic import (
             _ANTHROPIC_CAPABILITIES,
-            borrowed_capability_row,
+            borrowed_anthropic_row,
         )
 
         for model in (
@@ -3130,12 +3131,12 @@ class TestAnthropicHelpers:
             "claude-fable-5-2-fast",
             "claude-opus-5-6-1m",
         ):
-            assert borrowed_capability_row(model) is None, model
-        assert borrowed_capability_row("claude-opus-5-99") == "claude-opus-5"
-        assert borrowed_capability_row("claude-opus-5-99-1m") == "claude-opus-5"
-        assert borrowed_capability_row("claude-opus-5-5@20260922") == "claude-opus-5"
-        assert borrowed_capability_row("claude-opus-99") == "default"
-        assert borrowed_capability_row("gateway/claude-opus-5") == "default"
+            assert borrowed_anthropic_row(model) is None, model
+        assert borrowed_anthropic_row("claude-opus-5-99") == "claude-opus-5"
+        assert borrowed_anthropic_row("claude-opus-5-99-1m") == "claude-opus-5"
+        assert borrowed_anthropic_row("claude-opus-5-5@20260922") == "claude-opus-5"
+        assert borrowed_anthropic_row("claude-opus-99") == "default"
+        assert borrowed_anthropic_row("gateway/claude-opus-5") == "default"
 
     def test_capabilities_opus_4_8(self) -> None:
         from turnstone.core.providers._anthropic import AnthropicProvider
@@ -4253,10 +4254,10 @@ class TestOpenAIParameterGating:
         assert none_kwargs["temperature"] == 0.7
         assert none_kwargs["reasoning_effort"] == "none"
 
-    def test_gpt56_sol_id_resolves_by_prefix(self) -> None:
-        """The explicit "gpt-5.6-sol" id and dated Sol snapshots inherit
-        the Sol/alias row (incl. "max") by longest-prefix match."""
-        assert "max" in lookup_openai_capabilities("gpt-5.6-sol").reasoning_effort_values
+    def test_gpt56_sol_row_equals_the_alias_row(self) -> None:
+        """The bare alias routes to Sol, so a change to one row belongs in the
+        other.  A dated id inherits its row by longest-prefix match."""
+        assert OPENAI_CAPABILITIES["gpt-5.6-sol"] == OPENAI_CAPABILITIES["gpt-5.6"]
         assert "max" in lookup_openai_capabilities("gpt-5.6-2026-07-09").reasoning_effort_values
 
     def test_gpt56_terra_luna_support_max_effort(self) -> None:
@@ -4293,10 +4294,10 @@ class TestOpenAIParameterGating:
             assert caps.supports_pro_mode is True, model
             assert caps.supports_mid_conversation_system is False, model
 
-    def test_gpt6_sol_luna_temperature_only_at_effort_none(self) -> None:
+    def test_gpt6_sol_luna_terra_temperature_only_at_effort_none(self) -> None:
         """Sampling parameters ride only when reasoning is explicitly off;
         every effort level, including none and max, reaches the wire."""
-        for model in ("gpt-6-sol", "gpt-6-luna"):
+        for model in ("gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"):
             caps = lookup_openai_capabilities(model)
             for effort in ("low", "high", "max"):
                 kwargs: dict[str, Any] = {}
@@ -4339,6 +4340,83 @@ class TestOpenAIParameterGating:
             assert caps.supports_verbosity is True, model
             assert caps.supports_pro_mode is True, model
             assert caps.supports_mid_conversation_system is False, model
+
+    @pytest.mark.parametrize(
+        ("model", "none_level", "web_search", "pro_mode"),
+        [
+            ("gpt-6.1-terra", True, False, True),
+            ("gpt-6.2-astra", False, True, True),
+            ("gpt-6.2-sol", False, False, True),
+            ("gpt-6.3-astra", False, True, False),
+        ],
+    )
+    def test_gpt6_1_terra_gpt6_2_and_gpt6_3_rows(
+        self, model: str, none_level: bool, web_search: bool, pro_mode: bool
+    ) -> None:
+        """#1745: these ran on the default row.  A model that can't turn
+        reasoning off never takes a temperature."""
+        levels = ("low", "medium", "high", "xhigh", "max")
+        efforts = ("none", *levels) if none_level else levels
+        for name in (model, f"{model}-2027-01-01"):
+            caps = lookup_openai_capabilities(name)
+            assert caps.context_window == 1050000, name
+            assert caps.max_output_tokens == 128000, name
+            assert caps.reasoning_effort_values == efforts, name
+            assert caps.default_reasoning_effort == "medium", name
+            assert caps.supports_temperature is none_level, name
+            assert caps.supports_web_search is web_search, name
+            assert caps.supports_pro_mode is pro_mode, name
+            assert caps.supports_mid_conversation_system is True, name
+            assert caps.supports_reasoning_config_updates is True, name
+            assert caps.supports_tool_search is True, name
+            assert caps.supports_vision is True, name
+            assert caps.supports_pdf is True, name
+            assert caps.supports_reasoning_replay is True, name
+            assert caps.supports_verbosity is True, name
+
+    def test_borrowed_openai_row(self) -> None:
+        """A date still means the row's model, any other ending another model."""
+        for model in (
+            *OPENAI_CAPABILITIES,
+            # Listed, so that their endings don't read as another model's.
+            "gpt-5.6-sol",
+            "gpt-4o-transcribe-diarize",
+            "tts-1-hd",
+            "gpt-5.5-2026-04-23",
+            "gpt-5.5-pro-2026-04-23",
+        ):
+            assert borrowed_openai_row(model) is None, model
+        assert borrowed_openai_row("gpt-5.4-99b") == "gpt-5.4"
+        assert borrowed_openai_row("gpt-5.4-99b-2026-03-17") == "gpt-5.4"
+        assert borrowed_openai_row("gpt-5.5-2026-04-23-99b") == "gpt-5.5"
+        assert borrowed_openai_row("gpt-99") == "default"
+        assert borrowed_openai_row("ft:gpt-5.5-2026-04-23:acme::abc") == "default"
+
+    def test_rows_without_system_messages_in_the_conversation(self) -> None:
+        """A row that leaves them off does so on purpose."""
+        folding = {
+            name
+            for name, caps in OPENAI_CAPABILITIES.items()
+            if caps.supports_reasoning_replay and not caps.supports_mid_conversation_system
+        }
+        assert folding == {
+            "gpt-5.4",
+            "gpt-5.4-pro",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+        }, (
+            "From GPT-6.2 on, a row without supports_mid_conversation_system loses the "
+            "earlier reasoning each time a conversation is opened again: the system prompt "
+            "changes, and the API then drops what is replayed.  Only an earlier model "
+            "belongs in this set."
+        )
 
 
 class TestAnthropicOrphanedToolUse:
@@ -6500,7 +6578,16 @@ class TestOpenAIPromptCaching:
         """Every GPT-6 family row in the table, point releases included, uses
         the replacement cache API."""
         tiers = [name for name in OPENAI_CAPABILITIES if name.startswith("gpt-6")]
-        assert {"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"} <= set(tiers)
+        assert {
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        } <= set(tiers)
         for model in tiers:
             kwargs: dict[str, Any] = {}
             apply_cache_retention(kwargs, model)
@@ -7266,7 +7353,12 @@ class TestResponsesParamBuilding:
             reasoning_effort="none",
             deferred_names=None,
         )
-        assert kwargs["instructions"] == "Be helpful"
+        assert "instructions" not in kwargs
+        assert kwargs["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": "Be helpful",
+        }
 
     def test_web_search_not_injected_with_no_tools(self) -> None:
         """No client web_search def ⇒ no server-side web_search entry.

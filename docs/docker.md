@@ -349,7 +349,7 @@ provider and consent steps.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OPENAI_API_KEY` | `dummy` | API key used by model definitions that leave `api_key` empty; a definition saved in the console does not expand `${...}` placeholders. To keep a key out of the environment and the database, mount it as a compose secret and store `secret://file/run/secrets/<name>` in the definition, with `[secrets.file] root = "/run/secrets"` in the shared config (see [Secret references](security.md#secret-references)) |
-| `TURNSTONE_SEARXNG_URL` | `http://searxng:8080` | SearxNG URL for the `web_search` tool (local/vLLM models only; Anthropic/OpenAI use native search). Defaults to the bundled `searxng` service; set to an external instance's URL. To turn web search off, clear `tools.searxng_url` in the admin Settings tab. |
+| `TURNSTONE_SEARXNG_URL` | `http://searxng:8080` | SearxNG URL for the `web_search` tool, for models whose provider doesn't run the search itself ([which ones do](tools.md#web_search)). Defaults to the bundled `searxng` service; set to an external instance's URL. To turn this backend off, clear `tools.searxng_url` in the admin Settings tab; a provider's own search is turned off on the model. |
 | `SEARXNG_IMAGE_TAG` | `latest` | Tag for the bundled `searxng/searxng` image |
 
 ### Auth & database
@@ -410,15 +410,15 @@ to leave running. See [Channel Integrations](channels.md) for app setup.
 
 ### Web search (SearxNG)
 
-The `web_search` tool for local/vLLM models is backed by a self-hosted
-[SearxNG](https://searxng.org) metasearch service, bundled into both stacks as the
-`searxng` service. The Turnstone nodes reach it over the internal docker network at
+The `web_search` tool is backed by a self-hosted [SearxNG](https://searxng.org)
+metasearch service, bundled into both stacks as the `searxng` service. The
+Turnstone nodes reach it over the internal docker network at
 `http://searxng:8080` — its API port is **not** published. Its config —
 [`turnstone/deploy/searxng/settings.yml`](../turnstone/deploy/searxng/settings.yml),
 mounted read-only — enables the JSON API and leaves the rate limiter off (the
 limiter would need a separate Valkey/Redis instance). A `searxng-cache` volume
-persists its favicon + internal cache across restarts. Commercial providers
-(Anthropic, OpenAI) use their own native search and never touch this service.
+persists its favicon + internal cache across restarts. Models whose provider runs
+the search itself ([which ones do](tools.md#web_search)) never touch this service.
 
 Point at an existing SearxNG instead of the bundled one with `TURNSTONE_SEARXNG_URL`,
 or narrow the engines via `tools.searxng_engines` in the admin Settings tab (e.g.

@@ -148,8 +148,8 @@ services:
   # searxng — self-hosted metasearch backing the web_search tool.
   # Internal-network only (no published port): the server reaches it at
   # http://searxng:8080. Config (JSON output on, limiter off) is the bundled
-  # ./searxng/settings.yml, mounted read-only. Commercial models use native
-  # provider search and never hit this; it serves local/vLLM models. Override
+  # ./searxng/settings.yml, mounted read-only. Models whose provider runs the
+  # search itself (docs/tools.md says which ones do) never hit this. Override
   # the tag with SEARXNG_IMAGE_TAG in .env.
   # -------------------------------------------------------------------
   searxng:

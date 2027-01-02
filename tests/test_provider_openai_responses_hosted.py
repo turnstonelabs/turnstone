@@ -600,6 +600,7 @@ def test_hosted_replay_through_sdk(sdk_boundary):
     turns.extend([first.turn, Turn.tool("call_test", "Paris: 18C")])
     model_turn(lane, turns, prepare_wire=_prepare)
     assert requests[1]["input"] == [
+        {"type": "message", "role": "developer", "content": "Base"},
         {"type": "message", "role": "user", "content": "Weather in Paris?"},
         {
             "type": "web_search_call",

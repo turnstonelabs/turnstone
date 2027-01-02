@@ -1240,10 +1240,16 @@ remain readable. See the [Responses input schema][responses-input-schema].
 [responses-input-schema]: https://developers.openai.com/api/reference/python/resources/responses/methods/create
 
 Per-model contracts (limits, effort levels, temperature handling) live in the capability rows and
-their comments, not in this document. When a row sets `supports_mid_conversation_system`, leading
-system/developer messages become `instructions`, while later ones keep their role and position in
-`input`; the canonical Turn IR is unchanged. Rows without the flag join all system text into
-`instructions`, and operator turns use the fold path.
+their comments, not in this document. When the models load, the registry logs one warning per
+`openai` model name that has no row of its own; the dated snapshot of a listed model counts as
+listed, any other ending as a different model.
+
+To OpenAI's own API the system prompt goes out as the first `developer` message of `input`, for
+every model, and to compatible endpoints and xAI as `instructions`. OpenAI's API treats the two
+alike up to GPT-6.1, and from GPT-6.2 on it never caches `instructions`. When a row sets
+`supports_mid_conversation_system`, the leading system/developer messages are the system prompt,
+while later ones keep their role and position in `input`; the canonical Turn IR is unchanged. Rows
+without the flag join all system text into the system prompt, and operator turns use the fold path.
 
 The `openai-compatible` lane never consults the commercial table on either API surface. Chat
 Completions uses `OpenAIChatCompletionsProvider`; the Responses pin uses

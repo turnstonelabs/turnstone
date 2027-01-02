@@ -68,6 +68,38 @@ retired. See [the release process](docs/releasing.md).
 - **The console passes on a rename for a conversation that the reporting node has in
   its list.** A sub-agent's new name shows below its conversation.
 - **The TASK column on the console follows a conversation's rename.**
+- **GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol and GPT-6.1 Terra have their own
+  capability rows (#1745).** They ran on the default one. On auto-detect their
+  context window was 32,768 tokens instead of 1,050,000, so workstreams were
+  compacted early. The reasoning effort you set was left out, a temperature you
+  set made every request fail, and images, PDFs and the replay of reasoning were
+  off. The `-healthcare` and `-law` versions of these models use the new rows
+  too. With the right window the approval judge reads long turns whole, which
+  costs more (#1759).
+  - **A definition that was saved with a window of 32,768 keeps it.** Set
+    1,050,000, or 0 for auto-detect. On the command line, pass
+    `--context-window 1050000` beside `--model`.
+  - **On the two Astra models OpenAI now runs web searches itself**, as on GPT-6
+    Astra. Nobody is asked, and no tool policy applies, not even a `deny`. It
+    does so even where you have no search backend or turned search off, and it
+    adds about 4,400 input tokens to each request. To stop it, switch
+    "Server-side web search" off in the Models tab, or set
+    `{"supports_web_search": false}` in the model's capabilities.
+- **An OpenAI model without a capability row of its own is named in the log.**
+  When the models load, one warning per name says which row it runs on, as for
+  Claude models since 2026-12-24. It can be another model's row, which may not
+  fit.
+  - **`gpt-5.4-mini` and `gpt-5.4-nano` run on the row of GPT-5.4.** If their
+    context window is 0 or 1,050,000, set 272,000, the most input they take. The
+    Models tab may have saved the wrong number.
+- **The system prompt is cached on GPT-6.2 and later models.** OpenAI doesn't
+  cache it there as `instructions`, so you paid for it in full with every
+  request. It now goes to every OpenAI model as the first message. To earlier
+  models that is the same prompt. In return, GPT-6.2 and later read the whole
+  conversation again, without its earlier reasoning, when the prompt changes:
+  after `/instructions`, or when an MCP server changes its resources or prompts.
+  This also fixes GPT-6 Astra after `/clear`: when a watch or a background job
+  then finished, OpenAI refused the request.
 
 ## [2026-12-29]
 

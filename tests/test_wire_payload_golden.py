@@ -351,10 +351,8 @@ def test_wire_payload_anthropic_compat(fixture_id: str) -> None:
 # reasoning effort across Sol, Terra, and Luna (see OPENAI_CAPABILITIES).
 # The base matrix above pins only the default-effort Responses shape
 # (gpt-5 → "medium"), so freeze a max-effort request to prove the new
-# level compiles onto the native ``reasoning={"effort": "max"}`` param.
-# Driving it through "gpt-5.6-sol" also exercises the longest-prefix
-# inheritance (that id resolves to the "gpt-5.6" row) on the real wire,
-# not just the capability lookup — over a bare turn and a tool round-trip.
+# level compiles onto the native ``reasoning={"effort": "max"}`` param,
+# over a bare turn and a tool round-trip.
 _OPENAI_MAX_FIXTURES = ("text", "toolcall_complete")
 
 
@@ -424,8 +422,13 @@ def test_wire_payload_openai_astra_operator_system() -> None:
         temperature=0.7,
         reasoning_effort="max",
     )
-    assert payload["instructions"] == "You are a helpful assistant."
-    assert payload["input"][3] == {
+    assert "instructions" not in payload
+    assert payload["input"][0] == {
+        "type": "message",
+        "role": "developer",
+        "content": "You are a helpful assistant.",
+    }
+    assert payload["input"][4] == {
         "type": "message",
         "role": "system",
         "content": "Output-guard: deploy output looked clean.",

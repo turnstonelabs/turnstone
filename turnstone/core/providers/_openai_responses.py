@@ -304,8 +304,9 @@ class OpenAIResponsesProvider:
     lookup skips the commercial table (``OPENAI_COMPAT_DEFAULT`` — the
     model id is an operator-chosen string there, and a prefix collision
     with a cloud model id must not inherit its contract).  The request
-    shape is identical in both modes; ``XAIProvider`` subclasses the
-    default (non-compat) mode.
+    shape is the same in both modes, apart from what is specific to
+    OpenAI's own API; ``XAIProvider`` subclasses the default (non-compat)
+    mode.
     """
 
     def __init__(self, *, compat: bool = False) -> None:
@@ -595,9 +596,6 @@ class OpenAIResponsesProvider:
             # items, enabling stateless replay even with ``store=False``.
             kwargs["include"] = ["reasoning.encrypted_content"]
 
-        if instructions:
-            kwargs["instructions"] = instructions
-
         if converted_tools:
             kwargs["tools"] = converted_tools
 
@@ -648,6 +646,15 @@ class OpenAIResponsesProvider:
         apply_verbosity(kwargs, caps)
         if not self._compat:
             apply_cache_retention(kwargs, model)
+        if instructions and not self._compat and self.provider_name == "openai":
+            # Up to GPT-6.1 the API takes this and ``instructions`` for the same
+            # prompt (checked live); from GPT-6.2 on, it caches only this form.
+            # Last, because the effort updates above go by position in ``input``.
+            kwargs["input"].insert(
+                0, {"type": "message", "role": "developer", "content": instructions}
+            )
+        elif instructions:
+            kwargs["instructions"] = instructions
         return kwargs
 
     def _replayed_hosted_tools(self, caps: ModelCapabilities) -> frozenset[str]:

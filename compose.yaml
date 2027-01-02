@@ -240,9 +240,9 @@ services:
   # searxng — self-hosted metasearch backing the web_search tool.
   # Internal-network only (no published port): nodes reach it at
   # http://searxng:8080. Config (JSON output on, limiter off) lives in
-  # turnstone/deploy/searxng/settings.yml, mounted read-only. Commercial
-  # models use native provider search and never hit this; it serves
-  # local/vLLM models. Override the tag with SEARXNG_IMAGE_TAG in .env.
+  # turnstone/deploy/searxng/settings.yml, mounted read-only. Models whose
+  # provider runs the search itself (docs/tools.md says which ones do)
+  # never hit this. Override the tag with SEARXNG_IMAGE_TAG in .env.
   # -------------------------------------------------------------------
   searxng:
     image: searxng/searxng:${SEARXNG_IMAGE_TAG:-latest}
