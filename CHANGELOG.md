@@ -35,6 +35,22 @@ retired. See [the release process](docs/releasing.md).
   new event `ws_sub_agents` on both streams replaces that list when it changes, and
   the SDKs have types for it. A state of `idle` or `error` empties the list too.
   Sub-agents are still no rows of their own there, and no count includes them.
+- **OpenAI models have two new settings in the Models tab, Speed and Cache
+  lifetime.** Speed asks OpenAI for Standard, Fast or Ultrafast, and Cache lifetime
+  keeps a conversation in its prompt cache for 12 hours instead of 30 minutes. In
+  the model's capabilities they are `service_tier` and `prompt_cache_ttl`. Where you
+  set neither, requests stay as they are.
+  - **Both can raise your bill.** Fast and Ultrafast cost more per token. Writing to
+    the 12-hour cache costs twice as much, which pays off from about the second
+    pause of more than half an hour.
+  - **OpenAI refuses a value that the model lacks**, Ultrafast on GPT-6.3 Astra for
+    example. Every request then fails, and the error names `service_tier` for the
+    speed or `prompt_cache_options` for the lifetime.
+- **The log says when OpenAI left replayed reasoning out of a request.** GPT-6.2 and
+  later do that once something in front of it has changed. There is one line for
+  each reply that ran without it, `openai.reasoning_dropped`, with the reasons. The
+  line that Claude models have had since 2026-12-24 is now
+  `anthropic.reasoning_dropped`.
 
 ### Changed
 

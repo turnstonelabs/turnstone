@@ -6589,6 +6589,10 @@ function _modelRenderTiles() {
   _updateModelResponseControls();
 }
 
+// A control shows in one of two ways. With a supportKey, on the Responses API
+// for a model that has this capability tile. With a provider, on that vendor's
+// own API for every model that holds a chat: the API refuses a value that the
+// model lacks, so no tile says who has it.
 const _MODEL_RESPONSE_CONTROLS = [
   {
     key: "verbosity",
@@ -6603,6 +6607,20 @@ const _MODEL_RESPONSE_CONTROLS = [
     elementId: "model-reasoning-mode",
     fieldId: "model-reasoning-mode-field",
     values: ["standard", "pro"],
+  },
+  {
+    key: "service_tier",
+    provider: "openai",
+    elementId: "model-service-tier",
+    fieldId: "model-service-tier-field",
+    values: ["default", "fast", "ultrafast"],
+  },
+  {
+    key: "prompt_cache_ttl",
+    provider: "openai",
+    elementId: "model-prompt-cache-ttl",
+    fieldId: "model-prompt-cache-ttl-field",
+    values: ["30m", "12h"],
   },
 ];
 let _modelResponseInitialIdentity = "";
@@ -6633,10 +6651,39 @@ function _modelResponseValueValid(spec, value) {
   return typeof value === "string" && spec.values.indexOf(value) !== -1;
 }
 
+// Whether an `openai` definition is served by OpenAI's own Responses API. With
+// another address the registry runs it as a compatible endpoint
+// (_resolve_openai_provider in core/model_registry.py), and a speech model has
+// endpoints of its own. That one goes by name and explicit flags, as
+// is_speech_only_model in core/audio.py does: the tiles of a stored row are
+// drawn only after its values have been read.
+function _onOpenAIResponses(baseUrl, model, caps) {
+  if (baseUrl && baseUrl.indexOf("api.openai.com") === -1) return false;
+  if (caps.supports_audio_input) return true;
+  const md = { model: model, capabilities: caps };
+  return (
+    !_audioModelEligible(md, "supports_transcription", "stt") &&
+    !_audioModelEligible(md, "supports_speech_synthesis", "tts")
+  );
+}
+
+// Whether the definition, as it stands in the form, can have the control at
+// all. Where it can't, a stored value stays in the JSON.
+function _modelResponseControlFits(spec) {
+  if (!spec.provider) return _modelUsesResponsesSurface();
+  return (
+    document.getElementById("model-provider").value === spec.provider &&
+    _onOpenAIResponses(
+      document.getElementById("model-base-url").value.trim(),
+      document.getElementById("model-name").value,
+      _modelCapsExplicit,
+    )
+  );
+}
+
 function _updateModelResponseControls() {
   const group = document.getElementById("model-response-controls");
   if (!group) return;
-  const responseSurface = _modelUsesResponsesSurface();
   const sameIdentity =
     _modelResponseInitialIdentity &&
     _modelIdentity() === _modelResponseInitialIdentity;
@@ -6660,8 +6707,9 @@ function _updateModelResponseControls() {
       sameIdentity &&
       !(spec.supportKey in _modelCapsExplicit) &&
       _modelResponseValueValid(spec, select.value);
-    const visible =
-      responseSurface && (_modelGetTile(spec.supportKey) || capturedFallback);
+    const supported =
+      spec.provider || _modelGetTile(spec.supportKey) || capturedFallback;
+    const visible = _modelResponseControlFits(spec) && supported;
     field.hidden = !visible;
     anyVisible = anyVisible || visible;
   });
@@ -6681,10 +6729,9 @@ function _resetModelResponseControls() {
 }
 
 function _captureModelResponseControls(capsObj) {
-  if (!_modelUsesResponsesSurface()) return;
   _MODEL_RESPONSE_CONTROLS.forEach(function (spec) {
     const select = document.getElementById(spec.elementId);
-    if (!select) return;
+    if (!select || !_modelResponseControlFits(spec)) return;
     const explicitlyUnsupported =
       spec.supportKey in _modelCapsExplicit &&
       !_modelCapsExplicit[spec.supportKey];
@@ -6698,17 +6745,19 @@ function _captureModelResponseControls(capsObj) {
 }
 
 function _mergeModelResponseControls(caps) {
-  if (!_modelUsesResponsesSurface()) return;
   const sameIdentity =
     _modelResponseInitialIdentity &&
     _modelIdentity() === _modelResponseInitialIdentity;
   _MODEL_RESPONSE_CONTROLS.forEach(function (spec) {
+    if (!_modelResponseControlFits(spec)) return;
     // Dirty (select touched this session) lets the select override a
     // stale JSON key, but only for the identity that made it dirty —
     // after a model/provider/surface change the flag describes the OLD
     // row, and honoring it would delete a key hand-typed into the
-    // Advanced JSON for the new one.
-    if (_modelResponseDirty[spec.key] && sameIdentity) delete caps[spec.key];
+    // Advanced JSON for the new one. A control with a provider keeps its
+    // choice under another model, so there the last touch decides.
+    if (_modelResponseDirty[spec.key] && (spec.provider || sameIdentity))
+      delete caps[spec.key];
     else if (spec.key in caps) return; // Advanced JSON wins.
     const select = document.getElementById(spec.elementId);
     if (!select || !_modelResponseValueValid(spec, select.value)) return;
@@ -6717,7 +6766,7 @@ function _mergeModelResponseControls(caps) {
     // unrelated edit silently drops it from the row.
     const capturedFallback =
       sameIdentity && !(spec.supportKey in _modelCapsExplicit);
-    if (_modelGetTile(spec.supportKey) || capturedFallback) {
+    if (spec.provider || _modelGetTile(spec.supportKey) || capturedFallback) {
       caps[spec.key] = select.value;
     }
   });
@@ -7664,6 +7713,17 @@ function _renderModels(items) {
       ["standard", "pro"].indexOf(displayCaps.reasoning_mode) !== -1
     )
       overrides.push("mode=" + displayCaps.reasoning_mode);
+    if (
+      m.provider === "openai" &&
+      _onOpenAIResponses(m.base_url, m.model, displayCaps)
+    ) {
+      const tier = displayCaps.service_tier;
+      if (tier === "default") overrides.push("speed=standard");
+      if (tier === "fast" || tier === "ultrafast")
+        overrides.push("speed=" + tier);
+      const ttl = displayCaps.prompt_cache_ttl;
+      if (ttl === "30m" || ttl === "12h") overrides.push("cache=" + ttl);
+    }
     // Reasoning persistence flags surface only when non-default
     // (persist=False is the operator opt-out; replay=True is the
     // operator opt-in). Default values are silent.
@@ -8881,7 +8941,9 @@ function _onModelFieldChange() {
   ) {
     _MODEL_RESPONSE_CONTROLS.forEach(function (spec) {
       const select = document.getElementById(spec.elementId);
-      if (!select) return;
+      // One that shows whatever the model is keeps its value as well. Where it
+      // is hidden, it isn't saved.
+      if (!select || spec.provider) return;
       const captured = _modelResponseCaptured[spec.key];
       select.value =
         nextIdentity === _modelResponseInitialIdentity &&
@@ -9233,8 +9295,8 @@ function _refreshModelSuggestions() {
           if (select) select.value = "";
           delete _modelResponseCaptured[spec.key];
         }
-        _updateModelResponseControls();
       }
+      _updateModelResponseControls();
       if (cap === "supports_rerank") {
         const recalBtn = document.getElementById("model-recalibrate-btn");
         if (recalBtn)
@@ -9263,6 +9325,8 @@ function _refreshModelSuggestions() {
     provEl.addEventListener("change", _clearDetectResult);
     provEl.addEventListener("change", _applyProviderDefaults);
   }
+  const urlEl = document.getElementById("model-base-url");
+  if (urlEl) urlEl.addEventListener("input", _updateModelResponseControls);
   /* Clear stale detect results when probe-relevant inputs change */
   ["model-base-url", "model-api-key"].forEach(function (id) {
     const el = document.getElementById(id);

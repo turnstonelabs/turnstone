@@ -1190,7 +1190,7 @@ ChatSession
 | `RerankLane` | Frozen per-batch binding to a registry-owned rerank runtime, stable alias admission gate, and registry/config version witnesses |
 | `ResolvedModelBinding` | A `ModelLane`, its immutable `ModelConfig`, and the registry generation read in the same snapshot |
 | `ModelTurnResult` | Canonical assistant `Turn`, tool-call dispatch mirror, the offer (`ToolOffer`: the tool list the request sent, which is all its reply may call), serving-lane provenance, usage, and exact lowered wire facts |
-| `ModelCapabilities` | `context_window`, `max_output_tokens`, `supports_temperature`, `token_param`, `thinking_mode`, `supports_effort`, `supports_web_search`, `supports_tool_search`, `supports_vision`, `supports_reasoning_replay`, `supports_verbosity`, `verbosity`, `supports_pro_mode`, `reasoning_mode` |
+| `ModelCapabilities` | `context_window`, `max_output_tokens`, `supports_temperature`, `token_param`, `thinking_mode`, `supports_effort`, `supports_web_search`, `supports_tool_search`, `supports_vision`, `supports_reasoning_replay`, `supports_verbosity`, `verbosity`, `supports_pro_mode`, `reasoning_mode`, `service_tier`, `prompt_cache_ttl` |
 | `UsageInfo` | `prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_creation_tokens`, `cache_read_tokens` |
 
 `ModelLane` is frozen: a model switch or registry reload produces a replacement
@@ -1219,9 +1219,11 @@ Captured reasoning items can be replayed when the operator enables reasoning rep
 replaces a visible client `web_search` tool on search-capable models; citations from `url_citation`
 annotations are formatted as footnotes. Pre-5.6 GPT-5 models request extended prompt-cache retention
 (`prompt_cache_retention: "24h"`); GPT-5.6 and the GPT-6 family, point releases included, use
-`prompt_cache_options.ttl: "30m"`. Cache reads and writes are extracted from `cached_tokens` and
-`cache_write_tokens`. Unknown models get generic defaults with `supports_vision=False` and use
-client-side web search.
+`prompt_cache_options.ttl: "30m"`. A definition's `prompt_cache_ttl` is sent in the place of either,
+and its `service_tier` beside it. Both go to OpenAI's own API only, for any model: no table says who
+supports which value, because OpenAI refuses a wrong one and the operator sees that. Cache reads and
+writes are extracted from `cached_tokens` and `cache_write_tokens`. Unknown models get generic
+defaults with `supports_vision=False` and use client-side web search.
 
 Responses replay preserves native assistant message boundaries, `commentary` / `final_answer`
 phases, and their order among tool calls. Phase preservation does not depend on reasoning replay;

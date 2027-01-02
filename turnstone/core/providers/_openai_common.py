@@ -698,20 +698,50 @@ def apply_temperature_and_effort(
 
 
 # ---------------------------------------------------------------------------
-# Cache retention
+# Speed and cache lifetime (OpenAI's own API)
 # ---------------------------------------------------------------------------
 
+# The values of the operator-declared ``service_tier`` / ``prompt_cache_ttl``
+# capability fields.  Which model takes which is OpenAI's to say: a value from
+# here goes out for every model, and a refusal reaches the operator.
+SERVICE_TIERS: frozenset[str] = frozenset({"default", "fast", "ultrafast"})
+PROMPT_CACHE_TTLS: frozenset[str] = frozenset({"30m", "12h"})
 
-def apply_cache_retention(kwargs: dict[str, Any], model: str) -> None:
-    """Configure the prompt-cache lifetime supported by each known generation.
+
+def _declared_value(name: str, value: str, known: frozenset[str]) -> str:
+    """The operator's *value* for the capability field *name*, or ``""``.
+
+    A value outside *known* is dropped with a warning (an operator typo must
+    not 400 every request).
+    """
+    if value == "" or (isinstance(value, str) and value in known):
+        return value
+    log.warning(f"openai.responses: ignoring unknown {name}", value=value, expected=sorted(known))
+    return ""
+
+
+def apply_service_tier(kwargs: dict[str, Any], caps: ModelCapabilities) -> None:
+    """Send the operator's speed; without one, the OpenAI project's setting applies."""
+    tier = _declared_value("service_tier", caps.service_tier, SERVICE_TIERS)
+    if tier:
+        kwargs["service_tier"] = tier
+
+
+def apply_cache_retention(kwargs: dict[str, Any], model: str, caps: ModelCapabilities) -> None:
+    """Configure the prompt-cache lifetime: the operator's, else the one for the model.
 
     GPT-5.6 and the GPT-6 family, point releases such as ``gpt-6.1-sol``
     included, replace the deprecated ``prompt_cache_retention`` field with
     ``prompt_cache_options.ttl``, and get its default, 30 minutes.  Earlier
-    GPT-5 models retain the 24-hour policy.
+    GPT-5 models retain the 24-hour policy.  The operator's lifetime only goes
+    with the newer field, so for an earlier model it replaces that policy, and
+    OpenAI refuses the request.
     """
-    if model.startswith(("gpt-5.6", "gpt-6")):
-        kwargs["prompt_cache_options"] = {"ttl": "30m"}
+    ttl = _declared_value("prompt_cache_ttl", caps.prompt_cache_ttl, PROMPT_CACHE_TTLS)
+    if not ttl and model.startswith(("gpt-5.6", "gpt-6")):
+        ttl = "30m"
+    if ttl:
+        kwargs["prompt_cache_options"] = {"ttl": ttl}
     elif model.startswith("gpt-5"):
         kwargs["prompt_cache_retention"] = "24h"
 

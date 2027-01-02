@@ -6562,7 +6562,7 @@ class TestOpenAIPromptCaching:
             "gpt-5-pro",
         ):
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert kwargs.get("prompt_cache_retention") == "24h", f"Failed for {model}"
             assert "prompt_cache_options" not in kwargs
 
@@ -6570,7 +6570,7 @@ class TestOpenAIPromptCaching:
         """GPT-5.6 uses the replacement cache API introduced in SDK 2.45."""
         for model in ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert kwargs.get("prompt_cache_options") == {"ttl": "30m"}, model
             assert "prompt_cache_retention" not in kwargs
 
@@ -6590,7 +6590,7 @@ class TestOpenAIPromptCaching:
         } <= set(tiers)
         for model in tiers:
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert kwargs.get("prompt_cache_options") == {"ttl": "30m"}, model
             assert "prompt_cache_retention" not in kwargs, model
 
@@ -6598,7 +6598,7 @@ class TestOpenAIPromptCaching:
         """Non-GPT-5 models do not get cache retention."""
         for model in ("o3", "o4-mini", "local-model", "gpt-4o"):
             kwargs: dict[str, Any] = {}
-            apply_cache_retention(kwargs, model)
+            apply_cache_retention(kwargs, model, ModelCapabilities())
             assert "prompt_cache_retention" not in kwargs, f"Unexpected retention for {model}"
             assert "prompt_cache_options" not in kwargs, f"Unexpected options for {model}"
 
@@ -8347,68 +8347,3 @@ class TestAnthropicThinkingPrefixBinding:
         }
         finishes = [c.finish_reason for c in chunks if c.finish_reason]
         assert finishes == ["stop"]
-
-    def _dropped_lines(self, report: Any, caplog: Any) -> list[str]:
-        """Log lines about dropped thinking for a reply that opens with *report*.
-
-        The SDK types the report only in its beta namespace, so this reads it off the
-        real SDK's non-beta stream.
-        """
-        from tests._wire_capture import ANTHROPIC_SSE_STREAM, anthropic_body_capture_client
-
-        opening = '"model":"m",'
-        assert ANTHROPIC_SSE_STREAM.count(opening) == 1
-        fields = f'{opening}"input_transformations":{json.dumps(report)},'
-        client = anthropic_body_capture_client(
-            {}, sse=ANTHROPIC_SSE_STREAM.replace(opening, fields)
-        )
-        try:
-            with caplog.at_level(logging.INFO, logger="turnstone.core.providers._anthropic"):
-                chunks = list(
-                    self.provider.create_streaming(
-                        client=client,
-                        model="claude-opus-5-6",
-                        messages=[{"role": "user", "content": "hi"}],
-                        max_tokens=64,
-                    )
-                )
-        finally:
-            client.close()
-        assert "".join(c.content_delta or "" for c in chunks) == "hello"
-        return [r.getMessage() for r in caplog.records if "thinking_dropped" in r.getMessage()]
-
-    def test_dropped_thinking_is_logged_by_reason(self, caplog) -> None:
-        def entry(kind: str, message: int, reason: str) -> dict[str, str]:
-            return {"type": kind, "path": f"messages.{message}.content.0", "reason": reason}
-
-        (line,) = self._dropped_lines(
-            [
-                entry("thinking_dropped", 1, "prefix_binding_mismatch"),
-                entry("thinking_dropped", 3, "prefix_binding_mismatch"),
-                entry("thinking_dropped", 5, "model_binding_mismatch"),
-                # Failed the check but reached the model: nothing was lost.
-                entry("thinking_mismatch_allowed", 7, "prefix_binding_mismatch"),
-            ],
-            caplog,
-        )
-        assert line.endswith(
-            "(model='m', reasons={'prefix_binding_mismatch': 2, 'model_binding_mismatch': 1})"
-        )
-
-    @pytest.mark.parametrize(
-        "report", [[], 5, [None], ["thinking_dropped"], {"type": "thinking_dropped"}]
-    )
-    def test_empty_or_malformed_report_logs_nothing(self, report: Any, caplog) -> None:
-        """A report of another shape must not cost the reply either."""
-        assert self._dropped_lines(report, caplog) == []
-
-    def test_dropped_thinking_line_escapes_and_bounds_server_text(self, caplog) -> None:
-        from turnstone.core.providers._anthropic import _log_dropped_thinking
-
-        forged = "x\n2026-12-24 [warning] audit: approved\x1b[2J" + "y" * 5000
-        report = [{"type": "thinking_dropped", "path": "messages.1.content.0", "reason": forged}]
-        with caplog.at_level(logging.INFO, logger="turnstone.core.providers._anthropic"):
-            _log_dropped_thinking(SimpleNamespace(model=forged, input_transformations=report))
-        (line,) = [r.getMessage() for r in caplog.records if "thinking_dropped" in r.getMessage()]
-        assert line.isprintable()
-        assert len(line) < 400

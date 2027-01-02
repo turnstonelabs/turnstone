@@ -22,6 +22,7 @@ from turnstone.core.providers._openai_common import (
     REASONING_MODES,
     RETRYABLE_ERROR_NAMES,
     apply_cache_retention,
+    apply_service_tier,
     apply_temperature,
     apply_tool_search,
     apply_verbosity,
@@ -44,6 +45,7 @@ from turnstone.core.providers._protocol import (
     _join_reasoning_with_cap,
     finish_shim_due,
     folds_trailing_info,
+    log_dropped_reasoning,
     refuse_aborted_request,
     refuse_credential_headers,
     request_uses_native_tools,
@@ -644,9 +646,11 @@ class OpenAIResponsesProvider:
             kwargs["reasoning"] = reasoning
 
         apply_verbosity(kwargs, caps)
-        if not self._compat:
-            apply_cache_retention(kwargs, model)
-        if instructions and not self._compat and self.provider_name == "openai":
+        openai_api = not self._compat and self.provider_name == "openai"
+        if openai_api:
+            apply_service_tier(kwargs, caps)
+            apply_cache_retention(kwargs, model, caps)
+        if instructions and openai_api:
             # Up to GPT-6.1 the API takes this and ``instructions`` for the same
             # prompt (checked live); from GPT-6.2 on, it caches only this form.
             # Last, because the effort updates above go by position in ``input``.
@@ -931,6 +935,7 @@ class OpenAIResponsesProvider:
             # finish reason, final usage, AND collected provider_blocks.
             if event_type in ("response.completed", "response.incomplete"):
                 response = getattr(event, "response", None)
+                log_dropped_reasoning(self.provider_name, response)
                 # A terminal event without a usable status — payload absent
                 # entirely (lax compat server) OR a slim payload omitting
                 # the field — is still a terminal signal: the event type

@@ -8,7 +8,9 @@ knowing provider-specific details.
 from __future__ import annotations
 
 import json
+import logging
 import sys
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -323,6 +325,46 @@ def has_reasoning_bearing_block(blocks: list[dict[str, Any]]) -> bool:
     return any(
         isinstance(b, dict) and b.get("type") in REASONING_BEARING_BLOCK_TYPES for b in blocks
     )
+
+
+def log_dropped_reasoning(provider_name: str, reply: Any) -> None:
+    """Log the replayed reasoning that the API left out of a request, by reason.
+
+    Claude and OpenAI list it in the same field, ``input_transformations``: Claude on the opening
+    message, OpenAI on the response of the terminal event.  The request goes on without that
+    reasoning, so this line is its only trace.  A reason with ``prefix`` in it means that something
+    before the block changed; ``model`` and ``organization`` follow a switch of model or account.
+
+    Two kinds of entry are no loss.  Claude's ``thinking_mismatch_allowed`` names a block that
+    reached the model all the same.  OpenAI's models before GPT-5.6 use the reasoning of the
+    current turn only, so each normal reply lists all older items as ``turn_boundary``.
+
+    One line for every reply that ran without the blocks, as long as history holds them.  Nothing
+    here tells which workstream a request belongs to, so a once-only line would miss the same loss
+    in a second fork.
+    """
+    entries = getattr(reply, "input_transformations", None)
+    if not isinstance(entries, list):
+        return
+    reasons: Counter[str] = Counter()
+    for entry in entries:
+        # A dict where the SDK has no type for the entry, otherwise an object.
+        kind, action, reason = (
+            entry.get(name) if isinstance(entry, dict) else getattr(entry, name, None)
+            for name in ("type", "action", "reason")
+        )
+        if kind == "thinking_dropped" or (action == "removed" and reason != "turn_boundary"):
+            reasons[str(reason)] += 1
+    if reasons:
+        # A gateway may have written these strings: %r escapes them, and the precision bounds
+        # them.  ``_logger()`` can't do that: Turnstone's structlog setup leaves %r as it is.
+        logging.getLogger(__name__).info(
+            "%s.reasoning_dropped: the API left out replayed reasoning "
+            "(model=%.80r, reasons=%.200r)",
+            provider_name,
+            getattr(reply, "model", None),
+            dict(reasons),
+        )
 
 
 def _wire_death_errors() -> tuple[type[Exception], ...]:
@@ -759,15 +801,22 @@ class ModelCapabilities:
     # ``thinking.block_binding.prefix_mismatch_behavior="drop_block"``: the API drops the blocks
     # that fail, unbilled, the request proceeds, and the model works without that reasoning.
     # Blocks produced after the change stay valid.  The API reports what it dropped, and
-    # ``_anthropic._log_dropped_thinking`` logs it.  The SDK types the control only in its beta
-    # namespace and this lane calls the non-beta Messages resource, so the control rides the plain
-    # ``thinking`` dict; ``test_real_sdk_puts_control_on_the_wire`` pins that wire shape through
-    # the real SDK.  Never set on a compat lane.
+    # ``log_dropped_reasoning`` logs it.  The SDK types the control only in its beta namespace and
+    # this lane calls the non-beta Messages resource, so the control rides the plain ``thinking``
+    # dict; ``test_real_sdk_puts_control_on_the_wire`` pins that wire shape through the real SDK.
+    # Never set on a compat lane.
     thinking_prefix_bound: bool = False
     # Responses input configuration updates preserve the request-level effort and
     # cached prefix when effort changes. Standard single-agent requests only;
     # pro mode and requests with sampling parameters retain request-level reasoning.
     supports_reasoning_config_updates: bool = False
+    # Speed and prompt-cache lifetime, set by the operator on the model definition and sent to
+    # OpenAI's own API only.  ``service_tier`` is "default", "fast" or "ultrafast", "" = omit, so
+    # the setting of the OpenAI project applies.  ``prompt_cache_ttl`` is "30m" or "12h", "" =
+    # what ``apply_cache_retention`` picks for the model.  Neither has a ``supports_*`` flag: a
+    # model that lacks the value refuses the request, and the operator sees that.
+    service_tier: str = ""
+    prompt_cache_ttl: str = ""
 
 
 # The session effort knob is ORDINAL — snapping must respect this order.

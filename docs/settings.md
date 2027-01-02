@@ -362,19 +362,41 @@ auto-detection treats each workspace as its own endpoint.
 
 ### Responses output controls (per-model)
 
-Models whose capability table declares Responses output controls expose two
-additional fields in the Models create/edit shelf:
+The Models create/edit shelf has up to four more fields for models on the
+Responses API:
 
 | Field | Stored capability | Values | Effect |
 |-------|-------------------|--------|--------|
 | Output verbosity | `verbosity` | `low`, `medium`, `high` | Controls answer length independently of reasoning effort. |
 | Reasoning mode | `reasoning_mode` | `standard`, `pro` | Selects standard or higher-compute Pro execution without changing the model ID. |
+| Speed | `service_tier` | `default` (shown as Standard), `fast`, `ultrafast` | How fast OpenAI works on the requests. Fast and Ultrafast cost more per token than Standard. |
+| Cache lifetime | `prompt_cache_ttl` | `30m`, `12h` | How long OpenAI keeps the conversation in its prompt cache, at least. Writing to the 12-hour cache costs twice as much as writing to the 30-minute one. |
 
-An empty selection means provider default and omits the capability key. Known GPT-5.6 and GPT-6
-models inherit support from the built-in table without persisting redundant support flags. Not all
-of them have Pro mode, and the field shows only for those that do. An OpenAI-compatible model pinned
-to the Responses API can opt in with the `supports_verbosity` and `supports_pro_mode` capability
-tiles. Chat Completions and non-Responses providers do not surface or submit these controls.
+An empty selection omits the capability key and means provider default, or for Speed the setting of
+your OpenAI project. A value that isn't in this table is left out of the request, and the log has a
+warning.
+
+Output verbosity and Reasoning mode show for a model that has them. Known GPT-5.6 and GPT-6 models
+inherit support from the built-in table without persisting redundant support flags. Not all of them
+have Pro mode, and the field shows only for those that do. An OpenAI-compatible model pinned to the
+Responses API can opt in with the `supports_verbosity` and `supports_pro_mode` capability tiles.
+Chat Completions and non-Responses providers do not surface or submit these two controls.
+
+Speed and Cache lifetime show for every chat model of the `openai` provider at OpenAI's own address.
+Compatible endpoints, xAI, an `openai` definition with another Base URL and models for transcription
+or text-to-speech get neither. Both apply to everything Turnstone asks the model, titles and
+summaries included, except for transcribing audio.
+
+OpenAI decides which model takes which value. It refuses every request that has one the model lacks,
+and the error names `service_tier` for the speed and `prompt_cache_options` for the lifetime.
+GPT-6.3 Astra, for example, has no Ultrafast, and models before GPT-5.6 take no cache lifetime.
+OpenAI also controls who has access to Ultrafast.
+
+- **Is the 12-hour cache worth it?** It saves writing the whole conversation to the cache again
+  after a pause of more than half an hour, so it pays off from about the second such pause. The
+  12 hours count from the writing, and reading the cache later doesn't start them again.
+- **Without a Cache lifetime**, GPT-5.6 and GPT-6 models keep the conversation for 30 minutes. For
+  earlier GPT-5 models Turnstone asks for OpenAI's older 24-hour retention.
 
 **Removed settings:** `model.name` and `model.context_window` have been removed
 from ConfigStore. Model names and context windows are now configured per-model
@@ -395,6 +417,11 @@ Edit both via the admin Models tab. See the architecture doc for the
 provider-side mechanics (Anthropic `thinking`, OpenAI Responses
 `reasoning` + `include=["reasoning.encrypted_content"]`, synthetic
 `reasoning_text` for Chat Completions / vLLM / llama.cpp / Gemini-compat).
+
+The API can leave replayed reasoning out of a request. With newer Claude and
+OpenAI models it does so once something in front of that reasoning has changed.
+The log then has a line for the reply, `anthropic.reasoning_dropped` or
+`openai.reasoning_dropped`, with the model and the API's reasons.
 
 ### Sub-agents
 

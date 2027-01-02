@@ -11,7 +11,6 @@ import json
 import logging
 import re
 import sys
-from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +27,7 @@ from turnstone.core.providers._protocol import (
     _lookup_capabilities,
     _match_capability_row,
     finish_shim_due,
+    log_dropped_reasoning,
     merge_reasoning_template_kwargs,
     refuse_aborted_request,
     refuse_credential_headers,
@@ -2066,7 +2066,7 @@ class AnthropicProvider:
                     _attach_terminal_blocks(sc)
 
             elif event_type == "message_start":
-                _log_dropped_thinking(event.message)
+                log_dropped_reasoning(self.provider_name, event.message)
                 u = getattr(event.message, "usage", None)
                 if u:
                     inp = getattr(u, "input_tokens", 0) or 0
@@ -2176,38 +2176,6 @@ def _merge_extra_headers(wire: dict[str, str] | None, caller: dict[str, str]) ->
             del merged[existing]
         merged[name] = value
     return merged
-
-
-def _log_dropped_thinking(message: Any) -> None:
-    """Log the replayed thinking the API left out of a request, by reason.
-
-    With the ``thinking-binding-controls`` beta the opening message lists each
-    dropped block in ``input_transformations``.  The request goes on without that
-    reasoning, so this line is its only trace.  ``prefix_binding_mismatch`` means
-    that something before the block changed; ``model_binding_mismatch`` and
-    ``organization_binding_mismatch`` follow a switch of model or account.
-
-    One line for every reply that ran without the blocks, as long as history
-    holds them.  Nothing here tells which workstream a request belongs to, so a
-    once-only line would miss the same loss in a second fork.
-    """
-    entries = getattr(message, "input_transformations", None)
-    if not isinstance(entries, list):
-        return
-    reasons = Counter(
-        str(entry.get("reason"))
-        for entry in entries
-        if isinstance(entry, dict) and entry.get("type") == "thinking_dropped"
-    )
-    if reasons:
-        # A gateway may have written these strings: %r escapes them, and the
-        # precision bounds them.
-        log.info(
-            "anthropic.thinking_dropped: the API left out replayed thinking blocks "
-            "(model=%.80r, reasons=%.200r)",
-            getattr(message, "model", None),
-            dict(reasons),
-        )
 
 
 def _normalize_finish_reason(reason: str) -> str:
