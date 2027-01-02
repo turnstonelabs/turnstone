@@ -896,12 +896,15 @@ class ClusterCollector:
                     pending_events.append(_unloaded_event(ws_id, node_id, row))
 
             elif etype == "ws_rename":
+                # Passed on only for a row that is here.
                 ws_id = data.get("ws_id", "")
                 name = data.get("name", "")
                 ws = node.workstreams.get(ws_id)
-                if ws and name:
-                    ws["name"] = name
-                pending_events.append({"type": "ws_rename", "ws_id": ws_id, "name": name})
+                if ws:
+                    if name:
+                        # Both, as in the node's snapshot.
+                        ws["name"] = ws["title"] = name
+                    pending_events.append({"type": "ws_rename", "ws_id": ws_id, "name": name})
 
             elif etype == "ws_sub_agents":
                 # Passed on only for a row that is here: each page's privacy filter judges it by the

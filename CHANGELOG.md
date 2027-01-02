@@ -65,6 +65,9 @@ retired. See [the release process](docs/releasing.md).
 - **Opening a loaded conversation from an out-of-date saved list leaves its rail
   row alone.** On a node's page, a conversation that was already loaded and at work
   turned idle in the rail and left its project group, until a later event.
+- **The console passes on a rename for a conversation that the reporting node has in
+  its list.** A sub-agent's new name shows below its conversation.
+- **The TASK column on the console follows a conversation's rename.**
 
 ## [2026-12-29]
 

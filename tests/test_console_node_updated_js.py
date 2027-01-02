@@ -83,6 +83,28 @@ assert.deepEqual(clusterState.overview.versions, ['1.9.6']);
     )
 
 
+def test_a_rename_sets_the_title_of_a_conversation():
+    # One created while the page is open has no title yet.  A coordinator's row never has one, in
+    # the console's snapshot too.
+    _run(
+        """
+handleClusterEvent({ type: 'snapshot', overview: {}, nodes: [
+  { ...entry('node-1'), workstreams: [
+    { id: 'loaded', name: 'old', title: 'old', kind: 'interactive' },
+    { id: 'coordinator', name: 'old', title: '', kind: 'coordinator' },
+    { id: 'other', name: 'other', title: 'other', kind: 'interactive' }] },
+] });
+handleClusterEvent({ type: 'ws_created', ws_id: 'created', node_id: 'node-1', name: 'old' });
+for (const ws_id of ['loaded', 'coordinator', 'created'])
+  handleClusterEvent({ type: 'ws_rename', ws_id, name: 'new' });
+assert.deepEqual(
+  clusterState.nodes['node-1'].workstreams.map((ws) => [ws.id, ws.name, ws.title]),
+  [['loaded', 'new', 'new'], ['coordinator', 'new', ''], ['other', 'other', 'other'],
+   ['created', 'new', 'new']]);
+"""
+    )
+
+
 def test_a_node_discovered_after_load_is_filled_in_by_its_first_record():
     _run(
         """

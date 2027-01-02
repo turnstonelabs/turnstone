@@ -245,7 +245,10 @@ function patchClusterState(data) {
   } else if (t === "ws_rename") {
     Object.keys(clusterState.nodes).forEach(function (nid) {
       (clusterState.nodes[nid].workstreams || []).forEach(function (ws) {
-        if (ws.id === data.ws_id) ws.name = data.name || "";
+        if (ws.id !== data.ws_id) return;
+        ws.name = data.name || "";
+        // A coordinator's row has no title, in the snapshot too.
+        if (data.name && ws.kind !== "coordinator") ws.title = data.name;
       });
     });
   } else if (t === "node_joined") {
