@@ -990,6 +990,31 @@ Possible `state` values:
 | `evaluation` | Waiting for the intent judge: Smart Approvals may still approve the tool batch with no person |
 | `error`     | An error occurred                               |
 
+**The sub-agents at work:** When one begins, ends, starts or stops waiting, or
+gets another name, the conversation at the top of them sends its whole list:
+
+```json
+{"type": "ws_sub_agents", "ws_id": "abc123", "running_sub_agents": [
+  {"ws_id": "5e1f", "parent_ws_id": "abc123", "name": "Check the backup logs", "state": "running"},
+  {"ws_id": "77c0", "parent_ws_id": "5e1f", "name": "Compare the sizes", "state": "attention"}
+]}
+```
+
+| Field          | Type   | Description |
+|----------------|--------|-------------|
+| `ws_id`        | string | The sub-agent |
+| `parent_ws_id` | string | What started it: the conversation, or another sub-agent in this list |
+| `name`         | string | What to show: the start of its task |
+| `state`        | string | `running`, or `attention` / `evaluation` while it waits for a decision |
+
+The list holds every level in the order they began, so a parent stands before
+what it started. Replace the list you have with it. Ignore the event for a
+workstream you don't have: after a delete it can come behind the `ws_closed`. A
+`ws_state` with `idle` or `error` empties the list too, and no `ws_sub_agents`
+comes for that. The same list is on each workstream of the stream's first event,
+`node_snapshot`, where a missing one means that none works. Sub-agents are never
+rows of their own there, and no count includes them.
+
 **Fan-out pattern:** Each connected client receives its own bounded queue
 (`maxsize=1000`). A dedicated fan-out thread reads from the shared global queue
 and copies each event to every client queue. If a client queue is full, the

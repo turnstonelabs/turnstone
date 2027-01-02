@@ -42,7 +42,9 @@ The collector (`turnstone/console/collector.py`) maintains an in-memory snapshot
 
 1. **Node discovery** — queries the `services` database table every 60 seconds. Adds newly discovered nodes, removes expired ones (stale heartbeats), emits `node_joined` / `node_lost` events to SSE listeners, and spawns/cancels SSE tasks for new/lost nodes.
 
-2. **SSE manager** — a single asyncio event loop on one thread multiplexes persistent SSE connections to all discovered nodes via `GET /v1/api/events/global`. Each connection receives a `node_snapshot` on connect (workstreams, health, aggregate) followed by real-time delta events (`ws_state`, `ws_created`, `ws_closed`, `ws_rename`, `health_changed`, `aggregate`). On disconnect, the node is marked unreachable and the connection is retried with exponential backoff (1s–30s). An `?expected_node_id=` query parameter provides identity verification against IP reuse (server returns 409 on mismatch).
+2. **SSE manager** — a single asyncio event loop on one thread multiplexes persistent SSE connections to all discovered nodes via `GET /v1/api/events/global`. Each connection receives a `node_snapshot` on connect (workstreams, health, aggregate) followed by real-time delta events (`ws_state`, `ws_created`, `ws_closed`, `ws_rename`, `ws_sub_agents`, `health_changed`, `aggregate`). On disconnect, the node is marked unreachable and the connection is retried with exponential backoff (1s–30s). An `?expected_node_id=` query parameter provides identity verification against IP reuse (server returns 409 on mismatch).
+
+   A conversation's row carries the sub-agents at work below it (`running_sub_agents`), and `ws_sub_agents` replaces that list. The collector stores and passes on the event only while it holds the row. The event carries the row's `project_id` and `user_id`, and the privacy filter of each open page judges it by them every time. A state of `idle` or `error` empties the list, which also repairs a lost event, and after a reconnect the collector sends the list of every row where it changed.
 
    When a node's health, reachability or version changes (a `health_changed` that changes its verdict, a failed connection that marks it unreachable or changes the reason, a reconnect's `node_snapshot`), the collector sends browsers a `node_updated` event carrying the node's snapshot entry without its workstream list, so open pages show the change without a reload. `aggregate` ticks and discovery's updates to `server_url` and `max_ws` are not forwarded, so those fields are as of the last `node_updated`. A `node_snapshot` whose `health` or `aggregate` is not an object is refused: the node is marked unreachable (`MalformedSnapshotError`) and the connection retried. A stream that ends without an error is retried after the same pause as a failed one.
 
@@ -249,10 +251,13 @@ Server-Sent Events stream for real-time cluster updates. The first event is alwa
 data: {"type":"cluster_state","ws_id":"a1b2","node_id":"db-west-04","state":"running"}
 data: {"type":"ws_created","ws_id":"e5f6","node_id":"api-east-01","name":"new-task"}
 data: {"type":"ws_closed","ws_id":"a1b2"}
+data: {"type":"ws_sub_agents","ws_id":"e5f6","node_id":"api-east-01","running_sub_agents":[{"ws_id":"c3d4","parent_ws_id":"e5f6","name":"Read last night's log","state":"running"}],"project_id":"proj_analytics","user_id":"u1"}
 data: {"type":"node_joined","node_id":"db-west-05"}
 data: {"type":"node_lost","node_id":"db-west-03"}
 data: {"type":"node_updated","node_id":"db-west-04","server_url":"http://10.0.3.4:8080","max_ws":10,"reachable":true,"reachable_reason":"","version":"0.3.0","health":{"status":"ok","version":"0.3.0"},"aggregate":{"total_tokens":48200,"total_tool_calls":156}}
 ```
+
+`ws_sub_agents` has the whole list of the sub-agents at work below a workstream, which replaces the one you have. Ignore it for a workstream you don't have. A `cluster_state` with `idle` or `error` empties the list too. Each workstream of the snapshot, of `GET /v1/api/cluster/workstreams` and of `GET /v1/api/cluster/node/{node_id}` carries the same list as `running_sub_agents`. The [API reference](api-reference.md#get-v1apieventsglobal) describes its items.
 
 The `ws_closed` of a workstream that was deleted, and not only closed, has `"reason":"deleted"`.
 
@@ -407,6 +412,9 @@ The rail is fed by the cluster SSE snapshot and shows:
 - state/count filters and the live compute-node list, including version drift;
 - active coordinator and interactive workstreams, nested under their
   coordinator parent and grouped by project when project metadata is visible;
+- the sub-agents at work, below the conversation or sub-agent that started them.
+  They are folded at first, behind a button with their number, and leave the rail
+  when they end;
 - permission-filtered Manage groups that open the singleton Admin pane.
 
 Coordinator and interactive conversations open as tabs inside the same shell. Interactive panes use

@@ -1,4 +1,4 @@
-"""What the node and the terminal show of a sub-agent: nothing in a list, its history when asked.
+"""What the node and the terminal show of a sub-agent: no row in a list, its history when asked.
 
 Real sessions, UIs and routes over the selected storage backend; only the model is a stand-in.
 """
@@ -106,6 +106,8 @@ class _Node:
         ws.ui._ws_prompt_tokens = 500
         ws.ui._ws_tool_calls = {"bash": 3}
         ws.state = WorkstreamState.RUNNING
+        ws.ui.attach(parent.ui, call_id, hold=lambda _state: None, name=ws.name)
+        ws.ui.say_started(1000)
         return ws
 
     def get(self, path: str) -> Any:
@@ -141,7 +143,10 @@ def _dashboard(node: _Node) -> Any:
 
 
 def _snapshot(node: _Node) -> Any:
+    """Without the one field that is for them."""
     body = server._build_node_snapshot(node.app.state)
+    for row in body["workstreams"]:
+        del row["running_sub_agents"]
     return body["workstreams"], body["aggregate"], body["health"]["workstreams"]
 
 
@@ -185,7 +190,23 @@ def test_a_running_sub_agent_shows_on_no_surface(
     assert read(node) != before
 
 
-def test_nothing_about_a_sub_agent_goes_on_the_nodes_stream(
+def test_the_snapshot_for_the_console_names_them_in_their_conversations_row(node: _Node) -> None:
+    chat, other = node.chat(), node.chat()
+    c = node.sub_agent(chat)
+    g = node.sub_agent(c)
+
+    rows = server._build_node_snapshot(node.app.state)["workstreams"]
+
+    assert {row["id"]: row["running_sub_agents"] for row in rows} == {
+        chat.id: [
+            {"ws_id": c.id, "parent_ws_id": chat.id, "name": "the part", "state": "running"},
+            {"ws_id": g.id, "parent_ws_id": c.id, "name": "the part", "state": "running"},
+        ],
+        other.id: [],
+    }
+
+
+def test_the_nodes_stream_has_a_sub_agent_in_its_conversations_list_only(
     node: _Node, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(server.WebUI, "_global_queue", node.events)
@@ -197,6 +218,7 @@ def test_nothing_about_a_sub_agent_goes_on_the_nodes_stream(
     told = [node.events.get_nowait() for _ in range(node.events.qsize())]
     assert [(event["type"], event["ws_id"]) for event in told] == [
         ("ws_created", chat.id),
+        ("ws_sub_agents", chat.id),
         ("ws_state", chat.id),
     ]
 

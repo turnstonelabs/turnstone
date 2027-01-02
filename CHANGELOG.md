@@ -26,9 +26,23 @@ retired. See [the release process](docs/releasing.md).
   `list_saved_workstreams` in the SDKs (`listSavedWorkstreams` in TypeScript). It
   returns the saved children of one workstream, sub-agents included. Every saved
   row has `parent_ws_id` and `sub_agent`.
+- **The rail shows sub-agents while they work (#1727).** On both pages they stand
+  below the conversation that started them, at every level, and leave when they
+  end. They are folded at first: a button left of the title has their number and
+  unfolds them.
+- **A live conversation names the sub-agents at work below it (#1727).** Its row in
+  the node's and the console's snapshots, in `GET /v1/api/cluster/workstreams` and in
+  `GET /v1/api/cluster/node/{node_id}` has `running_sub_agents`, at every level. The
+  new event `ws_sub_agents` on both streams replaces that list when it changes, and
+  the SDKs have types for it. A state of `idle` or `error` empties the list too.
+  Sub-agents are still no rows of their own there, and no count includes them.
 
 ### Changed
 
+- **A coordinator's children have no `INT` tag in the rail any more.** That they
+  stand below it says what they are. Conversations at the top level keep theirs.
+  The children also stand about 14 px further left than before, because every
+  nested level now steps in by the same amount.
 - **The saved list counts and pages top-level rows.** A coordinator's saved child
   is no row of its own any more where the same list has its coordinator. A program
   that reads the whole list gets those children with `parent`. A child whose
@@ -49,6 +63,9 @@ retired. See [the release process](docs/releasing.md).
 
 - **A deleted conversation stays out of the saved list.** One deleted while the
   list was being refreshed could come back into it, until the next refresh.
+- **Opening a loaded conversation from an out-of-date saved list leaves its rail
+  row alone.** On a node's page, a conversation that was already loaded and at work
+  turned idle in the rail and left its project group, until a later event.
 
 ## [2026-12-29]
 

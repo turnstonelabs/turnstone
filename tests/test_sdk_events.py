@@ -11,6 +11,7 @@ from turnstone.sdk.events import (
     ClusterWsClosedEvent,
     ClusterWsCreatedEvent,
     ClusterWsRenameEvent,
+    ClusterWsSubAgentsEvent,
     ClusterWsUnloadedEvent,
     CompactionEvent,
     ConnectedEvent,
@@ -38,6 +39,7 @@ from turnstone.sdk.events import (
     WsClosedEvent,
     WsRenameEvent,
     WsStateEvent,
+    WsSubAgentsEvent,
     WsUnloadedEvent,
 )
 
@@ -455,6 +457,17 @@ def test_ws_unloaded_event():
     e = ServerEvent.from_dict({"type": "ws_unloaded", "ws_id": "ws2"})
     assert isinstance(e, WsUnloadedEvent)
     assert e.ws_id == "ws2"
+
+
+def test_ws_sub_agents_event():
+    at_work = [{"ws_id": "s1", "parent_ws_id": "w1", "name": "part", "state": "running"}]
+    data = {"type": "ws_sub_agents", "ws_id": "w1", "running_sub_agents": at_work}
+    e = ServerEvent.from_dict(data)
+    assert isinstance(e, WsSubAgentsEvent)
+    assert (e.ws_id, e.running_sub_agents) == ("w1", at_work)
+    c = ClusterEvent.from_dict({**data, "node_id": "n1"})
+    assert isinstance(c, ClusterWsSubAgentsEvent)
+    assert (c.ws_id, c.node_id, c.running_sub_agents) == ("w1", "n1", at_work)
 
 
 def test_cluster_ws_rename_event():

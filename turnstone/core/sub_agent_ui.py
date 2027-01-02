@@ -11,6 +11,9 @@ sub-agent's calls have always had:
 - its own **steps**, on its parent's stream only.  Those of its own sub-agents stay one level down,
   but for the output guard's warnings: whoever answers a question has to know them.
 
+The conversation at the top also keeps a list of the sub-agents at work below it, which its live row
+shows (``SessionUIBase.sub_agent_began``).  Each level passes on that one began, waits or ended.
+
 Its text and its reasoning stay in its own tab.  A repeat is for display: one that fails is logged
 and changes no result.
 
@@ -97,8 +100,9 @@ class SubAgentLink:
 class SubAgentUI(SubAgentLink, SessionUIBase):
     """What a sub-agent's UI does besides the work of an ordinary one; a node mixes it in.
 
-    Nothing goes out on the node's own stream about a sub-agent but its questions, under the id
-    of the workstream at the top, and a name that somebody gives it.
+    Nothing goes out on the node's own stream about a sub-agent but its questions and its place in
+    the list of those at work, both under the id of the workstream at the top, and a name that
+    somebody gives it.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -125,6 +129,8 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
 
     def detach(self) -> None:
         above = self._above
+        # Before the link is cut, or nothing would take it off the list.
+        self.sub_agent_ended(self.ws_id)
         super().detach()
         if above is not None:
             above.remove_sub_agent(self)
@@ -133,6 +139,17 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
     def say_started(self, context_window: int) -> None:
         reading = {"type": "status", "prompt_tokens": 0, "context_window": context_window}
         self._tell_above("start", lambda above: self._repeat(above, reading))
+        self._tell_above(
+            "began",
+            lambda above: above.sub_agent_began(
+                {
+                    "ws_id": self.ws_id,
+                    "parent_ws_id": above.ws_id,
+                    "name": self._name,
+                    "state": "running",
+                }
+            ),
+        )
 
     # -- what the stream above shows -----------------------------------------
 
@@ -281,6 +298,7 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
 
     def _broadcast_state(self, state: str) -> None:
         super()._broadcast_state(state)
+        self.sub_agent_changed(self.ws_id, state=state if state in _WAITS else "running")
         self._show_wait_above(state)
 
     def _broadcast_activity(self) -> None:
@@ -291,6 +309,17 @@ class SubAgentUI(SubAgentLink, SessionUIBase):
                 "activity",
                 lambda above: above.show_sub_agent_activity(self, activity, state),
             )
+
+    # Each of these is passed on, from here and from further down, to the list at the top.
+
+    def sub_agent_began(self, item: dict[str, str]) -> None:
+        self._tell_above("began", lambda above: above.sub_agent_began(item))
+
+    def sub_agent_changed(self, ws_id: str, **changed: str) -> None:
+        self._tell_above("changed", lambda above: above.sub_agent_changed(ws_id, **changed))
+
+    def sub_agent_ended(self, ws_id: str) -> None:
+        self._tell_above("ended", lambda above: above.sub_agent_ended(ws_id))
 
     # -- approvals given above -----------------------------------------------
 

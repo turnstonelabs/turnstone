@@ -1101,7 +1101,7 @@ def test_the_wait_is_held_above_until_the_sub_agent_goes_on(
     assert conversation.holds[c.ws_id] == [None, "evaluation", "attention", None, None, None]
 
 
-def test_a_sub_agent_says_nothing_of_itself_on_the_nodes_stream(
+def test_all_that_the_nodes_stream_says_of_a_sub_agent_is_under_the_conversations_id(
     conversation: _Conversation,
 ) -> None:
     p = conversation.workstream("a" * 32)
@@ -1109,11 +1109,219 @@ def test_a_sub_agent_says_nothing_of_itself_on_the_nodes_stream(
     node: queue.Queue[dict[str, Any]] = WebUI._global_queue  # type: ignore[assignment]
     _events(node)
 
+    c.say_started(1000)
     c.on_state_change("running")
     c.on_thinking_start()
     c.on_stream_end()
 
-    assert {(e["type"], e["ws_id"]) for e in _events(node)} == {("ws_activity", p.ws_id)}
+    assert {(e["type"], e["ws_id"]) for e in _events(node)} == {
+        ("ws_sub_agents", p.ws_id),
+        ("ws_activity", p.ws_id),
+    }
+
+
+# -- the conversation's list of the sub-agents at work ------------------------------------------
+
+
+def _item(ui: Any, parent: Any, state: str = "running", name: str = "") -> dict[str, str]:
+    return {
+        "ws_id": ui.ws_id,
+        "parent_ws_id": parent.ws_id,
+        "name": name or f"task of {ui.ws_id[0]}",
+        "state": state,
+    }
+
+
+def _lists(node: queue.Queue[dict[str, Any]], top: Any) -> list[list[dict[str, str]]]:
+    """The lists that *node*'s stream had for *top* since the last look."""
+    events = _events(node, "ws_sub_agents")
+    assert {event["ws_id"] for event in events} <= {top.ws_id}
+    return [event["running_sub_agents"] for event in events]
+
+
+@pytest.fixture
+def stream(three_levels: tuple[Any, Any, Any]) -> queue.Queue[dict[str, Any]]:
+    """The node's stream, with both sub-agents at work."""
+    _p, c, g = three_levels
+    c.say_started(1000)
+    g.say_started(1000)
+    node: queue.Queue[dict[str, Any]] = WebUI._global_queue  # type: ignore[assignment]
+    return node
+
+
+def test_the_conversation_lists_every_level_from_when_it_began(
+    three_levels: tuple[Any, Any, Any],
+) -> None:
+    p, c, g = three_levels
+    node: queue.Queue[dict[str, Any]] = WebUI._global_queue  # type: ignore[assignment]
+    # Linked isn't begun: until the create is committed, nothing may show.
+    c.on_state_change("running")
+    c.on_rename("too early")
+    assert _lists(node, p) == []
+
+    c.say_started(1000)
+    g.say_started(1000)
+
+    assert _lists(node, p) == [[_item(c, p)], [_item(c, p), _item(g, c)]]
+
+
+def test_the_list_follows_who_waits_and_who_goes_on(
+    three_levels: tuple[Any, Any, Any], stream: queue.Queue[dict[str, Any]]
+) -> None:
+    p, c, g = three_levels
+    _events(stream)
+    for state in ("thinking", "running", "thinking"):
+        g.on_state_change(state)
+    assert _lists(stream, p) == []
+
+    for state in ("evaluation", "attention", "attention", "running", "thinking"):
+        g.on_state_change(state)
+    c.on_state_change("attention")
+
+    assert _lists(stream, p) == [
+        [_item(c, p), _item(g, c, "evaluation")],
+        [_item(c, p), _item(g, c, "attention")],
+        [_item(c, p), _item(g, c)],
+        [_item(c, p, "attention"), _item(g, c)],
+    ]
+
+
+def test_the_list_follows_a_new_name(
+    three_levels: tuple[Any, Any, Any], stream: queue.Queue[dict[str, Any]]
+) -> None:
+    p, c, g = three_levels
+    _events(stream)
+    g.on_rename("the logs")
+    g.on_rename("the logs")
+    c.on_rename("the backup")
+
+    assert _lists(stream, p) == [
+        [_item(c, p), _item(g, c, name="the logs")],
+        [_item(c, p, name="the backup"), _item(g, c, name="the logs")],
+    ]
+
+
+def test_an_end_takes_everything_below_along(
+    three_levels: tuple[Any, Any, Any],
+    stream: queue.Queue[dict[str, Any]],
+    conversation: _Conversation,
+) -> None:
+    p, c, g = three_levels
+    other = conversation.workstream("d" * 32, above=p, call_id="task-d")
+    other.say_started(1000)
+    _events(stream)
+
+    # What a thread of the lowest still says while the one above it ends.
+    c.sub_agent_ended(c.ws_id)
+    g.on_state_change("attention")
+    g.say_started(1000)
+    c.detach()
+    c.detach()
+    g.on_rename("late")
+    g.detach()
+
+    assert _lists(stream, p) == [[_item(other, p)]]
+
+
+def test_the_lowest_can_end_alone(
+    three_levels: tuple[Any, Any, Any], stream: queue.Queue[dict[str, Any]]
+) -> None:
+    p, c, g = three_levels
+    _events(stream)
+    g.detach()
+    g.detach()
+    assert _lists(stream, p) == [[_item(c, p)]]
+
+
+def test_a_start_that_fails_is_never_listed(
+    three_levels: tuple[Any, Any, Any],
+) -> None:
+    p, c, _g = three_levels
+    c.detach()
+    assert _lists(WebUI._global_queue, p) == []  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("state", ["idle", "error"])
+def test_no_list_follows_the_end_of_a_turn(
+    three_levels: tuple[Any, Any, Any], stream: queue.Queue[dict[str, Any]], state: str
+) -> None:
+    """A forced Stop ends the turn first and its sub-agents afterwards."""
+    p, c, g = three_levels
+    _events(stream)
+    p.on_state_change(state)
+    g.on_state_change("attention")
+    g.detach()
+    c.detach()
+    assert _lists(stream, p) == []
+    assert p._running_sub_agents == {}
+
+
+@pytest.mark.parametrize("state", ["idle", "error"])
+def test_a_start_that_comes_after_the_turn_is_not_listed_and_the_next_turns_is(
+    three_levels: tuple[Any, Any, Any], conversation: _Conversation, state: str
+) -> None:
+    p, c, _g = three_levels
+    later = conversation.workstream("d" * 32, above=p, call_id="task-d")
+    node: queue.Queue[dict[str, Any]] = WebUI._global_queue  # type: ignore[assignment]
+    p.on_state_change("running")
+    p.on_state_change(state)
+    c.say_started(1000)
+    c.detach()
+    assert _lists(node, p) == []
+
+    p.on_state_change("running")
+    later.say_started(1000)
+    assert _lists(node, p) == [[_item(later, p)]]
+
+
+def test_of_many_that_end_at_once_the_last_list_is_empty(conversation: _Conversation) -> None:
+    p = conversation.workstream("a" * 32)
+    node: queue.Queue[dict[str, Any]] = WebUI._global_queue  # type: ignore[assignment]
+    many = [
+        conversation.workstream(f"{n:032x}", above=p, call_id=f"task-{n}") for n in range(1, 21)
+    ]
+    for ui in many:
+        ui.say_started(1000)
+    _events(node)
+    together = threading.Barrier(len(many))
+
+    def end(ui: Any) -> None:
+        together.wait(PATIENCE)
+        ui.detach()
+
+    threads = [threading.Thread(target=end, args=(ui,)) for ui in many]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(PATIENCE)
+
+    assert [len(items) for items in _lists(node, p)] == list(range(19, -1, -1))
+
+
+def test_the_list_changes_and_goes_out_under_one_hold_of_the_lock(
+    three_levels: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sent after the lock is given up, an older list could come behind a newer one."""
+    p, c, _g = three_levels
+    held: list[bool] = []
+    monkeypatch.setattr(
+        p, "_broadcast_sub_agents_locked", lambda _running: held.append(p._ws_lock.locked())
+    )
+    c.say_started(1000)
+    c.on_rename("another name")
+    c.detach()
+    assert held == [True] * 3
+
+
+def test_a_list_that_was_sent_is_never_changed(
+    three_levels: tuple[Any, Any, Any], stream: queue.Queue[dict[str, Any]]
+) -> None:
+    """Rows, events and snapshots share it."""
+    p, c, g = three_levels
+    sent = _lists(stream, p)[-1]
+    g.on_state_change("attention")
+    c.detach()
+    assert sent == [_item(c, p), _item(g, c)]
 
 
 def test_nothing_goes_up_once_the_run_is_over(
@@ -1157,12 +1365,14 @@ def test_a_failing_repeat_is_logged_and_changes_no_result(
         "_broadcast_approve_request",
         "_broadcast_intent_verdict",
         "_broadcast_approval_resolved",
+        "_broadcast_sub_agents_locked",
         "on_agent_context",
     ):
         monkeypatch.setattr(p, name, broken)
     monkeypatch.setattr(c, "_hold", broken)
 
     with caplog.at_level(logging.WARNING):
+        c.say_started(1000)
         c._broadcast_state("attention")
         c.on_status({"prompt_tokens": 70, "completion_tokens": 5}, 1000, "")
         gate = conversation.ask(c, _call("call_0", verdict="review"))
@@ -1176,6 +1386,7 @@ def test_a_failing_repeat_is_logged_and_changes_no_result(
     failed = [r for r in caplog.records if "sub_agent.repeat_failed" in r.getMessage()]
     assert failed
     assert all(log_has_field(r, "ws_id", c.ws_id) for r in failed)
+    assert any(log_has_field(r, "what", "began") for r in failed)
 
 
 class _LevelLock:
@@ -1234,6 +1445,12 @@ def test_nothing_calls_down_while_it_holds_a_lock(
     with _level_locks(three_levels) as broken:
         for ui in three_levels:
             ui._register_listener()
+        c.say_started(1000)
+        g.say_started(1000)
+        for ui in three_levels:
+            ui.on_state_change("attention")
+            ui.on_rename("another name")
+        assert len(p._running_sub_agents) == 2
         for ui, tool in ((g, "bash"), (c, "write_file"), (p, "edit_file")):
             gate = conversation.ask(ui, _call("call_0", tool, verdict="review"))
             ui.on_intent_verdict(_verdict("call_0"))

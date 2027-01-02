@@ -258,7 +258,9 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "incremental events including node_joined, node_lost, node_updated (a node's "
         "snapshot entry without its workstreams, sent when its health, reachability or "
         "version changes; its aggregate, server_url and max_ws are as of that moment), "
-        "cluster_state, ws_created, ws_closed, ws_unloaded and ws_rename.",
+        "cluster_state, ws_created, ws_closed, ws_unloaded, ws_rename and ws_sub_agents (the "
+        "whole list of the sub-agents at work below a workstream; a cluster_state with idle or "
+        "error also empties that list).",
         tags=["Streaming"],
     ),
     # --- Auth ---

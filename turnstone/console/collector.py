@@ -88,6 +88,26 @@ class NodeSnapshot:
     reachable_reason: str = ""
 
 
+# The states that end a turn.  Each empties the list of the sub-agents at work.
+_TURN_OVER = frozenset({"idle", "error"})
+
+
+def _sub_agents_event(ws_id: str, node_id: str, row: dict[str, Any]) -> dict[str, Any]:
+    """``ws_sub_agents``: the whole list of the sub-agents at work below ``ws_id``.
+
+    It has the start of each one's task, so it carries the row's project and owner, as
+    ``ws_unloaded`` does, and each browser's tenancy filter judges it by them.
+    """
+    return {
+        "type": "ws_sub_agents",
+        "ws_id": ws_id,
+        "node_id": node_id,
+        "running_sub_agents": row.get("running_sub_agents") or [],
+        "project_id": row.get("project_id", "") or "",
+        "user_id": row.get("user_id", "") or "",
+    }
+
+
 def _unloaded_event(ws_id: str, node_id: str, row: dict[str, Any]) -> dict[str, Any]:
     """``ws_unloaded``: ``node_id`` no longer lists ``ws_id``; other nodes' rows stay.
 
@@ -690,6 +710,19 @@ class ClusterCollector:
             new_name = new_w.get("title", "") or new_w.get("name", "")
             if old_name != new_name and new_name:
                 pending.append({"type": "ws_rename", "ws_id": ws_id, "name": new_name})
+        # Sub-agents at work, where a page's list isn't the node's after the events above: it has
+        # none for a new row, nor after a state that ends a turn.
+        emptied = {
+            event["ws_id"]
+            for event in pending
+            if event["type"] == "cluster_state" and event["state"] in _TURN_OVER
+        }
+        for ws_id in sorted(new_ids):
+            known = node.workstreams.get(ws_id, {}) if ws_id not in emptied else {}
+            if (known.get("running_sub_agents") or []) != (
+                new_ws[ws_id].get("running_sub_agents") or []
+            ):
+                pending.append(_sub_agents_event(ws_id, node_id, new_ws[ws_id]))
         node.workstreams = new_ws
         return pending
 
@@ -749,6 +782,9 @@ class ClusterCollector:
                 ws = node.workstreams.get(ws_id)
                 if ws:
                     ws["state"] = data.get("state", ws.get("state", ""))
+                    if ws["state"] in _TURN_OVER:
+                        # Repairs a lost ``ws_sub_agents``.  Pages do the same.
+                        ws["running_sub_agents"] = []
                     ws["tokens"] = data.get("tokens", ws.get("tokens", 0))
                     ws["context_ratio"] = data.get("context_ratio", ws.get("context_ratio", 0))
                     ws["activity"] = data.get("activity", ws.get("activity", ""))
@@ -866,6 +902,15 @@ class ClusterCollector:
                 if ws and name:
                     ws["name"] = name
                 pending_events.append({"type": "ws_rename", "ws_id": ws_id, "name": name})
+
+            elif etype == "ws_sub_agents":
+                # Passed on only for a row that is here: each page's privacy filter judges it by the
+                # row's project and owner.
+                ws_id = data.get("ws_id", "")
+                ws = node.workstreams.get(ws_id)
+                if ws:
+                    ws["running_sub_agents"] = data.get("running_sub_agents") or []
+                    pending_events.append(_sub_agents_event(ws_id, node_id, ws))
 
             elif etype == "intent_verdict":
                 # Pure pass-through for LLM judge verdicts. The node's

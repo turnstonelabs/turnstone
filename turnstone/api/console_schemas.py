@@ -81,6 +81,20 @@ class ClusterNodesResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class RunningSubAgentInfo(BaseModel):
+    """A sub-agent at work below a live conversation."""
+
+    ws_id: str
+    parent_ws_id: str = Field(
+        description="What started it: the conversation, or another sub-agent in the same list."
+    )
+    name: str = Field(default="", description="What to show: the start of its task.")
+    state: Literal["running", "attention", "evaluation"] = Field(
+        default="running",
+        description="`attention` or `evaluation` while it waits for a decision.",
+    )
+
+
 class ClusterWorkstreamInfo(BaseModel):
     id: str
     name: str = ""
@@ -97,6 +111,13 @@ class ClusterWorkstreamInfo(BaseModel):
         description=(
             "Sanitized durable-history status for a live row. Older nodes and "
             "unloaded persisted-only rows default to healthy."
+        ),
+    )
+    running_sub_agents: list[RunningSubAgentInfo] = Field(
+        default_factory=list,
+        description=(
+            "The sub-agents at work below this conversation, at every level, in the order they "
+            "began. They are no rows of their own and no count includes them. Absent means none."
         ),
     )
 

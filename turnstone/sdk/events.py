@@ -465,6 +465,18 @@ class WsUnloadedEvent(ServerEvent):
     type: str = "ws_unloaded"
 
 
+@dataclass
+class WsSubAgentsEvent(ServerEvent):
+    """The sub-agents at work below a conversation changed: the whole list, at every level.
+
+    Each item has ``ws_id``, ``parent_ws_id``, ``name`` and ``state``.  A :class:`WsStateEvent`
+    with ``idle`` or ``error`` empties the list too.
+    """
+
+    type: str = "ws_sub_agents"
+    running_sub_agents: list[dict[str, str]] = field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Console cluster events  (/v1/api/cluster/events)
 # ---------------------------------------------------------------------------
@@ -557,6 +569,19 @@ class ClusterWsRenameEvent(ClusterEvent):
 
 
 @dataclass
+class ClusterWsSubAgentsEvent(ClusterEvent):
+    """The sub-agents at work below a conversation changed (see :class:`WsSubAgentsEvent`).
+
+    A :class:`ClusterStateEvent` with ``idle`` or ``error`` empties the list too.
+    """
+
+    type: str = "ws_sub_agents"
+    ws_id: str = ""
+    node_id: str = ""
+    running_sub_agents: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
 class ClusterSnapshotEvent(ClusterEvent):
     type: str = "snapshot"
     nodes: list[dict[str, Any]] = field(default_factory=list)
@@ -646,6 +671,7 @@ _SERVER_REGISTRY: dict[str, type[ServerEvent]] = {
         WsRenameEvent,
         WsClosedEvent,
         WsUnloadedEvent,
+        WsSubAgentsEvent,
     ]
 }
 
@@ -660,6 +686,7 @@ _CLUSTER_REGISTRY: dict[str, type[ClusterEvent]] = {
         ClusterWsClosedEvent,
         ClusterWsUnloadedEvent,
         ClusterWsRenameEvent,
+        ClusterWsSubAgentsEvent,
         ClusterSnapshotEvent,
         NodeSnapshotEvent,
         HealthChangedEvent,

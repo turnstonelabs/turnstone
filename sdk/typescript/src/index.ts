@@ -55,6 +55,7 @@ export type {
   WsRenameEvent,
   WsClosedEvent,
   WsUnloadedEvent,
+  WsSubAgentsEvent,
   NodeJoinedEvent,
   NodeLostEvent,
   NodeUpdatedEvent,
@@ -63,6 +64,7 @@ export type {
   ClusterWsClosedEvent,
   ClusterWsUnloadedEvent,
   ClusterWsRenameEvent,
+  ClusterWsSubAgentsEvent,
   ClusterSnapshotEvent,
 } from "./events.js";
 
@@ -124,6 +126,7 @@ export type {
   ClusterSnapshotNode,
   ClusterSnapshotResponse,
   ClusterWorkstreamInfo,
+  RunningSubAgentInfo,
   ClusterWorkstreamsResponse,
   NodeDetailResponse,
   ConsoleCreateWsRequest,

@@ -1077,6 +1077,12 @@ class TestCollectorDelta:
         assert _ts_interface_fields("ClusterNodeInfo") == list_model
         assert _ts_interface_fields("NodeDetailResponse") == detail_model - {"metadata"}
 
+    def test_the_sdk_types_of_a_live_row_match_the_model(self):
+        from turnstone.api.console_schemas import ClusterWorkstreamInfo, RunningSubAgentInfo
+
+        for model in (ClusterWorkstreamInfo, RunningSubAgentInfo):
+            assert _ts_interface_fields(model.__name__) == set(model.model_fields)
+
     def test_a_snapshot_whose_workstreams_are_malformed_stores_nothing(self):
         # The workstream list is reconciled before any write, so a snapshot that fails there
         # leaves the node as it was and sends nothing.
@@ -1251,6 +1257,143 @@ class TestCollectorDelta:
         assert c._nodes["node-a"].reachable is False
         assert "ws1" in c._nodes["node-a"].workstreams
         assert c._nodes["node-a"].workstreams["ws1"]["name"] == "existing"
+
+
+_ITEM = {"ws_id": "sub1", "parent_ws_id": "ws1", "name": "Read last night's log"}
+_AT_WORK = [
+    {**_ITEM, "state": "attention"},
+    {"ws_id": "sub2", "parent_ws_id": "sub1", "name": "Compare the sizes", "state": "running"},
+]
+
+
+class TestCollectorSubAgents:
+    """The list of sub-agents at work on a conversation's row, and ``ws_sub_agents``."""
+
+    @staticmethod
+    def _collector(*rows: dict[str, Any]) -> tuple[ClusterCollector, "queue.Queue[dict[str, Any]]"]:
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            workstreams={row["id"]: {"name": "chat", "state": "running", **row} for row in rows},
+        )
+        q: queue.Queue[dict[str, Any]] = queue.Queue()
+        c.register_listener(q)
+        return c, q
+
+    @staticmethod
+    def _sent(q: "queue.Queue[dict[str, Any]]") -> list[dict[str, Any]]:
+        return [q.get_nowait() for _ in range(q.qsize())]
+
+    @staticmethod
+    def _snapshot(c: ClusterCollector, *rows: dict[str, Any]) -> None:
+        workstreams = [{"name": "chat", "state": "running", **row} for row in rows]
+        c._apply_snapshot("node-a", {"type": "node_snapshot", "workstreams": workstreams})
+
+    @staticmethod
+    def _rows(c: ClusterCollector) -> dict[str, Any]:
+        """Each row's list as a page that opens now gets it."""
+        return {
+            ws["id"]: ws.get("running_sub_agents", [])
+            for node in c.get_snapshot()["nodes"]
+            for ws in node["workstreams"]
+        }
+
+    def test_the_event_replaces_the_list_and_goes_on(self):
+        # The literal of the contract, which the pages' tests have too, and on the cluster stream
+        # the two keys that the privacy filter judges it by.
+        c, q = self._collector({"id": "ws1", "project_id": "p1", "user_id": "alice"})
+        c._apply_delta(
+            "node-a", {"type": "ws_sub_agents", "ws_id": "ws1", "running_sub_agents": _AT_WORK}
+        )
+
+        assert self._sent(q) == [
+            {
+                "type": "ws_sub_agents",
+                "ws_id": "ws1",
+                "node_id": "node-a",
+                "running_sub_agents": _AT_WORK,
+                "project_id": "p1",
+                "user_id": "alice",
+            }
+        ]
+        assert self._rows(c) == {"ws1": _AT_WORK}
+        rows, _total = c.get_workstreams()
+        detail = c.get_node_detail("node-a")
+        assert rows[0]["running_sub_agents"] == _AT_WORK
+        assert detail["workstreams"][0]["running_sub_agents"] == _AT_WORK
+
+    @pytest.mark.parametrize("gone", ["never there", "ws_closed", "ws_unloaded"])
+    def test_an_event_for_a_row_that_is_not_here_sends_and_stores_nothing(self, gone):
+        """The privacy filter judges the event by the project and owner of its row."""
+        c, q = self._collector({"id": "ws1"}, {"id": "ws2"})
+        ws_id = "nobody"
+        if gone != "never there":
+            ws_id = "ws1"
+            c._apply_delta("node-a", {"type": gone, "ws_id": ws_id})
+        self._sent(q)
+        before = c.get_snapshot()["nodes"]
+
+        c._apply_delta(
+            "node-a", {"type": "ws_sub_agents", "ws_id": ws_id, "running_sub_agents": _AT_WORK}
+        )
+
+        assert self._sent(q) == []
+        assert c.get_snapshot()["nodes"] == before
+
+    @pytest.mark.parametrize(
+        "state, left", [("idle", []), ("error", []), ("running", _AT_WORK), ("attention", _AT_WORK)]
+    )
+    def test_the_end_of_a_turn_repairs_a_lost_event(self, state, left):
+        c, q = self._collector({"id": "ws1", "running_sub_agents": _AT_WORK})
+        c._apply_delta("node-a", {"type": "ws_state", "ws_id": "ws1", "state": state})
+        assert [event["type"] for event in self._sent(q)] == ["cluster_state"]
+        assert self._rows(c) == {"ws1": left}
+
+    def test_a_reconnect_tells_pages_what_they_missed(self):
+        c, q = self._collector(
+            {"id": "ended", "running_sub_agents": _AT_WORK},
+            {"id": "same", "running_sub_agents": _AT_WORK},
+            {"id": "older-node"},
+        )
+        self._snapshot(
+            c,
+            {"id": "ended", "running_sub_agents": []},
+            {"id": "same", "running_sub_agents": [dict(item) for item in _AT_WORK]},
+            {"id": "older-node"},
+            {"id": "new", "running_sub_agents": _AT_WORK},
+            {"id": "new-and-quiet", "running_sub_agents": []},
+        )
+        sent = self._sent(q)
+        assert {
+            event["ws_id"]: event["running_sub_agents"]
+            for event in sent
+            if event["type"] == "ws_sub_agents"
+        } == {"ended": [], "new": _AT_WORK}
+        # The page has to hold the row first.
+        kinds = [event["type"] for event in sent if event.get("ws_id") == "new"]
+        assert kinds == ["ws_created", "ws_sub_agents"]
+
+    def test_a_reconnect_says_nothing_twice(self):
+        """A state that ends a turn has emptied the list of every page already."""
+        c, q = self._collector({"id": "ws1", "running_sub_agents": _AT_WORK})
+        self._snapshot(c, {"id": "ws1", "state": "idle", "running_sub_agents": []})
+        assert [e["type"] for e in self._sent(q) if e.get("ws_id")] == ["cluster_state"]
+
+    def test_a_reconnect_restores_what_its_own_state_event_empties(self):
+        c, q = self._collector({"id": "ws1", "running_sub_agents": _AT_WORK})
+        self._snapshot(c, {"id": "ws1", "state": "idle", "running_sub_agents": _AT_WORK})
+        kinds = [e["type"] for e in self._sent(q) if e.get("ws_id")]
+        assert kinds == ["cluster_state", "ws_sub_agents"]
+
+    def test_counts_and_placement_do_not_see_them(self):
+        quiet, _q = self._collector({"id": "ws1"})
+        busy, _q = self._collector({"id": "ws1", "running_sub_agents": _AT_WORK})
+        assert busy.get_overview() == quiet.get_overview()
+        rows = [[{**n, "last_seen": 0} for n in c.get_nodes()[0]] for c in (quiet, busy)]
+        assert rows[0] == rows[1]
+        assert rows[0][0]["ws_total"] == 1
+        assert busy.get_snapshot()["overview"] == quiet.get_snapshot()["overview"]
 
 
 class TestCollectorFanout:

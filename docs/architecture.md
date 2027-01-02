@@ -802,10 +802,14 @@ claim; if no safe candidate remains, creation fails at capacity.
 started it (`parent_call_id`). Sub-agents count apart from all others, up to
 `max_workstreams` of them. One evicts nobody and is never evicted: when no place
 is free, the call that asks for it fails at once. The saved list shows finished
-ones below the workstream that started them, and counts them there. They are in
-no other list or count, and only their own `recall` finds their messages. They
-are deleted with their conversation, and can't be opened again once they have
-finished. `/health` and `/metrics` show how many run.
+ones below the workstream that started them, and counts them there. While they
+work, the live row of their conversation names them (`running_sub_agents`, kept
+by the UI at the top in `core/session_ui_base.py`). They are no rows of their own
+in a live list, because a row there is a conversation with a place on a node and
+a tab that closes with it, and placement counts rows. They are in no other list
+or count, and only their own `recall` finds their messages. They are deleted with
+their conversation, and can't be opened again once they have finished. `/health`
+and `/metrics` show how many run.
 
 ### CLI Workstreams
 

@@ -737,6 +737,11 @@ class SessionUIBase:
         # The UIs of the sub-agents running right below this workstream, each with its own
         # activity line and state, the one that changed last at the end.
         self._sub_agents: dict[SubAgentUI, tuple[str, str]] = {}
+        # Every sub-agent at work below this conversation, at every level, by its id and in the
+        # order they began.  Only the UI at the top keeps it (see ``sub_agent_began``).
+        self._running_sub_agents: dict[str, dict[str, str]] = {}
+        # Whether the last state told was ``idle`` or ``error``.
+        self._turn_over = False
         # Compaction pill window: while True, on_thinking_start leaves the
         # activity alone (the impl's own thinking wrap would otherwise
         # clobber "Compacting context…" with "Reasoning…" milliseconds after
@@ -4845,6 +4850,63 @@ class SessionUIBase:
             self._ws_current_activity, self._ws_activity_state = self._sub_agent_activity_locked()
         self._broadcast_activity()
 
+    # -- the sub-agents at work below this conversation ------------------
+    #
+    # A special case: everywhere else a sub-agent is treated like any interactive workstream, and
+    # the live lists leave it out.  A row there means a conversation with a place on a node and a
+    # tab that closes when it ends, and a sub-agent has neither: one chat with three of them would
+    # count as four, and new chats would be placed elsewhere for it.  So the conversation's own row
+    # carries this list instead.  The price: whatever a live list should say of a sub-agent beyond
+    # these four keys has to be added here by hand.
+    #
+    # Each level tells the one above, and nothing reads down.  The list changes and goes out under
+    # one hold of ``_ws_lock``, so the last event always has the last list.  An item is replaced
+    # and never changed, because the events and snapshots share it.
+
+    def sub_agent_began(self, item: dict[str, str]) -> None:
+        """A sub-agent works now: *item* has its ``ws_id``, ``parent_ws_id``, ``name`` and
+        ``state``.  One whose parent isn't here is left out, because that one has ended, and so is
+        one that a forced Stop overtook on its way.  A turn tells ``running`` before its calls."""
+        with self._ws_lock:
+            if self._turn_over:
+                return
+            running = self._running_sub_agents
+            if item["parent_ws_id"] == self.ws_id or item["parent_ws_id"] in running:
+                running[item["ws_id"]] = item
+                self._broadcast_sub_agents_locked(self._running_sub_agents_locked())
+
+    def sub_agent_changed(self, ws_id: str, **changed: str) -> None:
+        """One has a new ``state`` or ``name``.  Nothing for one that isn't in the list."""
+        with self._ws_lock:
+            item = self._running_sub_agents.get(ws_id)
+            if item is not None and item != (new := {**item, **changed}):
+                self._running_sub_agents[ws_id] = new
+                self._broadcast_sub_agents_locked(self._running_sub_agents_locked())
+
+    def sub_agent_ended(self, ws_id: str) -> None:
+        """One is over, and with it everything below it."""
+        with self._ws_lock:
+            if ws_id not in self._running_sub_agents:
+                return
+            gone = {ws_id}
+            # A parent stands before what it started.
+            for item in self._running_sub_agents_locked():
+                if item["parent_ws_id"] in gone:
+                    gone.add(item["ws_id"])
+            for ended in gone:
+                del self._running_sub_agents[ended]
+            self._broadcast_sub_agents_locked(self._running_sub_agents_locked())
+
+    def _running_sub_agents_locked(self) -> list[dict[str, str]]:
+        """The list as the conversation's live row carries it.  Caller holds ``_ws_lock``."""
+        return list(self._running_sub_agents.values())
+
+    def _broadcast_sub_agents_locked(self, running: list[dict[str, str]]) -> None:
+        """Fan the whole list out to the kind's transport.  Caller holds ``_ws_lock``.
+
+        Default: no-op. ``WebUI`` overrides.
+        """
+
     def _broadcast_intent_verdict(self, verdict: dict[str, Any]) -> None:  # noqa: ARG002 — hook stub
         """Fan an LLM intent-judge verdict out to the kind's transport.
 
@@ -4901,7 +4963,7 @@ class SessionUIBase:
         content onto the broadcast so the dashboard renders the
         assistant turn without an extra storage round-trip; ERROR
         clears without emitting (the broadcast is just for the state
-        transition).
+        transition).  Both empty the list of sub-agents at work.
 
         The IDLE branch swaps the accumulator OUT under the lock and
         joins the captured list OUTSIDE the lock — keeps the lock
@@ -4930,6 +4992,12 @@ class SessionUIBase:
             ctx = self._ws_context_ratio
             activity = self._ws_current_activity
             activity_state = self._ws_activity_state
+            self._turn_over = state in ("idle", "error")
+            if self._turn_over:
+                # The turn is over, and whoever reads this state empties its list too.  After a
+                # forced Stop the sub-agents end a moment later.  Their ends change nothing then,
+                # so no list follows that would show them once more.
+                self._running_sub_agents.clear()
             if state == "idle":
                 captured_content = self._ws_turn_content
                 self._ws_turn_content = []
