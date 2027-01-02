@@ -396,6 +396,11 @@ provider-side mechanics (Anthropic `thinking`, OpenAI Responses
 `reasoning` + `include=["reasoning.encrypted_content"]`, synthetic
 `reasoning_text` for Chat Completions / vLLM / llama.cpp / Gemini-compat).
 
+The API can leave replayed reasoning out of a request. With newer Claude and
+OpenAI models it does so once something in front of that reasoning has changed.
+The log then has a line for the reply, `anthropic.reasoning_dropped` or
+`openai.reasoning_dropped`, with the model and the API's reasons.
+
 ### Sub-agents
 
 A `task_agent` call starts a sub-agent, a workstream of its own. Its model is

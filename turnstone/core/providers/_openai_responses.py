@@ -44,6 +44,7 @@ from turnstone.core.providers._protocol import (
     _join_reasoning_with_cap,
     finish_shim_due,
     folds_trailing_info,
+    log_dropped_reasoning,
     refuse_aborted_request,
     refuse_credential_headers,
     request_uses_native_tools,
@@ -931,6 +932,7 @@ class OpenAIResponsesProvider:
             # finish reason, final usage, AND collected provider_blocks.
             if event_type in ("response.completed", "response.incomplete"):
                 response = getattr(event, "response", None)
+                log_dropped_reasoning(self.provider_name, response)
                 # A terminal event without a usable status — payload absent
                 # entirely (lax compat server) OR a slim payload omitting
                 # the field — is still a terminal signal: the event type

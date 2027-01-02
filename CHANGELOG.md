@@ -35,6 +35,11 @@ retired. See [the release process](docs/releasing.md).
   new event `ws_sub_agents` on both streams replaces that list when it changes, and
   the SDKs have types for it. A state of `idle` or `error` empties the list too.
   Sub-agents are still no rows of their own there, and no count includes them.
+- **The log says when OpenAI left replayed reasoning out of a request.** GPT-6.2 and
+  later do that once something in front of it has changed. There is one line for
+  each reply that ran without it, `openai.reasoning_dropped`, with the reasons. The
+  line that Claude models have had since 2026-12-24 is now
+  `anthropic.reasoning_dropped`.
 
 ### Changed
 
