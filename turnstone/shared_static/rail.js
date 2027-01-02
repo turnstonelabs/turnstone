@@ -11,7 +11,6 @@
    append), NO innerHTML.  State = shape + colour via `ui-base.css .ui-glyph-*`.
    ========================================================================== */
 
-import { onUserChange } from "./auth.js";
 import { projectName, refreshProjects, onProjectsChange } from "./projects.js";
 import {
   personaLabel,
@@ -112,7 +111,6 @@ function renderCluster(root, cs, TS) {
     const pill = document.createElement("button");
     pill.type = "button";
     pill.className = "cpill";
-    pill.dataset.focusKey = "state:" + st;
     pill.setAttribute("aria-label", n + " " + STATE_LABEL[st] + ", filter");
     pill.title = n + " " + STATE_LABEL[st]; // names the glyph+count when the rail is collapsed
     pill.append(glyph(st));
@@ -154,7 +152,6 @@ function renderCluster(root, cs, TS) {
     const label = document.createElement("button");
     label.type = "button";
     label.className = "nlabel";
-    label.dataset.focusKey = "nodes";
     label.setAttribute("aria-expanded", _nodesCollapsed ? "false" : "true");
     const ncaret = document.createElement("span");
     ncaret.className = "nlabel-caret";
@@ -184,7 +181,6 @@ function renderCluster(root, cs, TS) {
       const item = document.createElement("button");
       item.type = "button";
       item.className = "node-row";
-      item.dataset.focusKey = "node:" + info.node_id;
       const st = nodeState(info);
       item.title = info.node_id; // the .nn label ellipsizes long node ids
       item.setAttribute(
@@ -220,17 +216,12 @@ function renderCluster(root, cs, TS) {
 
 // ---- Workspaces section ----------------------------------------------------
 
-// What a row is known by here.  Two nodes can list one conversation for a time.
-function rowKey(ws) {
-  return (ws.node || "") + "/" + ws.id;
-}
-
-// The button of one row.  A nested row has no kind tag: its place says what it
-// is, and its name needs the room.
-function sessionRow(ws, childCount, isChild, paneManager, active) {
+// A nested row has no kind tag: its place says what it is, and its name needs
+// the room.
+function sessionRow(ws, childCount, isChild, TS, paneManager, active) {
+  const li = document.createElement("li");
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.dataset.focusKey = "row:" + rowKey(ws);
   // `.open` (amber left-accent) marks the row whose pane is the active tab, so
   // the rail map and the tab bar agree on what is focused.
   const isOpen = !!(active && active.rawId === ws.id);
@@ -300,17 +291,14 @@ function sessionRow(ws, childCount, isChild, paneManager, active) {
         encodeURIComponent(ws.id);
     }
   });
-  return btn;
+  li.append(btn);
+  return li;
 }
 
 // Project-group collapse state — persisted across Tier-1 re-renders (the rail
 // rebuilds on every snapshot), keyed by project_id.  Click a project head to
 // toggle.  Mirrors `_nodesCollapsed` for the Cluster node list.
 const _projCollapsed = new Set();
-
-// The rows whose sub-agents are unfolded, by id.  Kept like _projCollapsed,
-// until a reload or until somebody else signs in.
-const _unfolded = new Set();
 
 // The sub-agents at work in a conversation, as rows, each with its own in
 // `subAgents`.  They come from the list on the conversation's live row and
@@ -336,67 +324,22 @@ function subAgentRows(ws) {
   return below.get(ws.id);
 }
 
-// The button that folds the sub-agents of a row away, with their number.
-function foldButton(ws, count, childUl) {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "row-fold";
-  btn.dataset.focusKey = "fold:" + rowKey(ws);
-  btn.setAttribute(
-    "aria-label",
-    "Show " +
-      (count === 1 ? "1 sub-agent" : count + " sub-agents") +
-      " of " +
-      (ws.name || ws.title || ws.id),
-  );
-  childUl.id = "sub-agents-" + rowKey(ws);
-  btn.setAttribute("aria-controls", childUl.id);
-  const caret = document.createElement("span");
-  caret.className = "row-fold-caret";
-  caret.setAttribute("aria-hidden", "true");
-  const n = document.createElement("span");
-  n.textContent = String(count);
-  btn.append(caret, n);
-  const paint = () => {
-    const open = _unfolded.has(ws.id);
-    btn.setAttribute("aria-expanded", String(open));
-    caret.textContent = open ? "▾" : "▸";
-    childUl.hidden = !open;
-  };
-  btn.addEventListener("click", () => {
-    if (!_unfolded.delete(ws.id)) _unfolded.add(ws.id);
-    paint();
-  });
-  paint();
-  return btn;
-}
-
-// Render a flat ws list as a tree into `nav`, nested to any depth; a row whose
-// parent isn't in the list stands alone.  Shared by the ungrouped top level and
-// each project group so nesting reads identically inside a project.  The
-// children of a coordinator are always open; sub-agents start folded.
+// Render a flat ws list as a tree into `nav`, nested to any depth and always
+// open; a row whose parent isn't in the list stands alone.  Shared by the
+// ungrouped top level and each project group so nesting reads identically
+// inside a project.  Only a coordinator shows the number of its children.
 function renderSessionTree(nav, list, TS, paneManager, active) {
   const groups = TS.bucketByParent(list);
   const add = (ul, ws, isChild) => {
     const kids =
       ws.subAgents ||
       (groups.childrenMap[ws.id] || []).concat(subAgentRows(ws));
-    const folds = kids.length > 0 && ws.kind !== "coordinator";
-    const count = folds ? 0 : kids.length; // a fold button has the number
-    const btn = sessionRow(ws, count, isChild, paneManager, active);
-    const li = document.createElement("li");
-    li.append(btn);
+    const count = ws.kind === "coordinator" ? kids.length : 0;
+    const li = sessionRow(ws, count, isChild, TS, paneManager, active);
     if (kids.length) {
       const childUl = document.createElement("ul");
       childUl.className = "children";
       for (const k of kids) add(childUl, k, true);
-      if (folds) {
-        // Beside the row's button, as one can't be inside the other.
-        const line = document.createElement("div");
-        line.className = "row-folds";
-        line.append(foldButton(ws, kids.length, childUl), btn);
-        li.append(line);
-      }
       li.append(childUl);
     }
     ul.append(li);
@@ -417,7 +360,6 @@ function projectGroup(pid, name, sessions, TS, paneManager, active) {
   const head = document.createElement("button");
   head.type = "button";
   head.className = "grp-head";
-  head.dataset.focusKey = "project:" + pid;
   head.title = name; // the collapsed-width rail + ellipsis need the full name
   head.setAttribute("aria-expanded", collapsed ? "false" : "true");
   const chev = document.createElement("span");
@@ -475,7 +417,6 @@ function renderWorkspaces(root, cs, TS, paneManager) {
   const dashLi = document.createElement("li");
   const dash = document.createElement("button");
   dash.type = "button";
-  dash.dataset.focusKey = "dashboard";
   dash.title = "Dashboard"; // the collapsed rail shows only the ◇ glyph
   dash.className =
     "row" + (active && active.type === "dashboard" ? " open" : "");
@@ -543,59 +484,24 @@ function renderWorkspaces(root, cs, TS, paneManager) {
 
 // ---- Mount -----------------------------------------------------------------
 
-// Redraw `hosts` and keep the keyboard focus if it was in one of them: on the
-// control with the same key, or on what stood above it if that one is gone.  A
-// redraw comes with every state event, so the keyboard would else be lost
-// whenever something works.  The mouse puts no focus here (see mountRail).
-function keepFocus(hosts, redraw) {
-  const keyed = () =>
-    hosts.flatMap((h) => Array.from(h.querySelectorAll("[data-focus-key]")));
-  const before = keyed();
-  const at = before.indexOf(document.activeElement);
-  redraw();
-  if (at < 0) return;
-  const keys = before.slice(0, at + 1).map((el) => el.dataset.focusKey);
-  // A fold button stands before its own row, which takes over from it.
-  if (keys[at].startsWith("fold:"))
-    keys.splice(at, 0, keys[at].replace("fold:", "row:"));
-  const after = new Map(keyed().map((el) => [el.dataset.focusKey, el]));
-  for (const key of keys.reverse()) {
-    const el = after.get(key);
-    if (!el) continue;
-    el.focus({ preventScroll: true });
-    if (document.activeElement === el) return; // a hidden one doesn't take it
-  }
-}
-
 /**
  * Wire the rail's live sections to the Tier-1 render signal.
  * `sections` = { cluster?: HTMLElement, workspaces: HTMLElement, paneManager }.
  */
 export function mountRail(sections, caps) {
   const TS = window.TS_APP || {};
-  const hosts = [sections.cluster, sections.workspaces].filter(Boolean);
-  function draw() {
+  function render() {
     const cs = TS.getClusterState ? TS.getClusterState() : null;
     if (sections.cluster && caps.cluster)
       renderCluster(sections.cluster, cs, TS);
     if (sections.workspaces)
       renderWorkspaces(sections.workspaces, cs, TS, sections.paneManager);
   }
-  const render = () => keepFocus(hosts, draw);
-  // Whoever presses the mouse here leaves the focus to nobody, so that the next
-  // question in the pane takes the cursor.  At the press and not at the click:
-  // a redraw between the two would keep the focus, and no click would come.
-  for (const host of hosts)
-    host.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      if (document.activeElement) document.activeElement.blur();
-    });
   if (TS.onRender) TS.onRender(render);
   // Re-render when the active pane changes so the Workspaces `.open` marker
-  // tracks the active tab (not just on the next Tier-1 snapshot).  This one
-  // drops the focus: whoever opens a pane, also with Enter, goes on in there.
+  // tracks the active tab (not just on the next Tier-1 snapshot).
   if (sections.paneManager && sections.paneManager.onActiveChange)
-    sections.paneManager.onActiveChange(draw);
+    sections.paneManager.onActiveChange(render);
   // Group-by-project needs the project id→name map: load it once for the rail
   // and re-render whenever it changes (a project renamed / created elsewhere).
   // refreshProjects never rejects (a project.read denial leaves an empty map →
@@ -606,7 +512,6 @@ export function mountRail(sections, caps) {
   // never-reject (a failed fetch leaves rows labelled by raw slug).
   onPersonasChange(render);
   refreshPersonas();
-  onUserChange(() => _unfolded.clear());
   render(); // initial paint (empty until the first snapshot arrives)
 }
 

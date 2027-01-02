@@ -413,8 +413,7 @@ The rail is fed by the cluster SSE snapshot and shows:
 - active coordinator and interactive workstreams, nested under their
   coordinator parent and grouped by project when project metadata is visible;
 - the sub-agents at work, below the conversation or sub-agent that started them.
-  They are folded at first, behind a button with their number, and leave the rail
-  when they end;
+  They leave the rail when they end;
 - permission-filtered Manage groups that open the singleton Admin pane.
 
 Coordinator and interactive conversations open as tabs inside the same shell. Interactive panes use

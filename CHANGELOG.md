@@ -28,8 +28,7 @@ retired. See [the release process](docs/releasing.md).
   row has `parent_ws_id` and `sub_agent`.
 - **The rail shows sub-agents while they work (#1727).** On both pages they stand
   below the conversation that started them, at every level, and leave when they
-  end. They are folded at first: a button left of the title has their number and
-  unfolds them.
+  end.
 - **A live conversation names the sub-agents at work below it (#1727).** Its row in
   the node's and the console's snapshots, in `GET /v1/api/cluster/workstreams` and in
   `GET /v1/api/cluster/node/{node_id}` has `running_sub_agents`, at every level. The

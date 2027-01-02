@@ -54,7 +54,7 @@ def test_its_scripts_are_valid_javascript(tmp_path: Path) -> None:
     if shutil.which("node") is None:
         pytest.skip("node binary not available on PATH")
     _, page = _page(tmp_path)
-    scripts = re.findall(r"<script( type=\"module\")?>\s*(.*?)\s*</script>", page, re.S)
+    scripts = re.findall(r"<script( type=\"module\")?>\s*(.*?)\s*</script[^>]*>", page, re.S | re.I)
     assert [bool(kind) for kind, _ in scripts] == [False, False, False, True]
     for n, (kind, source) in enumerate(scripts):
         script = tmp_path / f"lists_livepass_{n}.{'mjs' if kind else 'cjs'}"

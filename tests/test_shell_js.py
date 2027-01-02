@@ -895,7 +895,7 @@ def test_step5d_rail_open_marker_tracks_active_pane() -> None:
     assert "_notifyActive()" in pane, "active-change must fan out to subscribers"
     rail = _RAIL_JS.read_text(encoding="utf-8")
     assert "paneManager.getActive()" in rail
-    assert "onActiveChange(draw)" in rail, "rail must re-render on pane activation"
+    assert "onActiveChange(render)" in rail, "rail must re-render on pane activation"
     # The Dashboard row is no longer unconditionally open; a session row gets it.
     assert 'dash.className = "row open"' not in rail
     assert "active && active.rawId === ws.id" in rail
