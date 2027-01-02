@@ -22,6 +22,7 @@ the structural integration gate.
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -29,13 +30,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests._helpers import wait_until as _wait_until
-from tests._session_helpers import make_result
+from tests._session_helpers import make_registered_session, make_result, replace_session_lane
+from tests.test_provider_openai_astra import sdk_boundary as sdk_boundary
 from turnstone.core import session_worker
 from turnstone.core.idle_nudge_watcher import IdleNudgeWatcher, wake_workstream_if_pending
 from turnstone.core.metacognition import (
     NUDGE_CHILD_RUNNING_LINE,
     NUDGE_IDLE_TASKS_CHILD_DOOR,
 )
+from turnstone.core.providers import create_provider
 from turnstone.core.session import ChatSession
 from turnstone.core.session_manager import SessionManager
 from turnstone.core.trajectory import dicts_from_turns, turn_from_dict
@@ -903,6 +906,26 @@ def test_wake_delivery_contains_generation_cancelled(tmp_db):
 
     assert session._wake_source_tag == ""
     assert session._wake_drained_reminders is None
+
+
+def test_a_notice_after_clear_is_in_the_input_that_openai_gets(tmp_db, sdk_boundary):
+    """A wake's own user turn is empty, and after ``/clear`` nothing is in front of
+    its notice, so all that is left to send is the system prompt with the notice.
+    OpenAI refuses a request whose ``input`` is empty."""
+    client, requests, _ = sdk_boundary
+    session = make_registered_session(ui=_FakeUI())
+    session._title_generated = True
+    provider = create_provider("openai")
+    replace_session_lane(session, provider=provider, client=client, model="gpt-6-astra")
+
+    session.send("Run the tests in the background.")
+    session.handle_command("/clear")
+    notice = "Background shell 1 exited with code 0."
+    session._notify_external_event("background_shell_exit", notice)
+    session.deliver_wake_nudge_from_queue()
+
+    assert len(requests) == 2
+    assert notice in json.dumps(requests[1]["input"])
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ import pytest
 from tests._wire_capture import RecordingClient
 from turnstone.core.providers import create_provider
 from turnstone.core.providers._anthropic import _ANTHROPIC_DEFAULT
+from turnstone.core.providers._openai_common import OPENAI_CAPABILITIES
 from turnstone.core.providers._protocol import (
     EFFORT_TEMPLATE_FALLBACK_PARAM,
     ModelCapabilities,
@@ -173,23 +174,11 @@ SHAPES: tuple[Shape, ...] = (
         _GPT55_CAPS,
         model="gpt-5.5",
     ),
-    Shape(
-        "openai-gpt-6-astra",
-        "openai",
-        create_provider("openai").get_capabilities("gpt-6-astra"),
-        model="gpt-6-astra",
-    ),
-    Shape(
-        "openai-gpt-6-sol",
-        "openai",
-        create_provider("openai").get_capabilities("gpt-6-sol"),
-        model="gpt-6-sol",
-    ),
-    Shape(
-        "openai-gpt-6.1-sol",
-        "openai",
-        create_provider("openai").get_capabilities("gpt-6.1-sol"),
-        model="gpt-6.1-sol",
+    # Every other row that takes an effort.
+    *(
+        Shape(f"openai-{name}", "openai", caps, model=name)
+        for name, caps in OPENAI_CAPABILITIES.items()
+        if caps.reasoning_effort_values and name != "gpt-5.5"
     ),
     Shape("google-default", "google", _GEMINI_CAPS, model="gemini-3-flash"),
     Shape(

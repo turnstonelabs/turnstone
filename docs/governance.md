@@ -63,7 +63,9 @@ Admin-defined rules that control tool execution:
   any automatic approval, for the conversation's calls and its sub-agents' alike. When
   the policies cannot be read, every call in the batch that needs approval is refused
   and the model is told to try again. A web search that the model's provider runs itself
-  is not a tool call, so no policy reaches it.
+  is not a tool call, so no policy reaches it, `deny` included.
+  [web_search](tools.md#web_search) says for which models that is so, and how to turn it
+  off.
 - **MCP granular policies**: MCP resources and prompts are evaluated using their
   `approval_label` for fine-grained control:
   - Resource reads: `mcp_resource__{uri}` (e.g., `mcp_resource__file:///docs/*` to allow,

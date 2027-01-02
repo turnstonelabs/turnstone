@@ -4,6 +4,11 @@
   ],
   "input": [
     {
+      "content": "You are a helpful assistant.",
+      "role": "developer",
+      "type": "message"
+    },
+    {
       "content": "Run the deploy.",
       "role": "user",
       "type": "message"
@@ -30,7 +35,6 @@
       "type": "message"
     }
   ],
-  "instructions": "You are a helpful assistant.",
   "max_output_tokens": 4096,
   "model": "gpt-6-astra",
   "prompt_cache_options": {

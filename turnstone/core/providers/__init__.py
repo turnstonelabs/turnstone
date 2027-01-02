@@ -45,6 +45,7 @@ __all__ = [
     "UsageInfo",
     "XAIProvider",
     "accumulate_tool_call_delta",
+    "borrowed_capability_row",
     "create_client",
     "create_provider",
     "drain_stream",
@@ -59,8 +60,9 @@ __all__ = [
 # Singleton instances (stateless, safe to share).
 # ``_openai_compat_responses_provider`` serves ``openai-compatible``
 # pinned to ``api_surface="responses"``: same request shape as cloud
-# OpenAI, but compat mode skips the commercial capability table — the
-# whole openai-compatible lane is operator-owned regardless of surface.
+# OpenAI, apart from what is specific to OpenAI's own API, and compat mode
+# skips the commercial capability table — the whole openai-compatible lane
+# is operator-owned regardless of surface.
 # ``_xai_provider`` is its own singleton because it overrides
 # ``_build_kwargs`` to add ``*_call_output`` includes for xAI's hidden
 # server-tool outputs.
@@ -365,6 +367,23 @@ def static_model_capabilities(provider: str, model: str) -> dict[str, Any] | Non
     if provider in LOCAL_PROVIDERS:
         return None
     return _capabilities_dict(create_provider(provider).get_capabilities(model))
+
+
+def borrowed_capability_row(provider: str, model: str) -> str | None:
+    """The row *model* borrows, "default" if no row matches, ``None`` if it has its own.
+
+    Only ``openai`` and ``anthropic`` models are checked, each by its vendor's way
+    of naming them; on any other provider the answer is ``None``.
+    """
+    if provider == "openai":
+        from turnstone.core.providers._openai_common import borrowed_openai_row
+
+        return borrowed_openai_row(model)
+    if provider == "anthropic":
+        from turnstone.core.providers._anthropic import borrowed_anthropic_row
+
+        return borrowed_anthropic_row(model)
+    return None
 
 
 def list_known_models(provider: str) -> list[str]:

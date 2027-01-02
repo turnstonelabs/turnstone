@@ -4,6 +4,11 @@
   ],
   "input": [
     {
+      "content": "Output-guard: deploy output looked clean.",
+      "role": "developer",
+      "type": "message"
+    },
+    {
       "content": "Run the deploy.",
       "role": "user",
       "type": "message"
@@ -25,7 +30,6 @@
       "type": "message"
     }
   ],
-  "instructions": "Output-guard: deploy output looked clean.",
   "max_output_tokens": 4096,
   "model": "gpt-5",
   "prompt_cache_retention": "24h",

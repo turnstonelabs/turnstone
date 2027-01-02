@@ -596,7 +596,7 @@ class TestOpenAIAudioModelsKnown:
             "whisper-1",
             "gpt-4o-transcribe",
             "gpt-4o-mini-transcribe",
-            "gpt-4o-transcribe-diarize",  # prefix variant
+            "gpt-4o-transcribe-diarize",
         ):
             caps = lookup_model_capabilities("openai", m) or {}
             assert caps.get("supports_transcription") is True, m
@@ -605,7 +605,7 @@ class TestOpenAIAudioModelsKnown:
     def test_tts_models_flagged(self):
         from turnstone.core.providers import lookup_model_capabilities
 
-        for m in ("tts-1", "tts-1-hd", "gpt-4o-mini-tts"):  # tts-1-hd is a prefix variant
+        for m in ("tts-1", "tts-1-hd", "gpt-4o-mini-tts"):
             caps = lookup_model_capabilities("openai", m) or {}
             assert caps.get("supports_speech_synthesis") is True, m
             assert caps.get("supports_transcription") is False, m

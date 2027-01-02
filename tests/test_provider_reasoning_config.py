@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -41,11 +42,24 @@ def _config(turn):
     return turn.native.blocks[0].get("_reasoning_config") if turn.native else None
 
 
-@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+    ],
+)
 def test_effort_changes_replay_at_original_positions(sdk_boundary, model):
+    """Behind the system prompt, which is the first item of ``input``."""
     client, requests, _ = sdk_boundary
     lane = _lane(client, model)
-    turns = [Turn.user("first")]
+    turns = [Turn.system("Base"), Turn.user("first")]
     _sample(lane, turns, "low")
     turns.append(Turn.user("second"))
     _sample(lane, turns, "high")
@@ -55,14 +69,18 @@ def test_effort_changes_replay_at_original_positions(sdk_boundary, model):
     _sample(lane, turns, "low")
 
     assert [request["reasoning"] for request in requests] == [{"effort": "low"}] * 4
+    assert requests[0]["input"] == [
+        {"type": "message", "role": "developer", "content": "Base"},
+        {"type": "message", "role": "user", "content": "first"},
+    ]
     assert _updates(requests[0]) == []
     update_high = {"type": "configuration_update", "reasoning": {"effort": "high"}}
     update_low = {"type": "configuration_update", "reasoning": {"effort": "low"}}
     assert _updates(requests[1]) == [update_high]
     assert _updates(requests[2]) == [update_high]
     assert _updates(requests[3]) == [update_high, update_low]
-    assert requests[2]["input"][: len(requests[1]["input"])] == requests[1]["input"]
-    assert requests[3]["input"][: len(requests[2]["input"])] == requests[2]["input"]
+    for earlier, later in itertools.pairwise(requests):
+        assert later["input"][: len(earlier["input"])] == earlier["input"]
     assert requests[1]["input"][-2:] == [
         update_high,
         {"type": "message", "role": "user", "content": "second"},

@@ -1,10 +1,9 @@
 # Turnstone-bundled SearxNG configuration.
 #
-# SearxNG provides the web_search backend for local/vLLM models (commercial
-# providers — OpenAI, Anthropic — use their own native server-side search and
-# never touch this service). It runs on the internal docker network only — no
-# port is published — so Turnstone reaches it at http://searxng:8080 and no
-# external user interacts with its UI.
+# SearxNG provides the web_search backend for models whose provider doesn't run
+# the search itself (docs/tools.md says which ones do). It runs on the internal
+# docker network only — no port is published — so Turnstone reaches it at
+# http://searxng:8080 and no external user interacts with its UI.
 #
 # This file overrides only what Turnstone needs on top of SearxNG's upstream
 # defaults. `use_default_settings: true` keeps the full ~200-engine default

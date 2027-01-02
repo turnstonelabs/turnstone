@@ -8,6 +8,7 @@ formatting, and message sanitisation live here so both
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from contextlib import suppress
 from dataclasses import replace
@@ -23,6 +24,7 @@ from turnstone.core.providers._protocol import (
     ProviderResponseError,
     UsageInfo,
     _lookup_capabilities,
+    _match_capability_row,
     flat_effort_suppressed,
     resolve_reasoning_effort,
 )
@@ -264,15 +266,18 @@ def reject_non_stream_response(stream: Any, *, cancel_ref: Any = None) -> None:
 # Model capability table
 # ---------------------------------------------------------------------------
 
-# Table floor: gpt-5.4 (2026-07 pruning) — the o-series and pre-5.4 GPT-5
-# rows were dropped because OpenAI has RETIRED those model ids from the
-# API (they are no longer served, not merely unpopular), so no live
-# deployment can be calling them and the rows described unreachable
-# contracts.  A request for a retired id fails at OpenAI regardless of
-# what this table says.  Any OTHER unlisted commercial id resolves to
-# OPENAI_DEFAULT (generic caps: temperature sent, no declared effort
-# vocabulary); an operator pinning one declares the contract on the
-# model definition's capabilities JSON or moves to a current model.
+# Table floor: gpt-5.4 (2026-07 pruning) — the o-series and the GPT-5 rows
+# before it were dropped.  OpenAI has retired most of those ids, and a
+# request for a retired one fails there whatever this table says.  As of
+# 2027-01, gpt-5.1, gpt-5.2, gpt-5.2-pro and gpt-5.3-codex are still
+# served, without a row.
+#
+# An unlisted id runs on the row whose name it extends with a dash, or else
+# on OPENAI_DEFAULT (generic caps: temperature sent, no declared effort
+# vocabulary); an operator pinning one declares the contract on the model
+# definition's capabilities JSON or moves to a current model.  The registry
+# logs such an id unless it is a dated snapshot (``borrowed_openai_row``),
+# so a model that shares another's values needs an entry too.
 OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
     # GPT-5.4 — 1M context window, native tool search
     "gpt-5.4": ModelCapabilities(
@@ -323,12 +328,25 @@ OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_reasoning_replay=True,
     ),
     # GPT-5.6 (Sol / Terra / Luna) — released 2026-07-09.  The bare
-    # "gpt-5.6" alias routes to Sol, so this catch-all row also covers the
-    # explicit "gpt-5.6-sol" id by longest-prefix match.  Every tier supports
-    # the family reasoning ladder through "max", output verbosity, and
-    # reasoning.mode="pro"; there is no separate gpt-5.6-pro model.  Default
-    # effort is "medium" and temperature is accepted only when effort="none".
+    # "gpt-5.6" alias routes to Sol, so its row and Sol's are the same.  Every
+    # tier supports the family reasoning ladder through "max", output
+    # verbosity, and reasoning.mode="pro"; there is no separate gpt-5.6-pro
+    # model.  Default effort is "medium" and temperature is accepted only when
+    # effort="none".
     "gpt-5.6": ModelCapabilities(
+        context_window=1050000,
+        max_output_tokens=128000,
+        reasoning_effort_values=("none", "low", "medium", "high", "xhigh", "max"),
+        default_reasoning_effort="medium",
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_reasoning_replay=True,
+        supports_verbosity=True,
+        supports_pro_mode=True,
+    ),
+    # GPT-5.6 Sol — the model behind the bare alias.
+    "gpt-5.6-sol": ModelCapabilities(
         context_window=1050000,
         max_output_tokens=128000,
         reasoning_effort_values=("none", "low", "medium", "high", "xhigh", "max"),
@@ -437,6 +455,87 @@ OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_verbosity=True,
         supports_pro_mode=True,
     ),
+    # GPT-6.1 Terra — the gpt-6-sol surface (above): effort "none" included,
+    # and sampling parameters only there.  One thing differs: the model obeys
+    # system messages within the conversation (checked live, the docs don't
+    # say), so operator turns go out as such.
+    "gpt-6.1-terra": ModelCapabilities(
+        context_window=1050000,
+        max_output_tokens=128000,
+        reasoning_effort_values=("none", "low", "medium", "high", "xhigh", "max"),
+        default_reasoning_effort="medium",
+        supports_reasoning_config_updates=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        supports_verbosity=True,
+        supports_pro_mode=True,
+    ),
+    # GPT-6.2 Astra — the gpt-6-astra surface (above), and the row names the
+    # default effort, "medium" (checked live, the docs don't say).  Two
+    # documented changes begin with GPT-6.2:
+    #   * top-level ``instructions`` come after ``input`` and are never cached
+    #     -- this lane sends none, for any model (``_build_kwargs``).
+    #   * replayed reasoning is dropped, without an error, once something
+    #     before it has changed.  On the fold path every load of a conversation
+    #     is such a change, because the operator fence's token is new each time,
+    #     so these rows need system messages within the conversation.  A
+    #     shared workstream loses the reasoning at a load all the same, because
+    #     the token of its sender labels is new then too.
+    "gpt-6.2-astra": ModelCapabilities(
+        context_window=1050000,
+        max_output_tokens=128000,
+        supports_temperature=False,
+        reasoning_effort_values=("low", "medium", "high", "xhigh", "max"),
+        default_reasoning_effort="medium",
+        supports_reasoning_config_updates=True,
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        supports_verbosity=True,
+        supports_pro_mode=True,
+    ),
+    # GPT-6.2 Sol — the gpt-6.1-sol surface (above) plus system messages within
+    # the conversation (checked live, like the default effort).  Both changes
+    # that begin with GPT-6.2 (above) apply.
+    "gpt-6.2-sol": ModelCapabilities(
+        context_window=1050000,
+        max_output_tokens=128000,
+        supports_temperature=False,
+        reasoning_effort_values=("low", "medium", "high", "xhigh", "max"),
+        default_reasoning_effort="medium",
+        supports_reasoning_config_updates=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        supports_verbosity=True,
+        supports_pro_mode=True,
+    ),
+    # GPT-6.3 Astra — the gpt-6-astra surface (above) without pro mode, which
+    # is a 400 on this model, and with the documented default effort "medium".
+    # Both changes that begin with GPT-6.2 (above) apply.
+    "gpt-6.3-astra": ModelCapabilities(
+        context_window=1050000,
+        max_output_tokens=128000,
+        supports_temperature=False,
+        reasoning_effort_values=("low", "medium", "high", "xhigh", "max"),
+        default_reasoning_effort="medium",
+        supports_reasoning_config_updates=True,
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        supports_verbosity=True,
+    ),
     # Search models — always search on every request, no reasoning_effort
     "gpt-5-search-api": ModelCapabilities(
         context_window=400000,
@@ -448,8 +547,7 @@ OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_pdf=True,
     ),
     # Audio models — not chat/session models; used only as STT/TTS roles via
-    # the /v1/audio/transcriptions and /v1/audio/speech endpoints. Prefixes
-    # cover variants: "gpt-4o-transcribe" → "-diarize", "tts-1" → "tts-1-hd".
+    # the /v1/audio/transcriptions and /v1/audio/speech endpoints.
     "whisper-1": ModelCapabilities(
         supports_temperature=False,
         supports_tools=False,
@@ -460,12 +558,22 @@ OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_tools=False,
         supports_transcription=True,
     ),
+    "gpt-4o-transcribe-diarize": ModelCapabilities(
+        supports_temperature=False,
+        supports_tools=False,
+        supports_transcription=True,
+    ),
     "gpt-4o-mini-transcribe": ModelCapabilities(
         supports_temperature=False,
         supports_tools=False,
         supports_transcription=True,
     ),
     "tts-1": ModelCapabilities(
+        supports_temperature=False,
+        supports_tools=False,
+        supports_speech_synthesis=True,
+    ),
+    "tts-1-hd": ModelCapabilities(
         supports_temperature=False,
         supports_tools=False,
         supports_speech_synthesis=True,
@@ -513,6 +621,25 @@ OPENAI_COMPAT_DEFAULT = ModelCapabilities(effort_passthrough=True)
 def lookup_openai_capabilities(model: str) -> ModelCapabilities:
     """Find capabilities for *model* by longest prefix match."""
     return _lookup_capabilities(model, OPENAI_CAPABILITIES, OPENAI_DEFAULT)
+
+
+_SNAPSHOT_DATE = re.compile(r"-\d{4}-\d{2}-\d{2}")
+
+
+def borrowed_openai_row(model: str) -> str | None:
+    """The row *model* borrows, "default" if no row matches, ``None`` if it has its own.
+
+    The dated snapshot of a listed model (``gpt-5.5-2026-04-23``) is that
+    model.  Any other ending (``gpt-5.4-99b``) names a different one, which the
+    row may not fit.  So a model that shares another's values, as
+    ``gpt-5.6-sol`` does, is listed too.  A deployment's own ending isn't
+    expected here: a definition with another address than OpenAI's leaves the
+    ``openai`` provider (``model_registry._resolve_openai_provider``).
+    """
+    row = _match_capability_row(model, OPENAI_CAPABILITIES)
+    if not row:
+        return "default"
+    return None if model == row or _SNAPSHOT_DATE.fullmatch(model, len(row)) else row
 
 
 # ---------------------------------------------------------------------------
@@ -580,8 +707,8 @@ def apply_cache_retention(kwargs: dict[str, Any], model: str) -> None:
 
     GPT-5.6 and the GPT-6 family, point releases such as ``gpt-6.1-sol``
     included, replace the deprecated ``prompt_cache_retention`` field with
-    ``prompt_cache_options.ttl``; 30 minutes is currently its only accepted
-    minimum lifetime.  Earlier GPT-5 models retain the 24-hour policy.
+    ``prompt_cache_options.ttl``, and get its default, 30 minutes.  Earlier
+    GPT-5 models retain the 24-hour policy.
     """
     if model.startswith(("gpt-5.6", "gpt-6")):
         kwargs["prompt_cache_options"] = {"ttl": "30m"}

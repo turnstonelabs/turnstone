@@ -6005,6 +6005,11 @@ class TestContextWindowAutoDetect:
                     "base_url": "https://api.openai.com/v1",
                     "model": _COMMERCIAL_ID,
                 },
+                "astra": {
+                    "provider": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "gpt-6.3-astra",
+                },
             }
         }
         with (
@@ -6018,6 +6023,8 @@ class TestContextWindowAutoDetect:
         assert claude == create_provider("anthropic").get_capabilities(_ANTHROPIC_ID).context_window
         assert gpt == create_provider("openai").get_capabilities(_COMMERCIAL_ID).context_window
         assert claude > 0 and gpt > 0
+        # Without a row it was the 32,768-token fallback (#1745).
+        assert reg.get_config("astra").context_window == 1_050_000
 
     def test_unlisted_commercial_model_falls_back_with_warning(
         self, caplog: pytest.LogCaptureFixture
@@ -6049,11 +6056,12 @@ class TestContextWindowAutoDetect:
         )
         assert any("'gemini'" in _rendered(r) for r in caplog.records)
 
-    def test_anthropic_model_on_a_borrowed_row_is_named_once(self) -> None:
-        """A newer release runs on an older model's row without any other sign (#1679)."""
+    def test_model_on_a_borrowed_row_is_named_once(self) -> None:
+        """It runs on another model's row without any other sign (#1679, #1745)."""
 
-        def entry(model: str, provider: str = "anthropic") -> dict[str, Any]:
-            url = "http://localhost:8000"
+        def entry(
+            model: str, provider: str = "anthropic", url: str = "http://localhost:8000"
+        ) -> dict[str, Any]:
             return {
                 "provider": provider,
                 "model": model,
@@ -6061,6 +6069,7 @@ class TestContextWindowAutoDetect:
                 "context_window": 200000,
             }
 
+        commercial = ("openai", "https://api.openai.com/v1")
         fake_cfg: dict[str, Any] = {
             "models": {
                 "listed": entry(_ANTHROPIC_ID),
@@ -6069,6 +6078,14 @@ class TestContextWindowAutoDetect:
                 "same-model-again": entry("claude-opus-5-99"),
                 "gateway": entry("gateway/claude-opus-5"),
                 "local": entry("claude-opus-5-98", "anthropic-compatible"),
+                "gpt-listed": entry("gpt-6.3-astra", *commercial),
+                "gpt-dated": entry("gpt-5.5-2026-04-23", *commercial),
+                "gpt-other": entry("gpt-5.4-99b", *commercial),
+                "gpt-other-again": entry("gpt-5.4-99b", *commercial),
+                "gpt-unlisted": entry("gpt-99", *commercial),
+                # Another address is another server, which can call its model anything.
+                "gpt-local": entry("gpt-5.4-98b", "openai"),
+                "grok-unlisted": entry("grok-99", "xai"),
             }
         }
         mr_module._warn_borrowed_row_once.cache_clear()
@@ -6086,6 +6103,8 @@ class TestContextWindowAutoDetect:
         assert named == [
             ("claude-opus-5-99", "claude-opus-5"),
             ("gateway/claude-opus-5", "default"),
+            ("gpt-5.4-99b", "gpt-5.4"),
+            ("gpt-99", "default"),
         ]
 
     def test_explicit_value_is_taken_verbatim(self) -> None:
