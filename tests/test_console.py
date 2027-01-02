@@ -803,6 +803,73 @@ class TestCollectorDelta:
         assert event["name"] == "new-name"
         assert c._nodes["node-a"].workstreams["ws1"]["name"] == "new-name"
 
+    def test_apply_delta_ws_rename_to_an_empty_name(self):
+        """It is passed on, and the row keeps the name it has."""
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            workstreams={"ws1": {"id": "ws1", "name": "old-name", "state": "idle"}},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_delta("node-a", {"type": "ws_rename", "ws_id": "ws1", "name": ""})
+
+        assert q.get_nowait() == {"type": "ws_rename", "ws_id": "ws1", "name": ""}
+        assert c._nodes["node-a"].workstreams["ws1"]["name"] == "old-name"
+
+    def test_apply_delta_ws_rename_without_a_row(self):
+        """A rename is passed on only for a row the collector holds."""
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            workstreams={"ws1": {"id": "ws1", "name": "old-name", "state": "idle"}},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_delta("node-a", {"type": "ws_rename", "ws_id": "ws2", "name": "new-name"})
+
+        assert q.empty()
+        assert c._nodes["node-a"].workstreams == {
+            "ws1": {"id": "ws1", "name": "old-name", "state": "idle"}
+        }
+
+    @staticmethod
+    def _titled(name):
+        """A node's snapshot of one conversation: its display name is both name and title."""
+        return {"workstreams": [{"id": "ws1", "name": name, "title": name, "state": "idle"}]}
+
+    def test_a_snapshot_after_a_ws_rename_has_the_new_title(self):
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(node_id="node-a", server_url="http://a:8080")
+        c._apply_snapshot("node-a", self._titled("old-name"))
+
+        c._apply_delta("node-a", {"type": "ws_rename", "ws_id": "ws1", "name": "new-name"})
+
+        [node] = c.get_snapshot()["nodes"]
+        [row] = node["workstreams"]
+        assert (row["name"], row["title"]) == ("new-name", "new-name")
+
+    @pytest.mark.parametrize(
+        ("name_after_the_gap", "told"), [("old-name", ["old-name"]), ("new-name", [])]
+    )
+    def test_a_reconnect_after_a_ws_rename_tells_only_a_later_one(self, name_after_the_gap, told):
+        """A rename back while the node's stream was away is told, and a known name is not."""
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(node_id="node-a", server_url="http://a:8080")
+        c._apply_snapshot("node-a", self._titled("old-name"))
+        c._apply_delta("node-a", {"type": "ws_rename", "ws_id": "ws1", "name": "new-name"})
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_snapshot("node-a", self._titled(name_after_the_gap))
+
+        events = [q.get_nowait() for _ in range(q.qsize())]
+        assert [e["name"] for e in events if e["type"] == "ws_rename"] == told
+
     def test_apply_delta_intent_verdict_forwards_verbatim(self):
         """Stage 3 Step 5 — node-emitted intent_verdict events flow
         through _apply_delta to cluster fan-out so coord adapters can

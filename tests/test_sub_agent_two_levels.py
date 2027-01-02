@@ -262,6 +262,32 @@ def test_a_page_of_the_console_sees_both_levels_come_and_go(node: Node, how: str
     assert not any(e.get("ws_id") in (c.id, g.id) for e in page.events)
 
 
+def test_a_renamed_sub_agent_has_its_new_name_in_the_list(node: Node) -> None:
+    """The console holds no row for a sub-agent, so its pages get the list and no ``ws_rename``."""
+    go_on = threading.Event()
+    _two_levels(node, Hang(go_on, Reply("G's answer")))
+    chat = node.chat(approve=True)
+    with console_of(node) as console:
+        pages = [console.open("alice"), console.open("bob")]
+        node.send(chat)
+        assert wait_for(lambda: len(chat.ui._running_sub_agents) == 2)
+        c, g = _levels(node, chat)
+        for ws, title in ((c, "C, renamed"), (g, "G, renamed"), (chat, "the chat, renamed")):
+            assert node.post(ws, "title", {"title": title}).status_code == 200
+        console.follow()
+
+        for page in pages:
+            renames = [event for event in page.events if event["type"] == "ws_rename"]
+            assert renames == [{"type": "ws_rename", "ws_id": chat.id, "name": "the chat, renamed"}]
+            lists = [event for event in page.told(chat.id) if event["type"] == "ws_sub_agents"]
+            assert [item["name"] for item in lists[-1]["running_sub_agents"]] == [
+                "C, renamed",
+                "G, renamed",
+            ]
+        go_on.set()
+        node.finish(chat)
+
+
 @pytest.mark.parametrize("hung", [False, True], ids=["in-a-command", "hung"])
 def test_no_list_follows_a_forced_stop(
     node: Node, monkeypatch: pytest.MonkeyPatch, hung: bool
